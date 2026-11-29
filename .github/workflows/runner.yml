@@ -114,6 +114,7 @@ jobs:
           mode = (os.environ.get("MODE") or "").strip() or "CMD"
           status = (os.environ.get("JOB_STATUS") or "").strip() or "unknown"
           run_url = (os.environ.get("RUN_URL") or "").strip()
+          token = os.environ.get("APPS_SCRIPT_TOKEN", "")
 
           # Last 12000 chars of captured stdout+stderr, if the step produced any.
           log_tail = ""
@@ -126,7 +127,7 @@ jobs:
                   print("Could not read run log:", type(err).__name__)
 
           payload = {
-              "token": os.environ.get("APPS_SCRIPT_TOKEN", ""),
+              "token": token,
               "source": task_id,
               "task_id": task_id,
               "mode": mode,
@@ -139,7 +140,10 @@ jobs:
           req = urllib.request.Request(
               url,
               data=json.dumps(payload).encode("utf-8"),
-              headers={"Content-Type": "application/json"},
+              headers={
+                  "Content-Type": "application/json",
+                  "x-artgen-token": token,
+              },
               method="POST",
           )
 
