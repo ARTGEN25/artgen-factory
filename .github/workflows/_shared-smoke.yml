@@ -6,6 +6,15 @@ name: Shared Layer-2 Smoke
 
 on:
   workflow_dispatch:
+  # GitHub only resolves workflow_dispatch for files that exist on the default
+  # branch. v2-dev is not the default branch, so this path-scoped push trigger
+  # is what makes the smoke test runnable here. It fires only for _shared/*
+  # changes and stays inert on main (which will use workflow_dispatch).
+  push:
+    branches: [v2-dev]
+    paths:
+      - "_shared/**"
+      - ".github/workflows/_shared-smoke.yml"
 
 permissions:
   contents: read
