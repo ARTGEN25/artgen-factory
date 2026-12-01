@@ -153,6 +153,54 @@ jobs:
           tail -n 3 /tmp/video_studio.log 2>/dev/null | cut -c1-200 || true
           [ "$RC" -eq 0 ]
 
+      - name: Evidence
+        if: always()
+        run: |
+          if [ -s public/words.json ]; then
+            python3 - <<'PY'
+          import json
+          try:
+              with open("public/words.json", "r", encoding="utf-8") as fh:
+                  words = json.load(fh)
+              print("AUDIO_EVIDENCE words=%d first=%r last=%r endMs=%s" % (
+                  len(words), words[0].get("word"), words[-1].get("word"), words[-1].get("endMs")))
+          except Exception:
+              print("AUDIO_EVIDENCE: words.json unreadable")
+          PY
+          else
+            echo "AUDIO_EVIDENCE: words.json missing"
+          fi
+          
+          if [ -s public/voice.mp3 ]; then
+            echo "VOICE_EVIDENCE bytes=$(wc -c < public/voice.mp3)"
+          else
+            echo "VOICE_EVIDENCE: missing"
+          fi
+          
+          # The agent may have edited the TSX after the pre-flight typecheck.
+          if [ -d node_modules ]; then
+            if npx tsc --noEmit >/tmp/evidence_tsc.log 2>&1; then
+              echo "TSC_EVIDENCE ok"
+            else
+              echo "TSC_EVIDENCE fail"
+              head -n 5 /tmp/evidence_tsc.log 2>/dev/null || true
+            fi
+          fi
+          
+          if [ -f /tmp/video_studio.log ]; then
+            echo "AGENT_LOG_LINES $(wc -l < /tmp/video_studio.log)"
+            echo "AGENT_LOG_AUDIO_HITS $(grep -c 'AUDIO_OK' /tmp/video_studio.log 2>/dev/null || echo 0)"
+            echo "AGENT_LOG_RENDER_HITS $(grep -ci 'remotion render\|Rendered' /tmp/video_studio.log 2>/dev/null || echo 0)"
+          fi
+          
+          for f in out/raw.mp4 out/final.mp4; do
+            if [ -s "$f" ]; then
+              echo "ARTIFACT $f bytes=$(wc -c < "$f")"
+            else
+              echo "ARTIFACT $f missing"
+            fi
+          done
+
       - name: Verify output
         if: always()
         run: |
