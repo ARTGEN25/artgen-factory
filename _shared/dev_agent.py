@@ -445,9 +445,12 @@ class Handler(BaseHTTPRequestHandler):
             stop.set()
             if child:
                 try:
-                    os.kill(child, signal.SIGKILL)
+                    os.killpg(os.getpgid(child), signal.SIGKILL)
                 except OSError:
-                    pass
+                    try:
+                        os.kill(child, signal.SIGKILL)
+                    except OSError:
+                        pass
                 try:
                     os.waitpid(child, 0)
                 except OSError:
