@@ -6,12 +6,13 @@ import {
   continueRender,
   delayRender,
   interpolate,
-  spring,
   staticFile,
   useCurrentFrame,
   useVideoConfig,
 } from 'remotion';
 import {CaptionTrack} from './CaptionTrack';
+import {EdgeShade, Grain, Vignette} from './Looks';
+import {enter, punch} from './motion';
 
 export type VideoFormat = '9:16' | '16:9';
 
@@ -175,14 +176,14 @@ export const MainVideo: React.FC<MainVideoProps> = ({format, storyboard}) => {
   });
   const gridShift = ((frame / fps) * 26) % 96;
 
-  const hookSpring = spring({frame, fps, config: {damping: 13, mass: 0.7, stiffness: 110}});
+  const hookSpring = punch(frame, fps);
   const hookOpacity = interpolate(frame, [0, 12, hookFrames - 8, hookFrames], [0, 1, 1, 0], {
     extrapolateLeft: 'clamp',
     extrapolateRight: 'clamp',
   });
 
   const ctaStart = durationInFrames - outroFrames;
-  const ctaSpring = spring({frame: frame - ctaStart, fps, config: {damping: 15, mass: 0.6}});
+  const ctaSpring = enter(frame, fps, ctaStart, {damping: 15, mass: 0.6, stiffness: 90});
   const ctaOpacity = interpolate(frame, [ctaStart, ctaStart + 10], [0, 1], {
     extrapolateLeft: 'clamp',
     extrapolateRight: 'clamp',
@@ -291,7 +292,7 @@ export const MainVideo: React.FC<MainVideoProps> = ({format, storyboard}) => {
         const start = hookFrames + index * perScene;
         const local = frame - start;
         if (local < -2 || local > perScene + 14) return null;
-        const enter = spring({frame: local, fps, config: {damping: 16, mass: 0.7, stiffness: 120}});
+        const enterValue = enter(local, fps, 0, {damping: 16, mass: 0.7, stiffness: 120});
         const exit = interpolate(local, [perScene - 10, perScene], [1, 0], {
           extrapolateLeft: 'clamp',
           extrapolateRight: 'clamp',
@@ -303,8 +304,8 @@ export const MainVideo: React.FC<MainVideoProps> = ({format, storyboard}) => {
               alignItems: isPortrait ? 'flex-start' : 'center',
               justifyContent: 'center',
               padding: width * 0.1,
-              opacity: enter * exit,
-              transform: `translateY(${(1 - enter) * 60}px)`,
+              opacity: enterValue * exit,
+              transform: `translateY(${(1 - enterValue) * 60}px)`,
             }}
           >
             <div
@@ -333,7 +334,7 @@ export const MainVideo: React.FC<MainVideoProps> = ({format, storyboard}) => {
             <div
               style={{
                 marginTop: width * 0.045,
-                width: width * 0.22 * enter,
+                width: width * 0.22 * enterValue,
                 height: 5,
                 borderRadius: 999,
                 background: `linear-gradient(90deg, ${accent2}, ${accent})`,
@@ -382,7 +383,11 @@ export const MainVideo: React.FC<MainVideoProps> = ({format, storyboard}) => {
         }}
       />
 
+      {/* grade: vignette + edge falloff, then captions, then grain on top */}
+      <Vignette strength={0.6} />
+      <EdgeShade height={width * 0.3} />
       <CaptionTrack accent={accent} isPortrait={isPortrait} />
+      <Grain opacity={0.07} />
       <Audio src={staticFile('voice.mp3')} />
     </AbsoluteFill>
   );
