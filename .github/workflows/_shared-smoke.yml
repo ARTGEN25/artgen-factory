@@ -1,0 +1,79 @@
+name: Shared Layer-2 Smoke
+
+# Verifies the _shared worker core: disk reclaim, silent Cloudflare tunnel,
+# direct-to-Drive upload (no bytes through the brain), and session callbacks.
+# The tunnel URL never appears in the log: tunnel_mgr.sh masks it on sight.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: _shared smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      APPS_SCRIPT_URL: ${{ secrets.APPS_SCRIPT_URL }}
+      APPS_SCRIPT_TOKEN: ${{ secrets.APPS_SCRIPT_TOKEN }}
+    steps:
+      - name: Checkout v2-dev
+        uses: actions/checkout@v7
+        with:
+          ref: v2-dev
+
+      - name: Disk clean
+        run: bash _shared/disk_clean.sh
+
+      - name: Silent tunnel
+        run: |
+          set -uo pipefail
+          python3 -m http.server 18080 --directory /tmp >/tmp/http_smoke.log 2>&1 &
+          HTTP_PID=$!
+          printf '{"smoke":"ok"}\n' >/tmp/smoke_ping.json
+
+          bash _shared/tunnel_mgr.sh start smoke 18080
+
+          TUNNEL_OK=0
+          for _ in 1 2 3 4 5 6; do
+            BODY="$(curl -fsSL --max-time 15 "$(cat /tmp/cf_smoke.url)/smoke_ping.json" 2>/dev/null || true)"
+            case "$BODY" in
+              *'"smoke":"ok"'*) TUNNEL_OK=1; break ;;
+            esac
+            sleep 2
+          done
+
+          bash _shared/tunnel_mgr.sh stop smoke || true
+          kill "$HTTP_PID" 2>/dev/null || true
+          wait "$HTTP_PID" 2>/dev/null || true
+          rm -f /tmp/smoke_ping.json /tmp/http_smoke.log
+
+          if [ "$TUNNEL_OK" -eq 1 ]; then
+            echo TUNNEL_HTTP_OK
+          else
+            echo TUNNEL_HTTP_FAIL
+            exit 1
+          fi
+
+      - name: Brain callbacks and direct Drive upload
+        env:
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -uo pipefail
+          printf 'layer2 smoke run %s\n' "$RUN_ID" >/tmp/l2_smoke.txt
+          RC=0
+
+          bash _shared/callback.sh upload artifacts /tmp/l2_smoke.txt l2_smoke.txt text/plain || RC=1
+
+          bash _shared/callback.sh post \
+            "{\"event_type\":\"SESSION_READY\",\"mode\":\"DEV_BRIDGE\",\"run_id\":\"${RUN_ID}\",\"tunnel_url\":\"https://masked-smoke.invalid\",\"pin\":\"9999\",\"ttl_sec\":60}" \
+            || RC=1
+
+          bash _shared/callback.sh post \
+            "{\"event_type\":\"SESSION_CLOSED\",\"run_id\":\"${RUN_ID}\",\"force\":true,\"status\":\"DONE\"}" \
+            || RC=1
+
+          rm -f /tmp/l2_smoke.txt
+          exit "$RC"

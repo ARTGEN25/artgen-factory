@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# _shared/tunnel_mgr.sh — named Cloudflare quick tunnels with silent URLs.
+#
+# usage: tunnel_mgr.sh start <name> <port>
+#        tunnel_mgr.sh stop  <name>
+#
+# State lives in /tmp:
+#   /tmp/cf_<name>.log   raw cloudflared output (contains the URL — never cat it)
+#   /tmp/cf_<name>.url   public URL, mode 600
+#   /tmp/cf_<name>.pid   process id
+#
+# The URL is registered with ::add-mask:: the instant it is found and is never
+# written to stdout.
+
+set -uo pipefail
+
+BIN_DIR="/tmp/bin"
+BIN="${BIN_DIR}/cloudflared"
+CF_URL_RE='https://[a-zA-Z0-9.-]+\.trycloudflare\.com'
+
+ACTION="${1:-}"
+NAME="${2:-}"
+PORT="${3:-}"
+
+usage() {
+  echo "usage: tunnel_mgr.sh {start|stop} <name> [port]" >&2
+  exit 2
+}
+
+[ -n "$ACTION" ] || usage
+[ -n "$NAME" ] || usage
+
+LOG="/tmp/cf_${NAME}.log"
+URL_FILE="/tmp/cf_${NAME}.url"
+PID_FILE="/tmp/cf_${NAME}.pid"
+
+log_paths() {
+  LOG="/tmp/cf_${NAME}.log"
+  URL_FILE="/tmp/cf_${NAME}.url"
+  PID_FILE="/tmp/cf_${NAME}.pid"
+}
+
+ensure_bin() {
+  [ -x "$BIN" ] && return 0
+  mkdir -p "$BIN_DIR" || return 1
+  local tmp="${BIN}.part.$$"
+  curl -fsSL --max-time 180 -o "$tmp" \
+    "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64" \
+    2>/dev/null || { rm -f "$tmp"; return 1; }
+  chmod +x "$tmp" || { rm -f "$tmp"; return 1; }
+  mv "$tmp" "$BIN" || { rm -f "$tmp"; return 1; }
+}
+
+kill_saved() {
+  [ -f "$PID_FILE" ] || return 0
+  local pid
+  pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+  if [ -n "${pid:-}" ] && kill -0 "$pid" 2>/dev/null; then
+    pkill -TERM -P "$pid" 2>/dev/null || true
+    kill -TERM "$pid" 2>/dev/null || true
+    local i
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.2
+    done
+    kill -KILL "$pid" 2>/dev/null || true
+  fi
+  return 0
+}
+
+start_tunnel() {
+  [ -n "$PORT" ] || usage
+  log_paths
+  ensure_bin || { echo "TUNNEL_ERROR: cloudflared download failed" >&2; exit 1; }
+
+  # Replace any previous tunnel with the same name.
+  kill_saved
+  rm -f "$URL_FILE"
+
+  : > "$LOG"
+  nohup "$BIN" tunnel --no-autoupdate --url "http://127.0.0.1:${PORT}" \
+    >>"$LOG" 2>&1 &
+  local pid=$!
+  echo "$pid" > "$PID_FILE"
+
+  local url="" i
+  for i in $(seq 1 60); do
+    url="$(grep -oE "$CF_URL_RE" "$LOG" 2>/dev/null | head -n 1 || true)"
+    [ -n "$url" ] && break
+    if ! kill -0 "$pid" 2>/dev/null; then
+      echo "TUNNEL_ERROR: cloudflared exited before publishing a URL" >&2
+      exit 1
+    fi
+    sleep 0.5
+  done
+
+  if [ -z "$url" ]; then
+    echo "TUNNEL_ERROR: no URL within 30s" >&2
+    exit 1
+  fi
+
+  # Register the secret BEFORE anything else can touch it.
+  echo "::add-mask::${url}"
+  ( umask 077; printf '%s\n' "$url" > "$URL_FILE" )
+  chmod 600 "$URL_FILE" 2>/dev/null || true
+
+  echo "TUNNEL_STARTED: ${NAME}"
+}
+
+stop_tunnel() {
+  log_paths
+  kill_saved
+  rm -f "$LOG" "$URL_FILE" "$PID_FILE"
+  echo "TUNNEL_STOPPED: ${NAME}"
+}
+
+case "$ACTION" in
+  start) start_tunnel ;;
+  stop)  stop_tunnel ;;
+  *)     usage ;;
+esac

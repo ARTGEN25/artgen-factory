@@ -1,0 +1,340 @@
+#!/usr/bin/env bash
+# _shared/callback.sh — talk to the ARTGEN brain (Apps Script) and to Drive.
+#
+# usage:
+#   callback.sh post '<json>'                                  # JSON event -> brain
+#   callback.sh upload <subfolder> <file> [remote_name] [mime]  # direct Drive upload (no body bytes)
+#   callback.sh download_small <subfolder> <remote_name> <dest>
+#
+# Env: APPS_SCRIPT_URL, APPS_SCRIPT_TOKEN (never VERCEL_URL).
+#
+# Rules baked in:
+#   * POST uses -d + -L (never -X POST) so a 302 redirect becomes a clean GET.
+#   * The token is injected into the body and also sent as x-artgen-token.
+#   * upload_url / tunnel_url / preview_url / pin / content_base64 are masked the
+#     moment they are parsed; none of them is ever printed.
+#   * HTTP bodies and credentials are never echoed, not even on failure.
+
+set -uo pipefail
+
+APPS_SCRIPT_URL="${APPS_SCRIPT_URL:-}"
+APPS_SCRIPT_TOKEN="${APPS_SCRIPT_TOKEN:-}"
+
+usage() {
+  echo "usage: callback.sh {post|upload|download_small} ..." >&2
+  exit 2
+}
+
+require_env() {
+  if [ -z "$APPS_SCRIPT_URL" ]; then
+    echo "CALLBACK_ERROR: APPS_SCRIPT_URL is not set" >&2
+    exit 1
+  fi
+  if [ -z "$APPS_SCRIPT_TOKEN" ]; then
+    echo "CALLBACK_ERROR: APPS_SCRIPT_TOKEN is not set" >&2
+    exit 1
+  fi
+}
+
+# inject_token <json> -> JSON with "token" added (token passed via env, never argv)
+inject_token() {
+  TOKEN="$APPS_SCRIPT_TOKEN" python3 - "$1" <<'PY'
+import json, os, sys
+raw = sys.argv[1]
+try:
+    obj = json.loads(raw) if raw.strip() else {}
+except Exception:
+    obj = {"message": raw}
+if not isinstance(obj, dict):
+    obj = {"value": obj}
+obj["token"] = os.environ.get("TOKEN", "")
+sys.stdout.write(json.dumps(obj))
+PY
+}
+
+# build_body <event_type> [key value]... -> JSON with token
+build_body() {
+  TOKEN="$APPS_SCRIPT_TOKEN" python3 - "$@" <<'PY'
+import json, os, sys
+args = sys.argv[1:]
+body = {"event_type": args[0] if args else ""}
+rest = args[1:]
+for i in range(0, len(rest) - 1, 2):
+    body[rest[i]] = rest[i + 1]
+body["token"] = os.environ.get("TOKEN", "")
+sys.stdout.write(json.dumps(body))
+PY
+}
+
+# brain_request <json-body> -> response body on stdout (caller captures it)
+brain_request() {
+  local body="$1"
+  curl -fsSL --max-time 18 \
+    -H "Content-Type: application/json" \
+    -H "x-artgen-token: $APPS_SCRIPT_TOKEN" \
+    -d "$body" \
+    "$APPS_SCRIPT_URL" 2>/dev/null
+}
+
+# Mask + validate a brain response. Prints only ::add-mask:: lines (safe) and
+# diagnostics; never the payload itself.
+# usage: RESP="<raw>" python3 - <<'PY'
+brain_parse_py() {
+  cat <<'PY'
+import json, os, sys
+
+raw = os.environ.get("RESP", "")
+if not raw.strip():
+    print("CALLBACK_ERROR: empty response from brain", file=sys.stderr)
+    sys.exit(1)
+try:
+    data = json.loads(raw)
+except Exception:
+    print("CALLBACK_ERROR: response was not JSON", file=sys.stderr)
+    sys.exit(1)
+
+if not isinstance(data, dict):
+    data = {"value": data}
+
+inner = data.get("apps_script", data)
+if not isinstance(inner, dict):
+    inner = {"value": inner}
+
+for key in ("upload_url", "tunnel_url", "preview_url", "pin", "content_base64"):
+    val = inner.get(key)
+    if val:
+        text = str(val)
+        # Mask whole value plus any multi-line fragments.
+        for line in text.splitlines():
+            if line:
+                print("::add-mask::%s" % line)
+    val = data.get(key)
+    if val and val != inner.get(key):
+        for line in str(val).splitlines():
+            if line:
+                print("::add-mask::%s" % line)
+
+status = str(inner.get("status", "")).strip().lower()
+if status == "error":
+    err = inner.get("error") or inner.get("message") or "unknown error"
+    print("CALLBACK_ERROR: %s" % str(err)[:300], file=sys.stderr)
+    sys.exit(1)
+
+sys.exit(0)
+PY
+}
+
+do_post() {
+  local payload="$1" body resp
+  body="$(inject_token "$payload")" || {
+    echo "CALLBACK_ERROR: could not build request body" >&2
+    return 1
+  }
+
+  if ! resp="$(brain_request "$body")"; then
+    echo "CALLBACK_ERROR: transport failed" >&2
+    return 1
+  fi
+
+  if ! RESP="$resp" python3 - <<<"$(brain_parse_py)"; then
+    return 1
+  fi
+
+  echo "CALLBACK_POST_OK"
+}
+
+do_upload() {
+  local sub="$1" file="$2" remote="${3:-}" mime="${4:-}"
+  [ -n "$sub" ] && [ -n "$file" ] || usage
+  [ -f "$file" ] || { echo "UPLOAD_ERROR: local file not found" >&2; return 1; }
+  [ -n "$remote" ] || remote="$(basename "$file")"
+  [ -n "$mime" ] || mime="application/octet-stream"
+
+  local size body resp meta upurl init_id
+  size="$(wc -c < "$file" | tr -d ' ')"
+  body="$(build_body REQUEST_DRIVE_URL \
+    subfolder "$sub" \
+    file_name "$remote" \
+    name "$remote" \
+    mime_type "$mime" \
+    size_bytes "$size")" || { echo "UPLOAD_ERROR: body build failed" >&2; return 1; }
+
+  if ! resp="$(brain_request "$body")"; then
+    echo "UPLOAD_ERROR: drive-url request failed" >&2
+    return 1
+  fi
+
+  meta="$(mktemp "/tmp/artgen_up.XXXXXX")" || return 1
+  chmod 600 "$meta" 2>/dev/null || true
+  # shellcheck disable=SC2064
+  trap "rm -f '$meta'" RETURN
+
+  RESP="$resp" META="$meta" python3 - <<'PY' || { echo "UPLOAD_ERROR: drive-url response rejected" >&2; rm -f "$meta"; return 1; }
+import json, os, sys
+
+raw = os.environ.get("RESP", "")
+try:
+    data = json.loads(raw)
+except Exception:
+    print("UPLOAD_ERROR: drive-url response was not JSON", file=sys.stderr)
+    sys.exit(1)
+if not isinstance(data, dict):
+    data = {}
+inner = data.get("apps_script", data)
+if not isinstance(inner, dict):
+    inner = {}
+
+for key in ("upload_url", "tunnel_url", "preview_url", "pin"):
+    val = inner.get(key) or data.get(key)
+    if val:
+        for line in str(val).splitlines():
+            if line:
+                print("::add-mask::%s" % line)
+
+if str(inner.get("status", "")).strip().lower() == "error":
+    print("UPLOAD_ERROR: %s" % str(inner.get("message") or inner.get("error") or "unknown")[:300],
+          file=sys.stderr)
+    sys.exit(1)
+
+upload_url = str(inner.get("upload_url") or "").strip()
+if not upload_url:
+    print("UPLOAD_ERROR: brain returned no upload_url", file=sys.stderr)
+    sys.exit(1)
+
+init_id = str(inner.get("file_id") or inner.get("id") or "").strip()
+
+fd = os.open(os.environ["META"], os.O_WRONLY | os.O_TRUNC | os.O_CREAT, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    fh.write(upload_url + "\n" + init_id + "\n")
+PY
+  [ $? -eq 0 ] || { rm -f "$meta"; return 1; }
+
+  upurl="$(sed -n '1p' "$meta")"
+  init_id="$(sed -n '2p' "$meta")"
+  rm -f "$meta"
+
+  if [ -z "$upurl" ]; then
+    echo "UPLOAD_ERROR: empty upload URL" >&2
+    return 1
+  fi
+
+  local upresp file_id
+  if ! upresp="$(curl -fsSL --max-time 120 -T "$file" -H "Content-Type: $mime" "$upurl" 2>/dev/null)"; then
+    echo "UPLOAD_ERROR: PUT to Drive failed" >&2
+    return 1
+  fi
+
+  file_id="$(printf '%s' "$upresp" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    d = {}
+print(str(d.get("id") or ""))
+' 2>/dev/null || true)"
+
+  [ -n "$file_id" ] || file_id="$init_id"
+  [ -n "$file_id" ] || file_id="unknown"
+
+  echo "DRIVE_UPLOADED: ${sub}/${remote} (id=${file_id})"
+}
+
+do_download_small() {
+  local sub="$1" remote="$2" dest="$3"
+  [ -n "$sub" ] && [ -n "$remote" ] && [ -n "$dest" ] || usage
+
+  local body resp
+  body="$(build_body DOWNLOAD_SMALL_ASSET \
+    subfolder "$sub" \
+    file_name "$remote" \
+    name "$remote")" || { echo "DOWNLOAD_ERROR: body build failed" >&2; return 1; }
+
+  if ! resp="$(brain_request "$body")"; then
+    echo "DOWNLOAD_ERROR: request failed" >&2
+    return 1
+  fi
+
+  # content_base64 is consumed here and never printed, so no mask line is needed
+  # (masking a multi-MB blob would itself pollute the log).
+  if ! RESP="$resp" DEST="$dest" python3 - <<'PY'; then
+import base64, json, os, sys
+
+raw = os.environ.get("RESP", "")
+dest = os.environ.get("DEST", "")
+try:
+    data = json.loads(raw)
+except Exception:
+    print("DOWNLOAD_ERROR: response was not JSON", file=sys.stderr)
+    sys.exit(1)
+if not isinstance(data, dict):
+    data = {}
+inner = data.get("apps_script", data)
+if not isinstance(inner, dict):
+    inner = {}
+
+for key in ("upload_url", "tunnel_url", "preview_url", "pin"):
+    val = inner.get(key)
+    if val:
+        for line in str(val).splitlines():
+            if line:
+                print("::add-mask::%s" % line)
+
+if str(inner.get("status", "")).strip().lower() == "error":
+    print("DOWNLOAD_ERROR: %s" % str(inner.get("message") or inner.get("error") or "unknown")[:300],
+          file=sys.stderr)
+    sys.exit(1)
+
+if inner.get("found") is False:
+    print("DOWNLOAD_ERROR: asset not found", file=sys.stderr)
+    sys.exit(1)
+
+b64 = inner.get("content_base64") or ""
+if not b64:
+    print("DOWNLOAD_ERROR: no content_base64", file=sys.stderr)
+    sys.exit(1)
+
+try:
+    blob = base64.b64decode(b64)
+except Exception:
+    print("DOWNLOAD_ERROR: invalid base64", file=sys.stderr)
+    sys.exit(1)
+
+parent = os.path.dirname(os.path.abspath(dest))
+if parent:
+    os.makedirs(parent, exist_ok=True)
+
+fd = os.open(dest, os.O_WRONLY | os.O_TRUNC | os.O_CREAT, 0o600)
+with os.fdopen(fd, "wb") as fh:
+    fh.write(blob)
+PY
+    echo "DOWNLOAD_ERROR: decode failed" >&2
+    return 1
+  fi
+
+  echo "DOWNLOAD_SMALL_OK"
+}
+
+CMD="${1:-}"
+case "$CMD" in
+  post)
+    shift
+    [ $# -ge 1 ] || usage
+    require_env
+    do_post "$1"
+    ;;
+  upload)
+    shift
+    [ $# -ge 2 ] || usage
+    require_env
+    do_upload "$@"
+    ;;
+  download_small)
+    shift
+    [ $# -ge 3 ] || usage
+    require_env
+    do_download_small "$@"
+    ;;
+  *)
+    usage
+    ;;
+esac
