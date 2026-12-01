@@ -156,6 +156,9 @@ jobs:
       - name: Evidence
         if: always()
         run: |
+          set -uo pipefail
+          cd /tmp/video_work 2>/dev/null || { echo "EVIDENCE: no work dir"; exit 0; }
+
           if [ -s public/words.json ]; then
             python3 - <<'PY'
           import json
