@@ -73,29 +73,42 @@ start_tunnel() {
   log_paths
   ensure_bin || { echo "TUNNEL_ERROR: cloudflared download failed" >&2; exit 1; }
 
-  # Replace any previous tunnel with the same name.
-  kill_saved
-  rm -f "$URL_FILE"
+  local url="" pid="" attempt i ok=0
 
-  : > "$LOG"
-  nohup "$BIN" tunnel --no-autoupdate --url "http://127.0.0.1:${PORT}" \
-    >>"$LOG" 2>&1 &
-  local pid=$!
-  echo "$pid" > "$PID_FILE"
+  # Quick-tunnel provisioning is rate limited (HTTP 429) on shared egress IPs;
+  # it is usually transient, so retry a few times before giving up.
+  for attempt in 1 2 3 4; do
+    kill_saved
+    rm -f "$URL_FILE"
 
-  local url="" i
-  for i in $(seq 1 60); do
-    url="$(grep -oE "$CF_URL_RE" "$LOG" 2>/dev/null | head -n 1 || true)"
-    [ -n "$url" ] && break
-    if ! kill -0 "$pid" 2>/dev/null; then
-      echo "TUNNEL_ERROR: cloudflared exited before publishing a URL" >&2
-      exit 1
+    : > "$LOG"
+    nohup "$BIN" tunnel --no-autoupdate --url "http://127.0.0.1:${PORT}" \
+      >>"$LOG" 2>&1 &
+    pid=$!
+    echo "$pid" > "$PID_FILE"
+
+    url=""
+    for i in $(seq 1 60); do
+      url="$(grep -oE "$CF_URL_RE" "$LOG" 2>/dev/null | head -n 1 || true)"
+      [ -n "$url" ] && break
+      if ! kill -0 "$pid" 2>/dev/null; then
+        break
+      fi
+      sleep 0.5
+    done
+
+    if [ -n "$url" ]; then
+      ok=1
+      break
     fi
-    sleep 0.5
+
+    echo "TUNNEL_RETRY: ${NAME} attempt ${attempt} failed" >&2
+    kill_saved
+    sleep 10
   done
 
-  if [ -z "$url" ]; then
-    echo "TUNNEL_ERROR: no URL within 30s" >&2
+  if [ "$ok" -ne 1 ] || [ -z "$url" ]; then
+    echo "TUNNEL_ERROR: no URL after ${attempt:-0} attempts" >&2
     exit 1
   fi
 
