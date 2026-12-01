@@ -22,6 +22,7 @@ say() { echo "$*"; }
 # --------------------------------------------------------------------------
 # 1. packages
 # --------------------------------------------------------------------------
+say "BOOT_STAGE: packages"
 need_pkgs=()
 command -v Xvfb      >/dev/null 2>&1 || need_pkgs+=(xvfb)
 command -v openbox   >/dev/null 2>&1 || need_pkgs+=(openbox)
@@ -31,8 +32,16 @@ command -v websockify >/dev/null 2>&1 || need_pkgs+=(websockify)
 
 if [ "${#need_pkgs[@]}" -gt 0 ]; then
   say "PKGS_INSTALL: ${need_pkgs[*]}"
-  sudo apt-get update -qq >/dev/null 2>&1 || true
-  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${need_pkgs[@]}" >/dev/null 2>&1 || true
+  # Runner apt mirrors occasionally stall; every call is bounded so a bad
+  # mirror costs minutes, not the whole session.
+  sudo env DEBIAN_FRONTEND=noninteractive timeout 240 apt-get \
+    -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 \
+    -o Acquire::Retries=0 -o Acquire::ForceIPv4=true update -qq >/dev/null 2>&1 \
+    || say "PKGS_UPDATE_SKIPPED"
+  sudo env DEBIAN_FRONTEND=noninteractive timeout 420 apt-get \
+    -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 \
+    -o Acquire::Retries=0 -o Acquire::ForceIPv4=true install -y -qq "${need_pkgs[@]}" \
+    >/dev/null 2>&1 || say "PKGS_INSTALL_PARTIAL"
 fi
 
 CHROME=""
@@ -44,7 +53,13 @@ for candidate in google-chrome google-chrome-stable chromium chromium-browser; d
 done
 if [ -z "$CHROME" ]; then
   say "PKGS_INSTALL: chromium"
-  sudo apt-get install -y -qq chromium >/dev/null 2>&1 || sudo apt-get install -y -qq chromium-browser >/dev/null 2>&1 || true
+  sudo env DEBIAN_FRONTEND=noninteractive timeout 420 apt-get \
+    -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 \
+    -o Acquire::Retries=0 -o Acquire::ForceIPv4=true install -y -qq chromium >/dev/null 2>&1 \
+    || sudo env DEBIAN_FRONTEND=noninteractive timeout 420 apt-get \
+    -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 \
+    -o Acquire::Retries=0 -o Acquire::ForceIPv4=true install -y -qq chromium-browser >/dev/null 2>&1 \
+    || true
   for candidate in chromium chromium-browser; do
     if command -v "$candidate" >/dev/null 2>&1; then
       CHROME="$(command -v "$candidate")"
@@ -62,15 +77,16 @@ fi
 # --------------------------------------------------------------------------
 # 2. restore the encrypted profile (best effort)
 # --------------------------------------------------------------------------
+say "BOOT_STAGE: profile"
 mkdir -p /tmp/chrome-profile
 rm -f /tmp/prof.enc /tmp/prof.tar.gz
 
 if bash _shared/callback.sh download_small browser_profiles \
       "profile_${PROFILE}.tar.gz.enc" /tmp/prof.enc >/dev/null 2>&1; then
   if [ -s /tmp/prof.enc ] && \
-     openssl enc -d -aes-256-cbc -pbkdf2 -pass env:APPS_SCRIPT_TOKEN \
+     timeout 90 openssl enc -d -aes-256-cbc -pbkdf2 -pass env:APPS_SCRIPT_TOKEN \
        -in /tmp/prof.enc -out /tmp/prof.tar.gz 2>/dev/null; then
-    tar xzf /tmp/prof.tar.gz -C /tmp/chrome-profile 2>/dev/null || true
+    timeout 120 tar xzf /tmp/prof.tar.gz -C /tmp/chrome-profile 2>/dev/null || true
     say "PROFILE_RESTORED: ${PROFILE}"
   else
     say "PROFILE_RESTORE_SKIPPED"
@@ -87,6 +103,7 @@ rm -f /tmp/chrome-profile/DevToolsActivePort 2>/dev/null || true
 # --------------------------------------------------------------------------
 # 3. X + window manager
 # --------------------------------------------------------------------------
+say "BOOT_STAGE: x"
 export DISPLAY="$DISPLAY_NUM"
 
 if ! ( command -v xdpyinfo >/dev/null 2>&1 && xdpyinfo -display "$DISPLAY_NUM" >/dev/null 2>&1 ); then
@@ -141,7 +158,7 @@ echo "::add-mask::${VNC_PIN}"
 chmod 600 /tmp/vnc.pin
 
 rm -f /tmp/vnc.pass
-x11vnc -storepasswd "$VNC_PIN" /tmp/vnc.pass >/tmp/x11vnc_store.log 2>&1
+timeout 30 x11vnc -storepasswd "$VNC_PIN" /tmp/vnc.pass >/tmp/x11vnc_store.log 2>&1 </dev/null
 chmod 600 /tmp/vnc.pass
 
 x11vnc -display "$DISPLAY_NUM" -rfbauth /tmp/vnc.pass -rfbport "$VNC_PORT" \
@@ -167,3 +184,4 @@ fi
 
 say "NOVNC_LOCAL_OK"
 say "BROWSER_BOOT_OK"
+( umask 077; printf '%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > /tmp/browser_ready )

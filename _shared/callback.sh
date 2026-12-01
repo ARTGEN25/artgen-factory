@@ -256,10 +256,23 @@ do_download_small() {
 
   # content_base64 is consumed here and never printed, so no mask line is needed
   # (masking a multi-MB blob would itself pollute the log).
-  if ! RESP="$resp" DEST="$dest" python3 - <<'PY'; then
+  #
+  # The response is staged in a file, not an environment variable: a single env
+  # value above ~128KB blows past ARG_MAX and python dies with "Argument list
+  # too long" before it can decode anything.
+  local respfile
+  respfile="$(mktemp /tmp/artgen_dl.XXXXXX)" || {
+    echo "DOWNLOAD_ERROR: temp file failed" >&2
+    return 1
+  }
+  chmod 600 "$respfile" 2>/dev/null || true
+  printf '%s' "$resp" > "$respfile"
+
+  if ! RESPFILE="$respfile" DEST="$dest" python3 - <<'PY'; then
 import base64, json, os, sys
 
-raw = os.environ.get("RESP", "")
+with open(os.environ.get("RESPFILE", ""), "r", encoding="utf-8", errors="replace") as fh:
+    raw = fh.read()
 dest = os.environ.get("DEST", "")
 try:
     data = json.loads(raw)
@@ -307,9 +320,11 @@ fd = os.open(dest, os.O_WRONLY | os.O_TRUNC | os.O_CREAT, 0o600)
 with os.fdopen(fd, "wb") as fh:
     fh.write(blob)
 PY
+    rm -f "$respfile"
     echo "DOWNLOAD_ERROR: decode failed" >&2
     return 1
   fi
+  rm -f "$respfile"
 
   echo "DOWNLOAD_SMALL_OK"
 }

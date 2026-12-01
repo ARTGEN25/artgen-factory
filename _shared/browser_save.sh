@@ -27,6 +27,18 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 [ -d "$SRC" ] || { echo "PROFILE_SAVE_SKIPPED: no profile directory"; exit 0; }
 
+# A run that never reached a usable browser must not overwrite a good profile
+# with an empty one (cancelled boot, apt failure, chrome crash).
+if [ ! -f /tmp/browser_ready ]; then
+  echo "PROFILE_SAVE_SKIPPED: browser never booted"
+  exit 0
+fi
+
+if [ ! -f "$SRC/Default/Preferences" ] && [ ! -f "$SRC/Local State" ]; then
+  echo "PROFILE_SAVE_SKIPPED: profile has no chrome state"
+  exit 0
+fi
+
 cleanup_paths() {
   rm -rf "$WORK" "$TAR" "$OUT" 2>/dev/null || true
 }
