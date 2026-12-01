@@ -1,0 +1,23 @@
+{
+  "title": "Cloud coding wins",
+  "hook": "Your laptop is the bottleneck.",
+  "cta": "Build in the cloud.",
+  "palette": ["#070b18", "#12203c", "#22d3ee", "#a78bfa"],
+  "scenes": [
+    {
+      "kicker": "01",
+      "text": "Boots in seconds, not minutes",
+      "highlight": ["seconds"]
+    },
+    {
+      "kicker": "02",
+      "text": "16 GB runners do the heavy work",
+      "highlight": ["16 GB"]
+    },
+    {
+      "kicker": "03",
+      "text": "Same repo, same tools, zero setup",
+      "highlight": ["zero setup"]
+    }
+  ]
+}

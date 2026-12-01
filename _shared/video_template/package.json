@@ -1,0 +1,25 @@
+{
+  "name": "artgen-video-template",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Pre-wired Remotion 4 starter for ARTGEN video jobs",
+  "scripts": {
+    "studio": "remotion studio src/index.ts",
+    "typecheck": "tsc --noEmit",
+    "render": "remotion render src/index.ts MainVideo out/raw.mp4 --concurrency=3",
+    "still": "remotion still src/index.ts MainVideo out/frame.png --frame=30"
+  },
+  "dependencies": {
+    "@remotion/cli": "4.0.548",
+    "@remotion/media-utils": "4.0.548",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "remotion": "4.0.548"
+  },
+  "devDependencies": {
+    "@types/node": "22.10.2",
+    "@types/react": "18.3.18",
+    "@types/react-dom": "18.3.5",
+    "typescript": "5.7.2"
+  }
+}

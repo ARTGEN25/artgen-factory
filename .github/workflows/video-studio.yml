@@ -1,0 +1,235 @@
+name: Video Studio
+
+# VIDEO_STUDIO: topic -> narrated MP4 with word-synced captions, rendered with
+# Remotion 4 and uploaded to Drive. The brain only learns the outcome through
+# TASK_RESULT on the way out.
+#
+# Contract with artgen-gateway/api/dispatch.js: these exact four inputs.
+
+on:
+  workflow_dispatch:
+    inputs:
+      task_id:
+        description: Optional task id
+        required: false
+        default: ''
+        type: string
+      topic:
+        description: What the video should be about
+        required: true
+        type: string
+      format:
+        description: 'Aspect ratio: 9:16 or 16:9'
+        required: false
+        default: '9:16'
+        type: string
+      raw_folder:
+        description: Optional Drive folder with raw footage (context only)
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  video:
+    name: VIDEO_STUDIO
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      APPS_SCRIPT_URL: ${{ secrets.APPS_SCRIPT_URL }}
+      APPS_SCRIPT_TOKEN: ${{ secrets.APPS_SCRIPT_TOKEN }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      RUN_ID: ${{ github.run_id }}
+      TASK_ID: ${{ inputs.task_id }}
+      TOPIC: ${{ inputs.topic }}
+      FORMAT_IN: ${{ inputs.format }}
+      RAW_FOLDER: ${{ inputs.raw_folder }}
+      MODEL: opencode/deepseek-v4.1-flash-free
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Disk clean
+        run: bash _shared/disk_clean.sh
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - name: Cache Remotion deps
+        id: depcache
+        uses: actions/cache@v4
+        with:
+          path: _shared/video_template/node_modules
+          key: ${{ runner.os }}-video-nm-${{ hashFiles('_shared/video_template/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-video-nm-
+
+      - name: Toolchain
+        run: |
+          set -euo pipefail
+          if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+            sudo env DEBIAN_FRONTEND=noninteractive timeout 300 apt-get \
+              -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 \
+              -o Acquire::Retries=0 -o Acquire::ForceIPv4=true install -y -qq ffmpeg >/dev/null 2>&1 || true
+          fi
+          python3 -m pip install --quiet --disable-pip-version-check edge-tts
+
+          CHROME="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser || true)"
+          echo "CHROME_BIN=$CHROME" >> "$GITHUB_ENV"
+
+          ffmpeg -version | head -n 1
+          python3 -c "import edge_tts, importlib.metadata as m; print('edge_tts', m.version('edge-tts'))"
+          echo "TOOLS_OK chrome=${CHROME:-none}"
+
+      - name: Prepare work dir
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/video_work
+          mkdir -p /tmp/video_work
+          cp -a _shared/video_template/. /tmp/video_work/
+          cp _shared/video_audio.py /tmp/video_work/video_audio.py
+          chmod +x /tmp/video_work/video_audio.py
+
+          cd /tmp/video_work
+          if [ ! -d node_modules ]; then
+            echo "NPM_CI: cache miss"
+            npm ci --no-audit --no-fund
+          else
+            echo "NPM_CI: cache hit"
+          fi
+          mkdir -p out public
+
+          npx tsc --noEmit
+          echo "TEMPLATE_TSC_OK deps=$(ls node_modules | wc -l)"
+
+      - name: Install opencode
+        run: |
+          set -euo pipefail
+          curl -fsSL https://opencode.ai/v2/install | bash >/tmp/opencode_install.log 2>&1
+          export PATH="$HOME/.opencode/bin:$PATH"
+          mkdir -p /tmp/video_work/.opencode/skills
+          cp -a .opencode/skills/video-studio /tmp/video_work/.opencode/skills/
+          opencode --version
+
+      - name: Generate video
+        run: |
+          set -uo pipefail
+          export PATH="$HOME/.opencode/bin:$PATH"
+
+          PROMPT_TEXT="Use the video-studio skill to produce a finished video. Topic: ${TOPIC} . Aspect ratio: ${FORMAT_IN:-9:16} . Work only inside /tmp/video_work. The deliverable must be /tmp/video_work/out/final.mp4 with narration, word-synced captions and motion graphics, verified with ffprobe."
+          if [ -n "${RAW_FOLDER:-}" ]; then
+            PROMPT_TEXT="$PROMPT_TEXT Optional raw footage folder for context: ${RAW_FOLDER}."
+          fi
+
+          RC=0
+          ( cd /tmp/video_work && timeout 2400 opencode run --auto --model "$MODEL" "$PROMPT_TEXT" ) \
+            >/tmp/video_studio.log 2>&1 || RC=$?
+
+          echo "AGENT_RUN_DONE exit=$RC log_lines=$(wc -l < /tmp/video_studio.log 2>/dev/null || echo 0)"
+          tail -n 3 /tmp/video_studio.log 2>/dev/null | cut -c1-200 || true
+          [ "$RC" -eq 0 ]
+
+      - name: Verify output
+        if: always()
+        run: |
+          set -uo pipefail
+          OUT=/tmp/video_work/out/final.mp4
+          echo "FAILED" > /tmp/video_status
+          echo "video not produced" > /tmp/video_summary
+
+          if [ ! -s "$OUT" ]; then
+            echo "VIDEO_CHECK_FAIL: missing $OUT"
+            ls -la /tmp/video_work/out 2>/dev/null || true
+            exit 0
+          fi
+
+          BYTES="$(wc -c < "$OUT" | tr -d ' ')"
+          PROBE="$(ffprobe -v error -print_format json -show_format -show_streams "$OUT" 2>/dev/null || true)"
+          SUMMARY="$(PROBE_JSON="$PROBE" python3 - <<'PY'
+          import json, os
+          try:
+              data = json.loads(os.environ.get("PROBE_JSON") or "{}")
+          except Exception:
+              data = {}
+          streams = data.get("streams") or []
+          video = [s for s in streams if s.get("codec_type") == "video"]
+          audio = [s for s in streams if s.get("codec_type") == "audio"]
+          dur = float((data.get("format") or {}).get("duration") or 0)
+          w = video[0].get("width") if video else 0
+          h = video[0].get("height") if video else 0
+          print(f"duration={dur:.2f}s video={len(video)} audio={len(audio)} res={w}x{h}")
+          ok = bool(video) and bool(audio) and dur > 0.5
+          open("/tmp/video_check.env", "w").write(("OK" if ok else "FAILED") + "\n" + (f"{dur:.2f}s {w}x{h}" if ok else "invalid streams") + "\n")
+          PY
+          )"
+          echo "VIDEO_CHECK: ${SUMMARY} bytes=${BYTES}"
+
+          if [ -s /tmp/video_check.env ] && [ "$(sed -n '1p' /tmp/video_check.env)" = "OK" ]; then
+            echo "OK" > /tmp/video_status
+            sed -n '2p' /tmp/video_check.env > /tmp/video_summary
+            echo "VIDEO_OK"
+          else
+            echo "VIDEO_CHECK_FAIL: no valid video+audio pair"
+          fi
+
+      - name: Upload to Drive
+        if: always()
+        run: |
+          set -uo pipefail
+          OUT=/tmp/video_work/out/final.mp4
+          if [ ! -s "$OUT" ] || [ "$(cat /tmp/video_status 2>/dev/null)" != "OK" ]; then
+            echo "UPLOAD_SKIPPED: no valid final.mp4"
+            exit 0
+          fi
+
+          NAME="video_${TASK_ID:-$(date +%s)}.mp4"
+          if bash _shared/callback.sh upload video_renders "$OUT" "$NAME" video/mp4 | tee /tmp/upload.log; then
+            grep -E "DRIVE_UPLOADED: video_renders/" /tmp/upload.log >> /tmp/video_summary || echo "UPLOAD_OK $NAME" >> /tmp/video_summary
+            echo "UPLOAD_OK"
+          else
+            echo "UPLOAD_FAILED" >> /tmp/video_summary
+            echo "UPLOAD_FAIL"
+          fi
+
+      - name: Report task result
+        if: always()
+        run: |
+          set -uo pipefail
+          [ -n "${TASK_ID:-}" ] || { echo "TASK_RESULT_SKIPPED: no task_id"; exit 0; }
+
+          STATUS="FAILED"
+          [ "$(cat /tmp/video_status 2>/dev/null)" = "OK" ] && grep -q "DRIVE_UPLOADED: video_renders/" /tmp/upload.log 2>/dev/null && STATUS="OK"
+
+          RESULT_JSON="$(STATUS="$STATUS" python3 - <<'PY'
+          import json, os
+          summary = ""
+          try:
+              with open("/tmp/video_summary", "r", encoding="utf-8") as fh:
+                  summary = " ".join(fh.read().split())
+          except Exception:
+              summary = ""
+          if not summary:
+              summary = "video job finished without a validated render"
+          payload = {
+              "event_type": "TASK_RESULT",
+              "task_id": os.environ.get("TASK_ID", ""),
+              "status": os.environ.get("STATUS", "FAILED"),
+              "summary": summary[:900],
+              "run_url": "https://github.com/%s/actions/runs/%s" % (
+                  os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("RUN_ID", "")),
+          }
+          print(json.dumps(payload))
+          PY
+          )"
+
+          bash _shared/callback.sh post "$RESULT_JSON" || true
+          echo "TASK_RESULT_SENT status=${STATUS}"
