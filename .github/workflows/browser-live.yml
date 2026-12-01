@@ -166,6 +166,33 @@ jobs:
           echo "AGENT_RUN_DONE exit=$RC log_lines=$(wc -l < /tmp/browser_agent.log 2>/dev/null || echo 0)"
           [ "$RC" -eq 0 ]
 
+      - name: Browser evidence
+        if: always() && inputs.prompt != 'manual'
+        run: |
+          set -uo pipefail
+          python3 - <<'PY' || echo "BROWSER_PAGE: unavailable"
+          import json, urllib.request
+          from urllib.parse import urlsplit
+
+          try:
+              with urllib.request.urlopen("http://127.0.0.1:9222/json/list", timeout=10) as fh:
+                  targets = json.load(fh)
+          except Exception:
+              print("BROWSER_PAGE: unavailable")
+              raise SystemExit(0)
+
+          pages = [t for t in targets if t.get("type") == "page"]
+          if not pages:
+              print("BROWSER_PAGE: no page target")
+              raise SystemExit(0)
+
+          # Query strings can carry tokens; only scheme/host/path are reported.
+          for t in pages:
+              parts = urlsplit(t.get("url") or "")
+              safe = "{}://{}{}".format(parts.scheme, parts.netloc, parts.path) if parts.scheme else ""
+              print("BROWSER_PAGE: title=%r url=%s" % (t.get("title") or "", safe or "about:blank"))
+          PY
+
       - name: Keepalive
         if: inputs.prompt == 'manual'
         run: |
