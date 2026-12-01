@@ -1,0 +1,199 @@
+name: Dev Bridge (Side A)
+
+# DEV_BRIDGE Side A: gives a laptop a live shell + preview URL on this runner.
+# The runner is ephemeral; the brain only learns about it through SESSION_READY,
+# and every cleanup path posts SESSION_CLOSED.
+#
+# Contract with artgen-gateway/api/dispatch.js: these exact four inputs.
+
+on:
+  workflow_dispatch:
+    inputs:
+      task_id:
+        description: Optional task id
+        required: false
+        default: ''
+        type: string
+      ssh_pubkey:
+        description: Optional SSH public key (appended to authorized_keys)
+        required: false
+        default: ''
+        type: string
+      preview_port:
+        description: Port the dev server will listen on
+        required: false
+        default: '3000'
+        type: string
+      project_name:
+        description: Work directory name under /tmp/work
+        required: false
+        default: 'app'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  bridge:
+    name: DEV_BRIDGE
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      APPS_SCRIPT_URL: ${{ secrets.APPS_SCRIPT_URL }}
+      APPS_SCRIPT_TOKEN: ${{ secrets.APPS_SCRIPT_TOKEN }}
+      RUN_ID: ${{ github.run_id }}
+      TASK_ID: ${{ inputs.task_id }}
+      PROJECT_NAME: ${{ inputs.project_name }}
+      PREVIEW_PORT_IN: ${{ inputs.preview_port }}
+      SSH_PUBKEY: ${{ inputs.ssh_pubkey }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Disk clean
+        run: bash _shared/disk_clean.sh
+
+      - name: Session bootstrap
+        run: |
+          set -euo pipefail
+
+          # 64 hex chars, masked before it ever reaches another command.
+          BRIDGE_TOKEN="$(openssl rand -hex 32)"
+          echo "::add-mask::$BRIDGE_TOKEN"
+          ( umask 077; printf '%s\n' "$BRIDGE_TOKEN" > /tmp/bridge.token )
+          chmod 600 /tmp/bridge.token
+
+          PROJ="$(printf '%s' "${PROJECT_NAME:-app}" | tr -cd 'A-Za-z0-9_-' | cut -c1-40)"
+          [ -n "$PROJ" ] || PROJ="app"
+          echo "PROJECT_DIR=/tmp/work/$PROJ" >> "$GITHUB_ENV"
+          mkdir -p "/tmp/work/$PROJ"
+
+          case "${PREVIEW_PORT_IN:-3000}" in
+            ''|*[!0-9]*) PREVIEW_PORT=3000 ;;
+            *) PREVIEW_PORT="${PREVIEW_PORT_IN}" ;;
+          esac
+          if [ "$PREVIEW_PORT" -lt 1 ] || [ "$PREVIEW_PORT" -gt 65535 ]; then
+            PREVIEW_PORT=3000
+          fi
+          echo "PREVIEW_PORT=$PREVIEW_PORT" >> "$GITHUB_ENV"
+
+          if [ -n "${SSH_PUBKEY:-}" ]; then
+            mkdir -p "$HOME/.ssh"
+            chmod 700 "$HOME/.ssh"
+            printf '%s\n' "$SSH_PUBKEY" >> "$HOME/.ssh/authorized_keys"
+            chmod 600 "$HOME/.ssh/authorized_keys"
+          fi
+
+          echo "BOOTSTRAP_OK project=$PROJ port=$PREVIEW_PORT"
+
+      - name: Start dev agent
+        run: |
+          set -euo pipefail
+          python3 _shared/dev_agent.py \
+            --work-dir "$PROJECT_DIR" \
+            --token-file /tmp/bridge.token \
+            >/tmp/dev_agent.log 2>&1 &
+          AGENT_PID=$!
+          echo "$AGENT_PID" > /tmp/dev_agent.pid
+
+          TOKEN="$(cat /tmp/bridge.token)"
+          for _ in $(seq 1 30); do
+            if curl -fsS --max-time 2 \
+                 -H "Authorization: Bearer $TOKEN" \
+                 http://127.0.0.1:2222/health >/dev/null 2>&1; then
+              echo "AGENT_HEALTH_OK"
+              exit 0
+            fi
+            sleep 1
+          done
+
+          echo "AGENT_HEALTH_FAIL"
+          tail -5 /tmp/dev_agent.log || true
+          exit 1
+
+      - name: Tunnels
+        run: |
+          set -euo pipefail
+          bash _shared/tunnel_mgr.sh start dev 2222
+          bash _shared/tunnel_mgr.sh start preview "$PREVIEW_PORT"
+
+          TUNNEL_URL="$(cat /tmp/cf_dev.url)"
+          PREVIEW_URL="$(cat /tmp/cf_preview.url)"
+          echo "::add-mask::$TUNNEL_URL"
+          echo "::add-mask::$PREVIEW_URL"
+
+          {
+            echo "TUNNEL_URL=$TUNNEL_URL"
+            echo "PREVIEW_URL=$PREVIEW_URL"
+          } >> "$GITHUB_ENV"
+
+          echo "TUNNELS_READY"
+
+      - name: Announce session
+        run: |
+          set -euo pipefail
+          TUNNEL_URL="$(cat /tmp/cf_dev.url)"
+          PREVIEW_URL="$(cat /tmp/cf_preview.url)"
+          BRIDGE_TOKEN="$(cat /tmp/bridge.token)"
+
+          SESSION_JSON="$(BRIDGE_TOKEN="$BRIDGE_TOKEN" \
+                          TUNNEL_URL="$TUNNEL_URL" \
+                          PREVIEW_URL="$PREVIEW_URL" \
+                          python3 - <<'PY'
+          import json, os
+          print(json.dumps({
+              "event_type": "SESSION_READY",
+              "mode": "DEV_BRIDGE",
+              "run_id": os.environ["RUN_ID"],
+              "task_id": os.environ.get("TASK_ID", ""),
+              "tunnel_url": os.environ["TUNNEL_URL"],
+              "preview_url": os.environ["PREVIEW_URL"],
+              "pin": os.environ["BRIDGE_TOKEN"],
+              "ttl_sec": 20400,
+              "project_name": os.environ.get("PROJECT_NAME", ""),
+          }))
+          PY
+          )"
+
+          bash _shared/callback.sh post "$SESSION_JSON"
+          echo "SESSION_ANNOUNCED"
+
+      - name: Keepalive
+        run: |
+          set -uo pipefail
+          bash _shared/watchdog.sh 20400 "$RUN_ID" >/tmp/watchdog.log 2>&1 &
+
+          AGENT_PID="$(cat /tmp/dev_agent.pid)"
+          while kill -0 "$AGENT_PID" 2>/dev/null; do
+            if [ -f /tmp/artgen_stop_requested ]; then
+              echo "STOP_REQUESTED"
+              break
+            fi
+            sleep 5
+          done
+          echo "KEEPALIVE_EXIT"
+
+      - name: Session cleanup
+        if: always()
+        run: |
+          set -uo pipefail
+          bash _shared/tunnel_mgr.sh stop dev || true
+          bash _shared/tunnel_mgr.sh stop preview || true
+
+          if [ -f /tmp/dev_agent.pid ]; then
+            kill "$(cat /tmp/dev_agent.pid)" 2>/dev/null || true
+          fi
+
+          SESSION_JSON="$(python3 - <<'PY'
+          import json, os
+          print(json.dumps({
+              "event_type": "SESSION_CLOSED",
+              "run_id": os.environ.get("RUN_ID", ""),
+              "force": True,
+              "status": "DONE",
+          }))
+          PY
+          )"
+
+          bash _shared/callback.sh post "$SESSION_JSON" || true
+          echo "CLEANUP_DONE"
