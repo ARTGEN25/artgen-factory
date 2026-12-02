@@ -126,6 +126,47 @@ jobs:
           npx tsc --noEmit
           echo "TEMPLATE_TSC_OK deps=$(ls node_modules | wc -l)"
 
+      - name: Fetch raw assets
+        if: ${{ inputs.raw_folder != '' }}
+        run: |
+          set -uo pipefail
+          SUB="video_assets/${RAW_FOLDER}"
+          DEST=/tmp/video_work/public/assets
+          mkdir -p "$DEST"
+
+          if ! bash _shared/callback.sh list_assets "$SUB" > /tmp/asset_list.json 2>/tmp/asset_list.err; then
+            echo "ASSET_LIST_WARN: ${SUB} unavailable; continuing with motion graphics only"
+            exit 0
+          fi
+
+          COUNT="$(python3 -c 'import json;print(len(json.load(open("/tmp/asset_list.json"))))' 2>/dev/null || echo 0)"
+          echo "ASSET_LIST_OK count=${COUNT} sub=${SUB}"
+
+          python3 - <<'PY' > /tmp/asset_names.txt
+          import json
+          try:
+              files = json.load(open("/tmp/asset_list.json"))
+          except Exception:
+              files = []
+          for f in files:
+              name = str(f.get("name") or "")
+              if not name or "/" in name or name in (".", ".."):
+                  continue
+              print(name)
+          PY
+
+          OK=0
+          while IFS= read -r name; do
+            [ -n "$name" ] || continue
+            if bash _shared/callback.sh download_chunked "$SUB" "$name" "$DEST/$name" >/tmp/asset_dl.log 2>&1; then
+              echo "ASSET_OK ${name} $(grep -o 'bytes=[0-9]*' /tmp/asset_dl.log | head -n 1)"
+              OK=$(( OK + 1 ))
+            else
+              echo "ASSET_WARN: ${name} download failed"
+            fi
+          done < /tmp/asset_names.txt
+          echo "ASSET_DOWNLOAD_OK count=${OK}/${COUNT}"
+
       - name: Install opencode
         run: |
           set -euo pipefail
@@ -142,7 +183,7 @@ jobs:
 
           PROMPT_TEXT="Use the video-studio skill to produce a finished video. Topic: ${TOPIC} . Aspect ratio: ${FORMAT_IN:-9:16} . Work only inside /tmp/video_work. The deliverable must be /tmp/video_work/out/final.mp4 with narration, word-synced captions and motion graphics, verified with ffprobe."
           if [ -n "${RAW_FOLDER:-}" ]; then
-            PROMPT_TEXT="$PROMPT_TEXT Optional raw footage folder for context: ${RAW_FOLDER}."
+            PROMPT_TEXT="$PROMPT_TEXT Raw footage/stills (and an optional music bed) are already in /tmp/video_work/public/assets/ from Drive folder ${RAW_FOLDER}. Use them as scene media where they fit, and pass any music file with --bgm so the narration stays on top."
           fi
 
           RC=0

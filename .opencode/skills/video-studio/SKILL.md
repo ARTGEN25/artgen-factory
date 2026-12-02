@@ -104,6 +104,24 @@ Keep these on (they are in `src/Looks.tsx` and already wired in `MainVideo`):
 - If the narration is dense, shorten the script — never shrink the type below
   `width * 0.045` (portrait).
 
+## Real footage (`public/assets/`)
+
+When the task ships a raw-folder, the workflow pre-downloads every file into
+`public/assets/`. Use only files that actually exist (`ls public/assets`).
+
+- Stills (`jpg/png/webp`) go through `media.type: "image"`; video
+  (`mp4/mov/webm`) through `media.type: "video"`. The template already renders
+  `<Img>` / `<OffthreadVideo>` with a slow Ken Burns push, a readability scrim,
+  and the existing text overlay on top — do not stack another full-screen
+  gradient over it.
+- One media clip per beat, and only where it carries the claim. Motion graphics
+  remain the default for beats without footage; never force a bad clip.
+- Media is muted by design: narration and the bed live in `voice.mp3`.
+- Keep text out of the frame's busiest area; the scrim is a floor, not a licence
+  to put white type on white sky.
+- If an asset is huge or the wrong aspect, prefer `object-fit: cover` crops over
+  letterboxing, and cut to motion graphics instead of stretching.
+
 ## Layout archetypes (pick one, then commit)
 
 Choose based on the topic; do not reuse the list card every time.
@@ -143,11 +161,31 @@ python3 video_audio.py --script script.txt --out-dir public --voice en-US-Andrew
 
 Hindi narration: `--voice hi-IN-MadhurNeural`. Must print `AUDIO_OK ... words=N`.
 
+With a music bed (any audio file already in `public/assets/`):
+
+```sh
+python3 video_audio.py --script script.txt --out-dir public --bgm public/assets/bgm.mp3
+```
+
+The bed is looped to the narration length and ducked under the voice, so never
+add a second `<Audio>` for music. If the mix fails it falls back to voice-only
+(`AUDIO_BGM` / `AUDIO_WARN` says which) — never fail the job over BGM.
+
 ### 3. Storyboard
 
 Write `public/storyboard.json` (title, hook, cta, palette, 3-5 scenes with
 `kicker`, `text`, `highlight`). `highlight` entries must be exact substrings of
 `text` and short (1-2 words).
+
+A scene may also carry real media:
+
+```json
+{"kicker": "02", "text": "16 GB runners do the heavy work",
+ "media": {"type": "video", "src": "assets/shot-02.mp4"}}
+```
+
+`type` is `video` or `image`; `src` is relative to `public/`. See
+"Real footage" below before using it.
 
 ### 4. Look + build
 
@@ -195,6 +233,8 @@ Fix and re-render once. Two failed renders, then report.
 - `tsc` error: fix the TSX; never silence types.
 - Browser error: keep the `CHROME_BIN` flag.
 - Missing `voice.mp3` / `words.json`: regenerate with `video_audio.py`.
+- Media scene fails to load: check the exact `src` under `public/assets/`;
+  a missing file must fall back to the motion-graphics beat, not break `tsc`.
 - `delayRender` without `continueRender` hangs the render — always pair them.
 - Two failed render attempts: stop and report the exact error plus `ls public out`.
 

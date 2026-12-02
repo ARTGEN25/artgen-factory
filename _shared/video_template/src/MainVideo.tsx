@@ -5,7 +5,9 @@ import {
   Audio,
   continueRender,
   delayRender,
+  Img,
   interpolate,
+  OffthreadVideo,
   staticFile,
   useCurrentFrame,
   useVideoConfig,
@@ -16,10 +18,18 @@ import {enter, punch} from './motion';
 
 export type VideoFormat = '9:16' | '16:9';
 
+export type SceneMedia = {
+  type: 'video' | 'image';
+  /** Path under public/, e.g. "assets/shot-01.mp4". */
+  src: string;
+};
+
 export type Scene = {
   text: string;
   highlight?: string[];
   kicker?: string;
+  /** Optional real footage/still behind the text (Ken Burns drift). */
+  media?: SceneMedia;
 };
 
 export type Storyboard = {
@@ -297,49 +307,95 @@ export const MainVideo: React.FC<MainVideoProps> = ({format, storyboard}) => {
           extrapolateLeft: 'clamp',
           extrapolateRight: 'clamp',
         });
+        const media = scene.media;
+        // Ken Burns: a slow push + lateral drift keeps stills alive without
+        // the "slideshow" look. Clamped so the layer never snaps.
+        const kenBurns = interpolate(local, [0, Math.max(1, perScene)], [0, 1], {
+          extrapolateLeft: 'clamp',
+          extrapolateRight: 'clamp',
+        });
+        const mediaScale = 1.05 + kenBurns * 0.09;
+        const mediaShift = (isPortrait ? -2.5 : -3.5) + kenBurns * (isPortrait ? 5 : 7);
+
         return (
           <AbsoluteFill
             key={`${scene.text}-${index}`}
-            style={{
-              alignItems: isPortrait ? 'flex-start' : 'center',
-              justifyContent: 'center',
-              padding: width * 0.1,
-              opacity: enterValue * exit,
-              transform: `translateY(${(1 - enterValue) * 60}px)`,
-            }}
+            style={{opacity: enterValue * exit}}
           >
-            <div
+            {media ? (
+              <AbsoluteFill style={{overflow: 'hidden'}}>
+                {media.type === 'video' ? (
+                  <OffthreadVideo
+                    src={staticFile(media.src)}
+                    muted
+                    style={{
+                      width: '100%',
+                      height: '100%',
+                      objectFit: 'cover',
+                      transform: `scale(${mediaScale}) translateX(${mediaShift}%)`,
+                    }}
+                  />
+                ) : (
+                  <Img
+                    src={staticFile(media.src)}
+                    style={{
+                      width: '100%',
+                      height: '100%',
+                      objectFit: 'cover',
+                      transform: `scale(${mediaScale}) translateX(${mediaShift}%)`,
+                    }}
+                  />
+                )}
+                {/* Scrim so the existing text overlay stays legible on any frame. */}
+                <AbsoluteFill
+                  style={{
+                    background:
+                      'linear-gradient(180deg, rgba(2,4,10,0.18) 0%, rgba(2,4,10,0.38) 42%, rgba(2,4,10,0.84) 100%)',
+                  }}
+                />
+              </AbsoluteFill>
+            ) : null}
+            <AbsoluteFill
               style={{
-                fontSize: kickerSize,
-                color: accent,
-                fontWeight: 700,
-                letterSpacing: kickerSize * 0.2,
-                marginBottom: width * 0.02,
+                alignItems: isPortrait ? 'flex-start' : 'center',
+                justifyContent: 'center',
+                padding: width * 0.1,
+                transform: `translateY(${(1 - enterValue) * 60}px)`,
               }}
             >
-              {scene.kicker ?? String(index + 1).padStart(2, '0')}
-            </div>
-            <div
-              style={{
-                fontSize: sceneSize,
-                fontWeight: 800,
-                lineHeight: 1.1,
-                color: '#f8fbff',
-                maxWidth: width * 0.86,
-                textShadow: `0 ${width * 0.005}px ${width * 0.04}px rgba(0,0,0,0.6)`,
-              }}
-            >
-              {splitHighlighted(scene.text, scene.highlight, accent2)}
-            </div>
-            <div
-              style={{
-                marginTop: width * 0.045,
-                width: width * 0.22 * enterValue,
-                height: 5,
-                borderRadius: 999,
-                background: `linear-gradient(90deg, ${accent2}, ${accent})`,
-              }}
-            />
+              <div
+                style={{
+                  fontSize: kickerSize,
+                  color: accent,
+                  fontWeight: 700,
+                  letterSpacing: kickerSize * 0.2,
+                  marginBottom: width * 0.02,
+                }}
+              >
+                {scene.kicker ?? String(index + 1).padStart(2, '0')}
+              </div>
+              <div
+                style={{
+                  fontSize: sceneSize,
+                  fontWeight: 800,
+                  lineHeight: 1.1,
+                  color: '#f8fbff',
+                  maxWidth: width * 0.86,
+                  textShadow: `0 ${width * 0.005}px ${width * 0.04}px rgba(0,0,0,0.6)`,
+                }}
+              >
+                {splitHighlighted(scene.text, scene.highlight, accent2)}
+              </div>
+              <div
+                style={{
+                  marginTop: width * 0.045,
+                  width: width * 0.22 * enterValue,
+                  height: 5,
+                  borderRadius: 999,
+                  background: `linear-gradient(90deg, ${accent2}, ${accent})`,
+                }}
+              />
+            </AbsoluteFill>
           </AbsoluteFill>
         );
       })}

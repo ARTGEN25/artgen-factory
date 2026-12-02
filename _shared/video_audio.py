@@ -9,10 +9,15 @@ Usage:
     python3 video_audio.py --text "Three reasons cloud coding wins."
     python3 video_audio.py --script script.txt --out-dir public
     python3 video_audio.py --text "..." --voice hi-IN-MadhurNeural
+    python3 video_audio.py --script script.txt --bgm public/assets/bgm.mp3
 
 Outputs (inside --out-dir, default "public"):
-    voice.mp3   normalised narration
+    voice.mp3   normalised narration, with the BGM bed mixed in when --bgm is given
     words.json  [{"word": "...", "startMs": 120, "endMs": 410}, ...]
+
+--bgm is optional: the bed is looped to the narration length and ducked under
+the voice (sidechain compressor, static 0.14 volume as fallback). A missing or
+unreadable BGM never fails the job: it falls back to voice-only and warns.
 
 Exit codes: 0 ok, 1 any failure (never leaves a half-written words.json).
 """
@@ -79,24 +84,85 @@ async def synth(text: str, voice: str, raw_path: str, rate: str = "+0%") -> list
     die(f"tts failed after 3 attempts: {last_error}")
 
 
-def normalise(raw_path: str, out_path: str) -> None:
+ENCODE = ["-ar", "48000", "-ac", "1", "-codec:a", "libmp3lame", "-b:a", "192k"]
+
+
+def _loudnorm(raw_path: str, out_path: str) -> None:
     ffmpeg = require("ffmpeg")
-    loudnorm = (
-        "loudnorm=I=-14:TP=-1.5:LRA=11"
-    )
     cmd = [
         ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
         "-i", raw_path,
-        "-af", loudnorm,
-        "-ar", "48000", "-ac", "1",
-        "-codec:a", "libmp3lame", "-b:a", "192k",
-        out_path,
-    ]
+        "-af", "loudnorm=I=-14:TP=-1.5:LRA=11",
+    ] + ENCODE + [out_path]
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
         # A broken loudnorm filter must not lose the narration.
         shutil.copyfile(raw_path, out_path)
         print("AUDIO_WARN: loudnorm failed, kept clean mp3", file=sys.stderr)
+
+
+def _mix_bgm(voice_path: str, bgm_path: str, out_path: str, volume: float) -> bool:
+    """Duck the bed under the voice. Returns False when ffmpeg refuses."""
+    ffmpeg = require("ffmpeg")
+
+    # Preferred: a sidechain compressor keyed by the voice, so the bed drops
+    # only while somebody is speaking. Bed is pre-scaled to a sane level.
+    ducked = (
+        "[1:a]volume=0.35,aloop=loop=-1:size=2147483647[bg];"
+        "[0:a]asplit=2[voice][key];"
+        "[bg][key]sidechaincompress=threshold=0.03:ratio=10:attack=8:release=350[duck];"
+        "[voice][duck]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[out]"
+    )
+    cmd = [
+        ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+        "-i", voice_path, "-i", bgm_path,
+        "-filter_complex", ducked, "-map", "[out]",
+    ] + ENCODE + [out_path]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+        return True
+
+    # Fallback: a static low bed. Still mixed under the narration.
+    static = (
+        "[1:a]volume=%s,aloop=loop=-1:size=2147483647[bg];"
+        "[0:a][bg]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[out]"
+    ) % volume
+    cmd = [
+        ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+        "-i", voice_path, "-i", bgm_path,
+        "-filter_complex", static, "-map", "[out]",
+    ] + ENCODE + [out_path]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+        print("AUDIO_WARN: sidechain ducking failed, used static bed", file=sys.stderr)
+        return True
+
+    return False
+
+
+def normalise(raw_path: str, out_path: str, bgm_path: str = "", bgm_volume: float = 0.14) -> None:
+    ffmpeg = require("ffmpeg")
+    if not bgm_path:
+        _loudnorm(raw_path, out_path)
+        print("AUDIO_BGM: none (voice only)", file=sys.stderr)
+        return
+
+    if not os.path.isfile(bgm_path) or os.path.getsize(bgm_path) == 0:
+        _loudnorm(raw_path, out_path)
+        print(f"AUDIO_WARN: bgm not found ({os.path.basename(bgm_path)}), voice only", file=sys.stderr)
+        return
+
+    norm = out_path + ".voice.mp3"
+    _loudnorm(raw_path, norm)
+    if _mix_bgm(norm, bgm_path, out_path, bgm_volume):
+        print(f"AUDIO_BGM: ducked bed {os.path.basename(bgm_path)} @ {bgm_volume}", file=sys.stderr)
+    else:
+        shutil.copyfile(norm, out_path)
+        print("AUDIO_WARN: bgm mix failed, voice only", file=sys.stderr)
+    try:
+        os.remove(norm)
+    except OSError:
+        pass
 
 
 def probe_duration_ms(path: str) -> int:
@@ -119,6 +185,9 @@ def main() -> int:
     parser.add_argument("--voice", default=DEFAULT_VOICE, help=f"edge-tts voice (default {DEFAULT_VOICE})")
     parser.add_argument("--out-dir", default="public", help="output directory (default: public)")
     parser.add_argument("--rate", default="+0%", help="speaking rate, e.g. +8%%")
+    parser.add_argument("--bgm", default="", help="optional music bed mixed under the voice")
+    parser.add_argument("--bgm-volume", type=float, default=0.14,
+                        help="static bed volume used if ducking is unavailable (default 0.14)")
     args = parser.parse_args()
 
     text = args.text
@@ -139,7 +208,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="artgen_tts_") as tmp:
         raw_path = os.path.join(tmp, "raw.mp3")
         words = asyncio.run(synth(text, args.voice, raw_path, args.rate))
-        normalise(raw_path, out_path)
+        normalise(raw_path, out_path, args.bgm, args.bgm_volume)
 
     duration_ms = probe_duration_ms(out_path)
 
