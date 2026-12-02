@@ -288,7 +288,10 @@ class Handler(BaseHTTPRequestHandler):
         for rel, digest in files.items():
             norm = normalize_rel(rel)
             if norm is None:
-                continue
+                # A path that would escape the work dir is an attack (or a bug):
+                # fail loudly instead of silently pretending the file is gone.
+                return self._send_json(400, {"ok": False,
+                                             "error": "invalid path: %r" % rel})
             wanted[norm] = str(digest).strip().lower()
 
         local = scan_files(WORK_DIR)
