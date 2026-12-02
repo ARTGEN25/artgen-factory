@@ -210,7 +210,10 @@ jobs:
           set -uo pipefail
           OUT=/tmp/video_work/out/final.mp4
           echo "FAILED" > /tmp/video_status
-          echo "video not produced" > /tmp/video_summary
+          # Safeguard: keep the ledger/TASK_RESULT actionable instead of a bare
+          # "video not produced" — say what the agent actually left behind.
+          OUT_LIST="$(ls /tmp/video_work/out 2>/dev/null | tr '\n' ',' | sed 's/,$//')"
+          echo "video not produced: final.mp4 missing or empty (out/: ${OUT_LIST:-empty})" > /tmp/video_summary
 
           if [ ! -s "$OUT" ]; then
             echo "VIDEO_CHECK_FAIL: missing $OUT"
