@@ -5,6 +5,8 @@
 #   callback.sh post '<json>'                                  # JSON event -> brain
 #   callback.sh upload <subfolder> <file> [remote_name] [mime]  # direct Drive upload (no body bytes)
 #   callback.sh download_small <subfolder> <remote_name> <dest>
+#   callback.sh list_assets <subfolder> [prefix]                    # files[] JSON on stdout
+#   callback.sh download_chunked <subfolder> <remote_name> <dest>   # any size, 2MB slices
 #
 # Env: APPS_SCRIPT_URL, APPS_SCRIPT_TOKEN (never VERCEL_URL).
 #
@@ -21,7 +23,7 @@ APPS_SCRIPT_URL="${APPS_SCRIPT_URL:-}"
 APPS_SCRIPT_TOKEN="${APPS_SCRIPT_TOKEN:-}"
 
 usage() {
-  echo "usage: callback.sh {post|upload|download_small} ..." >&2
+  echo "usage: callback.sh {post|upload|download_small|list_assets|download_chunked} ..." >&2
   exit 2
 }
 
@@ -353,6 +355,158 @@ PY
   echo "DOWNLOAD_SMALL_OK"
 }
 
+# GET <action> key=value... -> response body on stdout.
+# Used for the read-only Drive helpers, which are paged so no single response
+# ever carries more than ~2MB of base64.
+brain_get() {
+  local action="$1"; shift
+  local args=( -fsSL --max-time 30 -G -H "x-artgen-token: $APPS_SCRIPT_TOKEN"
+               --data-urlencode "token=$APPS_SCRIPT_TOKEN"
+               --data-urlencode "action=$action" )
+  local kv
+  for kv in "$@"; do
+    args+=( --data-urlencode "$kv" )
+  done
+  curl "${args[@]}" "$APPS_SCRIPT_URL" 2>/dev/null
+}
+
+do_list_assets() {
+  local sub="$1" prefix="${2:-}"
+  [ -n "$sub" ] || usage
+
+  local resp
+  if ! resp="$(brain_get list_subfolder "subfolder=$sub" "prefix=$prefix")"; then
+    echo "LIST_ERROR: request failed" >&2
+    return 1
+  fi
+
+  # Print only the file array as JSON: the caller owns the shape, and no
+  # response envelope (or accidental secret) leaks into the log.
+  RESP="$resp" python3 - <<'PY'
+import json, os, sys
+
+raw = os.environ.get("RESP", "")
+try:
+    data = json.loads(raw)
+except Exception:
+    print("LIST_ERROR: response was not JSON", file=sys.stderr)
+    sys.exit(1)
+if not isinstance(data, dict):
+    data = {}
+inner = data.get("apps_script", data)
+if not isinstance(inner, dict):
+    inner = {}
+
+for key in ("upload_url", "tunnel_url", "preview_url", "pin", "content_base64"):
+    val = inner.get(key) or data.get(key)
+    if val:
+        for line in str(val).splitlines():
+            if line:
+                print("::add-mask::%s" % line)
+
+if str(inner.get("status", "")).strip().lower() == "error":
+    print("LIST_ERROR: %s" % str(inner.get("message") or inner.get("error") or "unknown")[:300],
+          file=sys.stderr)
+    sys.exit(1)
+
+files = inner.get("files") or []
+if not isinstance(files, list):
+    files = []
+clean = []
+for f in files:
+    if not isinstance(f, dict):
+        continue
+    clean.append({
+        "name": str(f.get("name") or ""),
+        "size": int(f.get("size") or 0),
+        "mime_type": str(f.get("mime_type") or ""),
+    })
+sys.stdout.write(json.dumps(clean, separators=(",", ":")))
+print("LIST_ASSETS_OK count=%d" % len(clean), file=sys.stderr)
+PY
+}
+
+do_download_chunked() {
+  local sub="$1" remote="$2" dest="$3"
+  [ -n "$sub" ] && [ -n "$remote" ] && [ -n "$dest" ] || usage
+
+  local chunk=1500000 offset=0 total=0 pages=0 respfile meta got eof flag
+  respfile="$(mktemp /tmp/artgen_chunk.XXXXXX)" || {
+    echo "DOWNLOAD_ERROR: temp file failed" >&2
+    return 1
+  }
+  chmod 600 "$respfile" 2>/dev/null || true
+  # shellcheck disable=SC2064
+  trap "rm -f '$respfile'" RETURN
+
+  mkdir -p "$(dirname "$dest")" 2>/dev/null || true
+  : > "$dest" || { echo "DOWNLOAD_ERROR: cannot write dest" >&2; return 1; }
+
+  while : ; do
+    if ! brain_get download_asset_chunk \
+        "subfolder=$sub" "file_name=$remote" \
+        "offset=$offset" "chunk_size=$chunk" > "$respfile"; then
+      echo "DOWNLOAD_ERROR: chunk request failed at offset $offset" >&2
+      return 1
+    fi
+
+    # Decode this slice straight into dest; stdout carries only "bytes eof total".
+    if ! meta="$(RESPFILE="$respfile" DEST="$dest" python3 - <<'PY'
+import base64, json, os, sys
+
+raw = open(os.environ["RESPFILE"], "r", encoding="utf-8", errors="replace").read()
+try:
+    data = json.loads(raw)
+except Exception:
+    print("DOWNLOAD_ERROR: chunk response was not JSON", file=sys.stderr)
+    sys.exit(2)
+if not isinstance(data, dict):
+    data = {}
+inner = data.get("apps_script", data)
+if not isinstance(inner, dict):
+    inner = {}
+
+if str(inner.get("status", "")).strip().lower() == "error":
+    print("DOWNLOAD_ERROR: %s" % str(inner.get("message") or inner.get("error") or "unknown")[:300],
+          file=sys.stderr)
+    sys.exit(1)
+
+try:
+    blob = base64.b64decode(inner.get("chunk_base64") or "")
+except Exception:
+    print("DOWNLOAD_ERROR: invalid chunk base64", file=sys.stderr)
+    sys.exit(1)
+
+with open(os.environ["DEST"], "ab") as fh:
+    fh.write(blob)
+
+print("%d %d %d" % (len(blob), 1 if inner.get("eof") else 0,
+                    int(inner.get("total_size") or 0)))
+PY
+    )"; then
+      return 1
+    fi
+
+    got="$(printf '%s' "$meta" | awk '{print $1}')"
+    flag="$(printf '%s' "$meta" | awk '{print $2}')"
+    total="$(printf '%s' "$meta" | awk '{print $3}')"
+    [ -n "$got" ] || { echo "DOWNLOAD_ERROR: empty chunk at offset $offset" >&2; return 1; }
+
+    offset=$(( offset + got ))
+    pages=$(( pages + 1 ))
+    [ "$flag" = "1" ] && break
+    [ "$pages" -lt 64 ] || { echo "DOWNLOAD_ERROR: too many pages" >&2; return 1; }
+  done
+
+  local bytes
+  bytes="$(wc -c < "$dest" | tr -d ' ')"
+  if [ "$total" -gt 0 ] && [ "$bytes" != "$total" ]; then
+    echo "DOWNLOAD_ERROR: size mismatch got=$bytes expected=$total" >&2
+    return 1
+  fi
+  echo "DOWNLOAD_OK bytes=$bytes pages=$pages"
+}
+
 CMD="${1:-}"
 case "$CMD" in
   post)
@@ -372,6 +526,18 @@ case "$CMD" in
     [ $# -ge 3 ] || usage
     require_env
     do_download_small "$@"
+    ;;
+  list_assets)
+    shift
+    [ $# -ge 1 ] || usage
+    require_env
+    do_list_assets "$@"
+    ;;
+  download_chunked)
+    shift
+    [ $# -ge 3 ] || usage
+    require_env
+    do_download_chunked "$@"
     ;;
   *)
     usage
