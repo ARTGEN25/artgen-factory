@@ -180,6 +180,14 @@ jobs:
         if: always()
         run: |
           set -uo pipefail
+
+          # Supervisor evidence: every URL it saw was ::add-mask::'d before it
+          # could reach this log, so the diag is safe to print verbatim.
+          echo "--- artgen_diag.json ---"
+          cat /tmp/artgen_diag.json 2>/dev/null || echo "SUPERVISOR_DIAG_MISSING"
+          echo "--- supervisor.log (tail 15) ---"
+          tail -15 /tmp/supervisor.log 2>/dev/null || true
+
           bash _shared/tunnel_mgr.sh stop dev || true
           bash _shared/tunnel_mgr.sh stop preview || true
 

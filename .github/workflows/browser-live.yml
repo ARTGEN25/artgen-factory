@@ -216,6 +216,11 @@ jobs:
         run: |
           set -uo pipefail
 
+          echo "--- artgen_diag.json ---"
+          cat /tmp/artgen_diag.json 2>/dev/null || echo "SUPERVISOR_DIAG_MISSING"
+          echo "--- supervisor.log (tail 15) ---"
+          tail -15 /tmp/supervisor.log 2>/dev/null || true
+
           bash _shared/browser_save.sh || true
 
           bash _shared/tunnel_mgr.sh stop novnc || true
