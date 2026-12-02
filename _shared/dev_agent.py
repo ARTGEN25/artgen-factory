@@ -350,6 +350,17 @@ class Handler(BaseHTTPRequestHandler):
         try:
             child, master_fd = pty.fork()
             if child == 0:
+                # The agent runs as a background job of the runner step, so POSIX
+                # hands it SIGINT/SIGQUIT set to SIG_IGN. A shell started with an
+                # ignored SIGINT must not reset it, and neither may its children:
+                # that makes Ctrl+C (0x03) a no-op forever in the web terminal.
+                # Restore the defaults here, before bash replaces the image.
+                for _sig in (signal.SIGINT, signal.SIGQUIT, signal.SIGTSTP,
+                             signal.SIGTTOU, signal.SIGTTIN, signal.SIGHUP):
+                    try:
+                        signal.signal(_sig, signal.SIG_DFL)
+                    except (OSError, ValueError):
+                        pass
                 try:
                     os.chdir(WORK_DIR)
                     os.environ["TERM"] = "xterm-256color"
