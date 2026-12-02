@@ -239,6 +239,28 @@ print(str(d.get("id") or ""))
   # Machine-readable id first, so workflows can build a Drive view link.
   echo "DRIVE_FILE_ID=${file_id}"
   echo "DRIVE_UPLOADED: ${sub}/${remote} (id=${file_id})"
+
+  # Auto-register the artifact in ARTGEN_Master_Ledger (File_Registry +
+  # Activity_Ledger). Best-effort: a ledger hiccup must never fail the upload,
+  # so everything stays on stderr and the stdout contract above is unchanged.
+  if [ "$file_id" != "unknown" ]; then
+    local drive_url reg_body
+    drive_url="https://drive.google.com/file/d/${file_id}/view"
+    reg_body="$(build_body REGISTER_ARTIFACT \
+      file_id "$file_id" \
+      file_name "$remote" \
+      subfolder "$sub" \
+      file_size "$size" \
+      mime_type "$mime" \
+      drive_url "$drive_url" \
+      task_id "${TASK_ID:-}" \
+      run_id "${GITHUB_RUN_ID:-}")" || reg_body=""
+    if [ -n "$reg_body" ] && do_post "$reg_body" >/dev/null 2>&1; then
+      echo "LEDGER_REGISTERED: ${sub}/${remote}" >&2
+    else
+      echo "LEDGER_REGISTER_WARN: auto-registration failed (upload kept)" >&2
+    fi
+  fi
 }
 
 do_download_small() {
