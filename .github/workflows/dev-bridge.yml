@@ -161,16 +161,19 @@ jobs:
       - name: Keepalive
         run: |
           set -uo pipefail
+          rm -f /tmp/artgen_stop_requested
           bash _shared/watchdog.sh 20400 "$RUN_ID" >/tmp/watchdog.log 2>&1 &
+          nohup bash _shared/supervisor.sh dev "$RUN_ID" >/tmp/supervisor.log 2>&1 &
+          sleep 1
+          echo "SUPERVISOR_STARTED mode=dev"
 
-          AGENT_PID="$(cat /tmp/dev_agent.pid)"
-          while kill -0 "$AGENT_PID" 2>/dev/null; do
-            if [ -f /tmp/artgen_stop_requested ]; then
-              echo "STOP_REQUESTED"
-              break
-            fi
+          # The supervisor keeps dev_agent + both tunnels alive, so the loop
+          # only watches for a human stop request instead of exiting when a
+          # worker dies mid-session.
+          while [ ! -f /tmp/artgen_stop_requested ]; do
             sleep 5
           done
+          echo "STOP_REQUESTED"
           echo "KEEPALIVE_EXIT"
 
       - name: Session cleanup

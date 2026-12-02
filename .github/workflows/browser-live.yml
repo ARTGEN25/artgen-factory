@@ -55,7 +55,7 @@ jobs:
           [ -n "$PROFILE" ] || PROFILE="default"
           echo "PROFILE_NAME=$PROFILE" >> "$GITHUB_ENV"
 
-          rm -f /tmp/takeover.flag /tmp/takeover.done /tmp/artgen_stop_requested
+          rm -f /tmp/takeover.flag /tmp/takeover.done /tmp/artgen_stop_requested /tmp/artgen_diag.json
           mkdir -p /tmp/chrome-profile
           chmod 700 /tmp/chrome-profile
 
@@ -117,8 +117,10 @@ jobs:
           set -euo pipefail
           nohup bash _shared/watchdog.sh 20400 "$RUN_ID" "bash _shared/browser_save.sh" \
             >/tmp/watchdog.log 2>&1 &
+          nohup bash _shared/supervisor.sh browser "$RUN_ID" >/tmp/supervisor.log 2>&1 &
           sleep 1
           echo "WATCHDOG_ARMED"
+          echo "SUPERVISOR_STARTED mode=browser"
 
       - name: Run browser agent
         if: inputs.prompt != 'manual'
