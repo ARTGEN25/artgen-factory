@@ -139,6 +139,7 @@ publish_session() {
     pin="$(cat /tmp/bridge.token 2>/dev/null || true)"
     json="$(TUNNEL_URL="$tunnel" PREVIEW_URL="$preview" BRIDGE_PIN="$pin" \
             RUN_ID="$RUN_ID" TASK_ID="${TASK_ID:-}" \
+            PROJECT_NAME="${PROJECT_NAME:-}" \
             python3 - <<'PY'
 import json, os
 print(json.dumps({
@@ -149,6 +150,7 @@ print(json.dumps({
     "tunnel_url": os.environ.get("TUNNEL_URL", ""),
     "preview_url": os.environ.get("PREVIEW_URL", ""),
     "pin": os.environ.get("BRIDGE_PIN", ""),
+    "project_name": os.environ.get("PROJECT_NAME", ""),
     "ttl_sec": 20400,
     "supervisor_refresh": True,
 }))
