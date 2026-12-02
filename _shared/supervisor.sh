@@ -288,18 +288,20 @@ check_dev() {
     restart_dev_agent || true
   fi
 
-  # Local preview port must answer before a tunnel can be useful.
+  if ! tunnel_alive dev 2222; then
+    restart_tunnel dev 2222 || true
+  fi
+
+  # The preview tunnel is only useful once something listens on the port. Until
+  # then leave it alone: restarting it every pass would mint a new URL and spam
+  # SESSION_READY while the user is still writing their server.
   if ! port_open "$port"; then
     COMP_STATE[preview]="waiting"
   else
     COMP_STATE[preview]="ok"
-  fi
-
-  if ! tunnel_alive dev 2222; then
-    restart_tunnel dev 2222 || true
-  fi
-  if ! tunnel_alive preview "$port"; then
-    restart_tunnel preview "$port" || true
+    if ! tunnel_alive preview "$port"; then
+      restart_tunnel preview "$port" || true
+    fi
   fi
 }
 
