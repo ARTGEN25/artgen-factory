@@ -260,6 +260,10 @@ jobs:
           NAME="video_${TASK_ID:-$(date +%s)}.mp4"
           if bash _shared/callback.sh upload video_renders "$OUT" "$NAME" video/mp4 | tee /tmp/upload.log; then
             grep -E "DRIVE_UPLOADED: video_renders/" /tmp/upload.log >> /tmp/video_summary || echo "UPLOAD_OK $NAME" >> /tmp/video_summary
+            DRIVE_ID="$(grep -oE 'DRIVE_FILE_ID=[A-Za-z0-9_-]+' /tmp/upload.log | head -n 1 | cut -d= -f2)"
+            if [ -n "$DRIVE_ID" ] && [ "$DRIVE_ID" != "unknown" ]; then
+              echo "DRIVE_LINK: https://drive.google.com/file/d/${DRIVE_ID}/view" >> /tmp/video_summary
+            fi
             echo "UPLOAD_OK"
           else
             echo "UPLOAD_FAILED" >> /tmp/video_summary

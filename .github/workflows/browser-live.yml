@@ -91,16 +91,21 @@ jobs:
           SESSION_JSON="$(NOVNC_URL="$NOVNC_URL" VNC_PIN="$VNC_PIN" \
                           python3 - <<'PY'
           import json, os
-          print(json.dumps({
+          body = {
               "event_type": "SESSION_READY",
               "mode": "BROWSER_LIVE",
               "run_id": os.environ["RUN_ID"],
-              "task_id": os.environ.get("TASK_ID", ""),
               "tunnel_url": os.environ["NOVNC_URL"],
               "pin": os.environ["VNC_PIN"],
               "ttl_sec": 20400,
               "profile_name": os.environ.get("PROFILE_NAME", "default"),
-          }))
+          }
+          # Only carried when a Task_Queue row exists, so the brain can attach
+          # the live link to that task's Calendar/Task notification.
+          task_id = (os.environ.get("TASK_ID") or "").strip()
+          if task_id:
+              body["task_id"] = task_id
+          print(json.dumps(body))
           PY
           )"
 
@@ -204,6 +209,8 @@ jobs:
 
       - name: Session cleanup
         if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
         run: |
           set -uo pipefail
 
@@ -231,3 +238,38 @@ jobs:
 
           bash _shared/callback.sh post "$SESSION_JSON" || true
           echo "CLEANUP_DONE"
+
+          # Close the Task_Queue row, but only when the session was dispatched
+          # from the brain (task_id present). A manual session stopped by the
+          # user is not a failure.
+          if [ -z "${TASK_ID:-}" ]; then
+            echo "TASK_RESULT_SKIPPED: no task_id"
+            exit 0
+          fi
+
+          STATUS="OK"
+          if [ "${PROMPT:-manual}" != "manual" ] && [ "${JOB_STATUS:-}" != "success" ]; then
+            STATUS="FAILED"
+          fi
+
+          RESULT_JSON="$(STATUS="$STATUS" python3 - <<'PY'
+          import json, os
+          prompt = os.environ.get("PROMPT") or "manual"
+          summary = "BROWSER_LIVE session closed (profile=%s, task=%s, job=%s)" % (
+              os.environ.get("PROFILE_NAME") or "default",
+              "manual" if prompt == "manual" else "agent",
+              os.environ.get("JOB_STATUS") or "unknown",
+          )
+          print(json.dumps({
+              "event_type": "TASK_RESULT",
+              "task_id": os.environ.get("TASK_ID", ""),
+              "status": os.environ.get("STATUS", "OK"),
+              "summary": summary,
+              "run_url": "https://github.com/%s/actions/runs/%s" % (
+                  os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("RUN_ID", "")),
+          }))
+          PY
+          )"
+
+          bash _shared/callback.sh post "$RESULT_JSON" || true
+          echo "TASK_RESULT_SENT status=${STATUS}"

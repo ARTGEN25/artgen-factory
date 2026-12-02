@@ -236,6 +236,8 @@ print(str(d.get("id") or ""))
   [ -n "$file_id" ] || file_id="$init_id"
   [ -n "$file_id" ] || file_id="unknown"
 
+  # Machine-readable id first, so workflows can build a Drive view link.
+  echo "DRIVE_FILE_ID=${file_id}"
   echo "DRIVE_UPLOADED: ${sub}/${remote} (id=${file_id})"
 }
 
