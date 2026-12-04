@@ -66,6 +66,14 @@ def fallback(topic):
     if not cand:
         cand = [clean_text(body) or "A fact worth knowing"]
 
+    seen, uniq = set(), []
+    for text in cand:
+        key = text.lower()
+        if key not in seen:
+            seen.add(key)
+            uniq.append(text)
+    cand = uniq
+
     hook = cand[0][:110] or "Here is a fact that breaks your sense of scale"
     scenes = []
     for text in cand[1:5]:
@@ -74,8 +82,13 @@ def fallback(topic):
         words = hook.split()
         chunks = [words[i:i + 6] for i in range(0, len(words), 6)][:3]
         scenes = [{"text": " ".join(c)} for c in chunks if c]
+    fillers = ["Here is the scale that matters.",
+               "That is how extreme the universe gets.",
+               "Follow for more facts like this."]
     while len(scenes) < 3:
-        scenes.append({"text": hook[:80]})
+        existing = {s["text"].lower() for s in scenes}
+        pick = next((f for f in fillers if f.lower() not in existing), fillers[0])
+        scenes.append({"text": pick})
     title_words = " ".join(hook.split()[:4]) or "Did you know"
     return {
         "title": title_words,
@@ -170,10 +183,18 @@ if os.path.isfile(script_path):
 if len(text) < 12:
     with open("public/storyboard.json", "r", encoding="utf-8") as fh:
         story = json.load(fh)
-    parts = [story.get("hook", "")]
-    parts += [s.get("text", "") for s in story.get("scenes", [])]
+    parts = [s.get("text", "") for s in story.get("scenes", [])]
     parts.append(story.get("cta", ""))
-    text = " ".join(p for p in parts if p).strip()
+    seen, uniq = set(), []
+    for part in parts:
+        part = " ".join(str(part or "").split())
+        key = part.lower()
+        if part and key not in seen:
+            seen.add(key)
+            uniq.append(part)
+    text = " ".join(uniq).strip()
+    if len(text) < 12:
+        text = " ".join(str(story.get("hook") or "").split()).strip()
     if len(text) < 12:
         print("SCRIPT_FAIL: nothing usable to narrate", file=sys.stderr)
         sys.exit(1)
