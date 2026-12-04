@@ -4,6 +4,13 @@ name: Video Studio
 # Remotion 4 and uploaded to Drive. The brain only learns the outcome through
 # TASK_RESULT on the way out.
 #
+# Two jobs, two budgets:
+#   edit  — the agent writes script/storyboard/look. Gets ~6h (GitHub's per-job
+#           ceiling) because editing is the slow, creative part.
+#   build — deterministic audio/tsc/render/verify/upload. Capped at 2h.
+# The jobs share state through a Drive checkpoint (ckpt_<task>.tar.gz), so a
+# timed-out edit still hands a usable storyboard/script/audio to the build.
+#
 # Contract with artgen-gateway/api/dispatch.js: these exact four inputs.
 
 on:
@@ -33,10 +40,11 @@ permissions:
   contents: read
 
 jobs:
-  video:
-    name: VIDEO_STUDIO
+  edit:
+    name: VIDEO_EDIT
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # 6h platform ceiling; leaves ~9 min for setup + checkpoint upload.
+    timeout-minutes: 359
     env:
       APPS_SCRIPT_URL: ${{ secrets.APPS_SCRIPT_URL }}
       APPS_SCRIPT_TOKEN: ${{ secrets.APPS_SCRIPT_TOKEN }}
@@ -114,8 +122,8 @@ jobs:
           cp _shared/video_audio.py /tmp/video_work/video_audio.py
           chmod +x /tmp/video_work/video_audio.py
 
-          # Pristine copy of the template sources: the build script restores it
-          # if the agent leaves the TSX in a non-compiling state.
+          # Pristine copy of the template sources: the build job restores it if
+          # the agent leaves the TSX in a non-compiling state.
           rm -rf /tmp/video_src_pristine
           cp -a /tmp/video_work/src /tmp/video_src_pristine
 
@@ -212,18 +220,205 @@ jobs:
           fi
 
           RC=0
-          ( cd /tmp/video_work && timeout 2400 opencode run --auto --model "$MODEL" "$PROMPT_TEXT" ) \
+          # 5h50m: editing gets nearly the whole job budget, while leaving time
+          # to checkpoint the script/storyboard/audio even on a timeout (124).
+          ( cd /tmp/video_work && timeout 21000 opencode run --auto --model "$MODEL" "$PROMPT_TEXT" ) \
             >/tmp/video_studio.log 2>&1 || RC=$?
 
           echo "AGENT_RUN_DONE exit=$RC log_lines=$(wc -l < /tmp/video_studio.log 2>/dev/null || echo 0)"
           tail -n 3 /tmp/video_studio.log 2>/dev/null | cut -c1-200 || true
           [ "$RC" -eq 0 ]
 
-      - name: Build video (deterministic)
+      - name: Checkpoint
         if: always()
         run: |
           set -uo pipefail
-          export PATH="$HOME/.opencode/bin:$PATH"
+          cd /tmp/video_work 2>/dev/null || { echo "CHECKPOINT_SKIP: no work dir"; exit 0; }
+
+          NAME="ckpt_${TASK_ID:-$RUN_ID}.tar.gz"
+          FILES=()
+          [ -f public/storyboard.json ] && FILES+=(public/storyboard.json)
+          [ -f script.txt ] && FILES+=(script.txt)
+          [ -f public/voice.mp3 ] && FILES+=(public/voice.mp3)
+          [ -f public/words.json ] && FILES+=(public/words.json)
+          [ -d src ] && FILES+=(src)
+          if [ "${#FILES[@]}" -eq 0 ]; then
+            echo "CHECKPOINT_SKIP: nothing to save"
+            exit 0
+          fi
+
+          if ! tar -czf "/tmp/$NAME" "${FILES[@]}"; then
+            echo "CHECKPOINT_FAIL: tar"
+            exit 0
+          fi
+          echo "CHECKPOINT_BYTES=$(wc -c < "/tmp/$NAME")"
+
+          if bash _shared/callback.sh upload video_assets "/tmp/$NAME" "$NAME" application/gzip >/tmp/ckpt_upload.log 2>&1; then
+            echo "CHECKPOINT_UPLOADED $NAME"
+            grep -oE 'DRIVE_FILE_ID=[A-Za-z0-9_-]+' /tmp/ckpt_upload.log | head -n 1 || true
+          else
+            echo "CHECKPOINT_UPLOAD_FAIL"
+            tail -n 5 /tmp/ckpt_upload.log 2>/dev/null || true
+          fi
+
+  build:
+    name: VIDEO_BUILD
+    needs: edit
+    if: always()
+    runs-on: ubuntu-latest
+    # Render + verify + upload is minutes; two hours is a generous ceiling.
+    timeout-minutes: 115
+    env:
+      APPS_SCRIPT_URL: ${{ secrets.APPS_SCRIPT_URL }}
+      APPS_SCRIPT_TOKEN: ${{ secrets.APPS_SCRIPT_TOKEN }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      RUN_ID: ${{ github.run_id }}
+      TASK_ID: ${{ inputs.task_id }}
+      TOPIC: ${{ inputs.topic }}
+      FORMAT_IN: ${{ inputs.format }}
+      RAW_FOLDER: ${{ inputs.raw_folder }}
+      MODEL: opencode/deepseek-v4.1-flash-free
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Disk clean
+        run: bash _shared/disk_clean.sh
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - name: Cache Remotion deps
+        id: depcache
+        uses: actions/cache@v4
+        with:
+          path: _shared/video_template/node_modules
+          key: ${{ runner.os }}-video-nm-${{ hashFiles('_shared/video_template/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-video-nm-
+
+      - name: Toolchain
+        run: |
+          set -euo pipefail
+
+          have_ffmpeg() {
+            command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1
+          }
+
+          if ! have_ffmpeg; then
+            echo "FFMPEG_FETCH: static build"
+            curl -fsSL --max-time 420 -o /tmp/ffmpeg.tar.xz \
+              "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz"
+            mkdir -p /tmp/ffmpeg-bin
+            tar -xf /tmp/ffmpeg.tar.xz -C /tmp/ffmpeg-bin --strip-components=1
+            echo "/tmp/ffmpeg-bin/bin" >> "$GITHUB_PATH"
+            export PATH="/tmp/ffmpeg-bin/bin:$PATH"
+          fi
+
+          have_ffmpeg || { echo "FFMPEG_MISSING"; exit 1; }
+
+          python3 -m pip install --quiet --disable-pip-version-check edge-tts
+
+          CHROME="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser || true)"
+          echo "CHROME_BIN=$CHROME" >> "$GITHUB_ENV"
+
+          ffmpeg -version 2>&1 | head -n 1
+          python3 -c "import edge_tts, importlib.metadata as m; print('edge_tts', m.version('edge-tts'))"
+          echo "TOOLS_OK chrome=${CHROME:-none}"
+
+      - name: Prepare work dir
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/video_work
+          mkdir -p /tmp/video_work
+          cp -a _shared/video_template/. /tmp/video_work/
+          cp _shared/video_audio.py /tmp/video_work/video_audio.py
+          chmod +x /tmp/video_work/video_audio.py
+
+          rm -rf /tmp/video_src_pristine
+          cp -a /tmp/video_work/src /tmp/video_src_pristine
+
+          cd /tmp/video_work
+          if [ ! -d node_modules ]; then
+            echo "NPM_CI: cache miss"
+            npm ci --no-audit --no-fund
+          else
+            echo "NPM_CI: cache hit"
+          fi
+          mkdir -p out public
+
+          npx tsc --noEmit
+          echo "TEMPLATE_TSC_OK deps=$(ls node_modules | wc -l)"
+
+      - name: Restore checkpoint
+        run: |
+          set -uo pipefail
+          NAME="ckpt_${TASK_ID:-$RUN_ID}.tar.gz"
+          DEST=/tmp/ckpt_download
+          mkdir -p "$DEST"
+          if bash _shared/callback.sh download_chunked video_assets "$NAME" "$DEST/$NAME" >/tmp/ckpt_dl.log 2>&1 \
+             && [ -s "$DEST/$NAME" ]; then
+            echo "CHECKPOINT_RESTORED $(grep -o 'bytes=[0-9]*' /tmp/ckpt_dl.log | head -n 1)"
+            if tar -xzf "$DEST/$NAME" -C /tmp/video_work; then
+              echo "CHECKPOINT_EXTRACTED"
+            else
+              echo "CHECKPOINT_EXTRACT_FAIL: using template defaults"
+            fi
+          else
+            echo "CHECKPOINT_NONE: building from topic fallback"
+          fi
+
+      - name: Fetch raw assets
+        if: ${{ inputs.raw_folder != '' }}
+        run: |
+          set -uo pipefail
+          SUB="video_assets/${RAW_FOLDER}"
+          DEST=/tmp/video_work/public/assets
+          mkdir -p "$DEST"
+
+          if ! bash _shared/callback.sh list_assets "$SUB" > /tmp/asset_list.json 2>/tmp/asset_list.err; then
+            echo "ASSET_LIST_WARN: ${SUB} unavailable; continuing with motion graphics only"
+            exit 0
+          fi
+
+          COUNT="$(python3 -c 'import json;print(len(json.load(open("/tmp/asset_list.json"))))' 2>/dev/null || echo 0)"
+          echo "ASSET_LIST_OK count=${COUNT} sub=${SUB}"
+
+          python3 - <<'PY' > /tmp/asset_names.txt
+          import json
+          try:
+              files = json.load(open("/tmp/asset_list.json"))
+          except Exception:
+              files = []
+          for f in files:
+              name = str(f.get("name") or "")
+              if not name or "/" in name or name in (".", ".."):
+                  continue
+              print(name)
+          PY
+
+          OK=0
+          while IFS= read -r name; do
+            [ -n "$name" ] || continue
+            if bash _shared/callback.sh download_chunked "$SUB" "$name" "$DEST/$name" >/tmp/asset_dl.log 2>&1; then
+              echo "ASSET_OK ${name} $(grep -o 'bytes=[0-9]*' /tmp/asset_dl.log | head -n 1)"
+              OK=$(( OK + 1 ))
+            else
+              echo "ASSET_WARN: ${name} download failed"
+            fi
+          done < /tmp/asset_names.txt
+          echo "ASSET_DOWNLOAD_OK count=${OK}/${COUNT}"
+
+      - name: Build video (deterministic)
+        run: |
+          set -uo pipefail
           WORKDIR=/tmp/video_work \
           TOPIC="$TOPIC" \
           FORMAT_IN="${FORMAT_IN:-9:16}" \
@@ -258,7 +453,6 @@ jobs:
             echo "VOICE_EVIDENCE: missing"
           fi
           
-          # The agent may have edited the TSX after the pre-flight typecheck.
           if [ -d node_modules ]; then
             if npx tsc --noEmit >/tmp/evidence_tsc.log 2>&1; then
               echo "TSC_EVIDENCE ok"
@@ -289,7 +483,7 @@ jobs:
           OUT=/tmp/video_work/out/final.mp4
           echo "FAILED" > /tmp/video_status
           # Safeguard: keep the ledger/TASK_RESULT actionable instead of a bare
-          # "video not produced" — say what the agent actually left behind.
+          # "video not produced" — say what the build actually left behind.
           OUT_LIST="$(ls /tmp/video_work/out 2>/dev/null | tr '\n' ',' | sed 's/,$//')"
           echo "video not produced: final.mp4 missing or empty (out/: ${OUT_LIST:-empty})" > /tmp/video_summary
 
