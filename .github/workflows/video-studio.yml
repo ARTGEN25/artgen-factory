@@ -114,6 +114,11 @@ jobs:
           cp _shared/video_audio.py /tmp/video_work/video_audio.py
           chmod +x /tmp/video_work/video_audio.py
 
+          # Pristine copy of the template sources: the build script restores it
+          # if the agent leaves the TSX in a non-compiling state.
+          rm -rf /tmp/video_src_pristine
+          cp -a /tmp/video_work/src /tmp/video_src_pristine
+
           cd /tmp/video_work
           if [ ! -d node_modules ]; then
             echo "NPM_CI: cache miss"
@@ -169,12 +174,32 @@ jobs:
 
       - name: Install opencode
         run: |
-          set -euo pipefail
-          curl -fsSL https://opencode.ai/v2/install | bash >/tmp/opencode_install.log 2>&1
+          set -uo pipefail
           export PATH="$HOME/.opencode/bin:$PATH"
+          OK=0
+          for attempt in 1 2 3; do
+            echo "OPENCODE_INSTALL attempt ${attempt}/3"
+            if curl -fsSL --max-time 180 https://opencode.ai/v2/install | bash >/tmp/opencode_install.log 2>&1; then
+              export PATH="$HOME/.opencode/bin:$PATH"
+              if command -v opencode >/dev/null 2>&1 && opencode --version >/dev/null 2>&1; then
+                OK=1
+                break
+              fi
+              echo "OPENCODE_INSTALL attempt ${attempt}: binary not runnable"
+            else
+              echo "OPENCODE_INSTALL attempt ${attempt}: installer exited non-zero"
+            fi
+            tail -n 20 /tmp/opencode_install.log 2>/dev/null || true
+            sleep 5
+          done
+          if [ "$OK" -ne 1 ]; then
+            echo "OPENCODE_INSTALL_FAIL"
+            tail -n 40 /tmp/opencode_install.log 2>/dev/null || true
+            exit 1
+          fi
+          echo "OPENCODE_INSTALL_OK version=$(opencode --version 2>&1 | head -n 1)"
           mkdir -p /tmp/video_work/.opencode/skills
           cp -a .opencode/skills/video-studio /tmp/video_work/.opencode/skills/
-          opencode --version
 
       - name: Generate video
         run: |
@@ -193,6 +218,18 @@ jobs:
           echo "AGENT_RUN_DONE exit=$RC log_lines=$(wc -l < /tmp/video_studio.log 2>/dev/null || echo 0)"
           tail -n 3 /tmp/video_studio.log 2>/dev/null | cut -c1-200 || true
           [ "$RC" -eq 0 ]
+
+      - name: Build video (deterministic)
+        if: always()
+        run: |
+          set -uo pipefail
+          export PATH="$HOME/.opencode/bin:$PATH"
+          WORKDIR=/tmp/video_work \
+          TOPIC="$TOPIC" \
+          FORMAT_IN="${FORMAT_IN:-9:16}" \
+          PRISTINE_SRC=/tmp/video_src_pristine \
+          CHROME_BIN="${CHROME_BIN:-}" \
+          bash _shared/video_build.sh
 
       - name: Evidence
         if: always()

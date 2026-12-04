@@ -156,13 +156,30 @@ jobs:
           }
           JSON
 
-          curl -fsSL https://opencode.ai/v2/install | bash >/tmp/opencode_install.log 2>&1 || true
           export PATH="$HOME/.opencode/bin:$PATH"
+          OK=0
+          for attempt in 1 2 3; do
+            echo "OPENCODE_INSTALL attempt ${attempt}/3"
+            if curl -fsSL --max-time 180 https://opencode.ai/v2/install | bash >/tmp/opencode_install.log 2>&1; then
+              export PATH="$HOME/.opencode/bin:$PATH"
+              if command -v opencode >/dev/null 2>&1 && opencode --version >/dev/null 2>&1; then
+                OK=1
+                break
+              fi
+              echo "OPENCODE_INSTALL attempt ${attempt}: binary not runnable"
+            else
+              echo "OPENCODE_INSTALL attempt ${attempt}: installer exited non-zero"
+            fi
+            tail -n 20 /tmp/opencode_install.log 2>/dev/null || true
+            sleep 5
+          done
 
-          if ! command -v opencode >/dev/null 2>&1; then
+          if [ "$OK" -ne 1 ]; then
             echo "AGENT_RUN_FAIL: opencode missing"
+            tail -n 40 /tmp/opencode_install.log 2>/dev/null || true
             exit 1
           fi
+          echo "OPENCODE_INSTALL_OK version=$(opencode --version 2>&1 | head -n 1)"
 
           PROMPT_TEXT="Use the browser-agent skill. The playwright MCP server is already attached to the visible Chrome over CDP; never launch another browser. Task: ${PROMPT}"
 
