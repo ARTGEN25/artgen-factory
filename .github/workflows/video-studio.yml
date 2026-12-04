@@ -214,7 +214,7 @@ jobs:
           set -uo pipefail
           export PATH="$HOME/.opencode/bin:$PATH"
 
-          PROMPT_TEXT="Use the video-studio skill to produce a finished video. Topic: ${TOPIC} . Aspect ratio: ${FORMAT_IN:-9:16} . Work only inside /tmp/video_work. The deliverable must be /tmp/video_work/out/final.mp4 with narration, word-synced captions and motion graphics, verified with ffprobe."
+          PROMPT_TEXT="Use the video-studio skill. Topic: ${TOPIC} . Aspect ratio: ${FORMAT_IN:-9:16} . Work only inside /tmp/video_work. Write script.txt, public/storyboard.json and the edited src/, then stop once 'npx tsc --noEmit' passes. Do NOT run npx remotion render, ffmpeg, or remotion still; a separate build job renders, grades, verifies and uploads the final MP4."
           if [ -n "${RAW_FOLDER:-}" ]; then
             PROMPT_TEXT="$PROMPT_TEXT Raw footage/stills (and an optional music bed) are already in /tmp/video_work/public/assets/ from Drive folder ${RAW_FOLDER}. Use them as scene media where they fit, and pass any music file with --bgm so the narration stays on top."
           fi

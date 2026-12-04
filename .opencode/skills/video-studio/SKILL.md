@@ -197,48 +197,46 @@ Pick the archetype, set the palette, set the type scale from `width`, wire
 npx tsc --noEmit
 ```
 
-### 5. Render and grade
+### 5. Stop before rendering
+
+The workflow has a separate **build job** that owns the deterministic pipeline
+(voice, tsc, Remotion render, loudness polish, ffprobe, Drive upload). Your job
+is done when the code compiles:
 
 ```sh
-mkdir -p out
-npx remotion render src/index.ts MainVideo out/raw.mp4 --concurrency=3 \
-  ${CHROME_BIN:+--browser-executable="$CHROME_BIN"}
-ffmpeg -y -i out/raw.mp4 -af loudnorm=I=-14:TP=-1.5:LRA=11 -c:v copy out/final.mp4
+npx tsc --noEmit
 ```
 
-### 6. QA gate (do not skip)
+Do **not** run `npx remotion render`, `ffmpeg`, or `remotion still` here. A
+render in this job doubles wall-clock time and the build job redoes it anyway.
+
+Before you stop, validate the storyboard and every media path:
 
 ```sh
-ffprobe -v error -show_entries format=duration -show_entries stream=codec_type,width,height -of default=nw=1 out/final.mp4
+python3 - <<'PY'
+import json, os
+s = json.load(open("public/storyboard.json"))
+assert s.get("scenes"), "no scenes"
+for scene in s["scenes"]:
+    media = scene.get("media") or {}
+    src = str(media.get("src") or "")
+    if src:
+        assert os.path.isfile(os.path.join("public", src)), "missing " + src
+print("STORYBOARD_VALID scenes=%d" % len(s["scenes"]))
+PY
 ```
-
-Then check the frame you would actually post:
-
-```sh
-npx remotion still src/index.ts MainVideo out/check-mid.png --frame=90
-```
-
-Review as an editor:
-
-- Is the hook readable in under one second?
-- Does any text touch the safe-area edges or overlap the captions?
-- Is there exactly one accent colour doing the emphasis work?
-- Does each beat add something new?
-- Would a human editor ship this, or does it look like a template?
-
-Fix and re-render once. Two failed renders, then report.
 
 ## Failure handling
 
 - `tsc` error: fix the TSX; never silence types.
-- Browser error: keep the `CHROME_BIN` flag.
 - Missing `voice.mp3` / `words.json`: regenerate with `video_audio.py`.
 - Media scene fails to load: check the exact `src` under `public/assets/`;
   a missing file must fall back to the motion-graphics beat, not break `tsc`.
 - `delayRender` without `continueRender` hangs the render — always pair them.
-- Two failed render attempts: stop and report the exact error plus `ls public out`.
+- Two failed `tsc` fixes: stop and report the exact error plus `ls public out`.
 
 ## Done
 
-Report: output path, duration, resolution, word count, the archetype you chose,
-and one line on the look ("dark editorial with cyan accent, film grain").
+Report: the script word count, the archetype you chose, the palette, and one
+line on the look ("dark editorial with cyan accent, film grain"). The build job
+reports the final duration/resolution and the Drive link.

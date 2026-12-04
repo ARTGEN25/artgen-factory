@@ -273,7 +273,7 @@ RENDER_OK=0
 for attempt in 1 2; do
   rm -f out/raw.mp4
   log "render attempt ${attempt}/2"
-  if npx remotion render src/index.ts MainVideo out/raw.mp4 --concurrency=3 $CHROME_FLAG \
+  if npx remotion render src/index.ts MainVideo out/raw.mp4 --concurrency="${RENDER_CONCURRENCY:-4}" $CHROME_FLAG \
       > /tmp/video_render.log 2>&1; then
     RENDER_OK=1
     break
