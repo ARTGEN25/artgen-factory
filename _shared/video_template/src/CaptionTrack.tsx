@@ -137,7 +137,7 @@ export const CaptionTrack: React.FC<CaptionTrackProps> = ({accent = '#22d3ee', i
                 lineHeight: 1.16,
                 color,
                 display: 'inline-block',
-                textShadow: active ? `0 0 ${font * 0.5}px ${accent}77` : '0 2px 10px rgba(0,0,0,0.6)',
+                textShadow: active ? '0 2px 8px rgba(0,0,0,0.55)' : '0 2px 6px rgba(0,0,0,0.5)',
                 transform: `scale(${active ? 1 + pop * 0.07 : 1})`,
                 transition: 'none',
               }}

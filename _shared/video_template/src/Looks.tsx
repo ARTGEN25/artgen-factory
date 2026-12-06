@@ -1,5 +1,5 @@
 import React from 'react';
-import {AbsoluteFill, useCurrentFrame} from 'remotion';
+import {AbsoluteFill} from 'remotion';
 
 // A tiny inline SVG noise tile: deterministic, dependency-free film grain.
 const GRAIN_SVG =
@@ -12,21 +12,21 @@ const GRAIN_URL = 'url("data:image/svg+xml;utf8,' + encodeURIComponent(GRAIN_SVG
 /**
  * Film grain. Real footage is never perfectly clean; 5-8% grain is the single
  * cheapest way to stop a render looking "AI generated".
+ *
+ * The tile is deliberately static: an animated full-frame blend forces Chrome
+ * to repaint the whole 1080x1920 layer every frame, which was one of the biggest
+ * CPU costs during render.
  */
-export const Grain: React.FC<{opacity?: number}> = ({opacity = 0.07}) => {
-  const frame = useCurrentFrame();
-  return (
+export const Grain: React.FC<{opacity?: number}> = ({opacity = 0.06}) => (
     <AbsoluteFill
       style={{
         backgroundImage: GRAIN_URL,
-        backgroundPosition: `${(frame * 37) % 180}px ${(frame * 53) % 180}px`,
         opacity,
         mixBlendMode: 'overlay',
         pointerEvents: 'none',
       }}
     />
-  );
-};
+);
 
 /**
  * Vignette. Keeps the eye in the middle of frame and hides flat backgrounds.

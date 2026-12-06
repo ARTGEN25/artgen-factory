@@ -326,7 +326,7 @@ const NarratorBadge: React.FC<{
           justifyContent: 'center',
           background: `radial-gradient(circle at 50% 35%, ${accent}26 0%, rgba(6,12,24,0.72) 68%, rgba(6,12,24,0.86) 100%)`,
           border: `2px solid ${accent}66`,
-          boxShadow: `0 ${Math.round(size * 0.06)}px ${Math.round(size * 0.2)}px rgba(0,0,0,0.35)`,
+          boxShadow: `0 ${Math.round(size * 0.05)}px ${Math.round(size * 0.12)}px rgba(0,0,0,0.35)`,
           overflow: 'hidden',
         }}
       >
@@ -391,7 +391,7 @@ const StatCounter: React.FC<LayoutProps> = ({scene, local, fps, isPortrait, widt
             fontWeight: 900,
             color: '#f8fbff',
             letterSpacing: -Math.round(width * 0.006),
-            textShadow: `0 ${width * 0.01}px ${width * 0.05}px rgba(0,0,0,0.6)`,
+            textShadow: `0 ${width * 0.006}px ${width * 0.018}px rgba(0,0,0,0.6)`,
           }}
         >
           {groupDigits(shown)}
@@ -417,7 +417,7 @@ const StatCounter: React.FC<LayoutProps> = ({scene, local, fps, isPortrait, widt
           fontWeight: 800,
           color: '#eaf4ff',
           maxWidth: width * 0.82,
-          textShadow: `0 ${width * 0.005}px ${width * 0.04}px rgba(0,0,0,0.6)`,
+          textShadow: `0 ${width * 0.004}px ${width * 0.014}px rgba(0,0,0,0.6)`,
         }}
       >
         {splitHighlighted(label, scene.highlight, accent2)}
@@ -485,7 +485,7 @@ const VersusSplit: React.FC<LayoutProps> = ({scene, local, fps, isPortrait, widt
           borderRadius: cardRadius,
           background: `linear-gradient(160deg, ${color}24, rgba(8,16,30,0.82))`,
           border: `${Math.max(2, Math.round(width * 0.003))}px solid ${color}66`,
-          boxShadow: `0 ${width * 0.012}px ${width * 0.04}px rgba(0,0,0,0.4)`,
+          boxShadow: `0 ${width * 0.01}px ${width * 0.022}px rgba(0,0,0,0.4)`,
           transform: `scale(${0.86 + clamped * 0.14})`,
           opacity: Math.max(0, Math.min(1, pop)),
         }}
@@ -546,7 +546,7 @@ const VersusSplit: React.FC<LayoutProps> = ({scene, local, fps, isPortrait, widt
             fontWeight: 900,
             fontSize: Math.round(width * (isPortrait ? 0.034 : 0.022)),
             letterSpacing: Math.round(width * 0.003),
-            boxShadow: `0 0 ${width * 0.05}px ${accent}66`,
+            boxShadow: `0 0 ${width * 0.02}px ${accent}66`,
             transform: `scale(${0.8 + Math.max(0, Math.min(1, punch(local - 14, fps))) * 0.2})`,
           }}
         >
@@ -658,7 +658,7 @@ const BarChart: React.FC<LayoutProps> = ({scene, local, fps, isPortrait, width, 
                     height: '100%',
                     borderRadius: 999,
                     background: `linear-gradient(90deg, ${color}, ${accent})`,
-                    boxShadow: `0 0 ${width * 0.02}px ${color}55`,
+                    boxShadow: `0 0 ${width * 0.008}px ${color}55`,
                   }}
                 />
               </div>
@@ -715,7 +715,7 @@ const Callout: React.FC<LayoutProps> = ({scene, local, fps, isPortrait, width, a
           color: '#f8fbff',
           marginBottom: width * 0.035,
           maxWidth: width * 0.86,
-          textShadow: `0 ${width * 0.005}px ${width * 0.04}px rgba(0,0,0,0.6)`,
+          textShadow: `0 ${width * 0.004}px ${width * 0.014}px rgba(0,0,0,0.6)`,
           transform: `translateY(${(1 - Math.max(0, Math.min(1, headlinePop))) * 26}px)`,
         }}
       >
@@ -836,17 +836,27 @@ export const MainVideo: React.FC<MainVideoProps> = ({format, storyboard}) => {
           background: `radial-gradient(120% 90% at ${18 + drift * 0.08}% ${12 + drift * 0.03}%, ${deep} 0%, ${base} 62%, #02040a 100%)`,
         }}
       />
-      {/* moving grid */}
-      <AbsoluteFill
-        style={{
-          opacity: 0.18,
-          backgroundImage: `linear-gradient(${accent}55 1px, transparent 1px), linear-gradient(90deg, ${accent}55 1px, transparent 1px)`,
-          backgroundSize: '96px 96px',
-          backgroundPosition: `0px ${gridShift}px`,
-          maskImage: 'radial-gradient(75% 60% at 50% 40%, #000 40%, transparent 100%)',
-          WebkitMaskImage: 'radial-gradient(75% 60% at 50% 40%, #000 40%, transparent 100%)',
-        }}
-      />
+      {/* moving grid: transform-composited (no per-frame mask/background paint) */}
+      <AbsoluteFill style={{overflow: 'hidden'}}>
+        <div
+          style={{
+            position: 'absolute',
+            left: 0,
+            right: 0,
+            top: -96,
+            height: 'calc(100% + 192px)',
+            opacity: 0.16,
+            backgroundImage: `linear-gradient(${accent}55 1px, transparent 1px), linear-gradient(90deg, ${accent}55 1px, transparent 1px)`,
+            backgroundSize: '96px 96px',
+            transform: `translateY(${gridShift}px)`,
+          }}
+        />
+        <AbsoluteFill
+          style={{
+            background: 'radial-gradient(75% 60% at 50% 40%, rgba(2,4,10,0) 34%, rgba(2,4,10,0.72) 100%)',
+          }}
+        />
+      </AbsoluteFill>
       {/* soft motion blobs: pure radial gradients, no filter blur (CPU win) */}
       <div
         style={{
@@ -900,7 +910,7 @@ export const MainVideo: React.FC<MainVideoProps> = ({format, storyboard}) => {
             fontWeight: 800,
             color: '#f8fbff',
             textAlign: 'center',
-            textShadow: `0 ${width * 0.006}px ${width * 0.05}px rgba(0,0,0,0.55)`,
+            textShadow: `0 ${width * 0.006}px ${width * 0.02}px rgba(0,0,0,0.55)`,
             transform: `translateY(${(1 - hookSpring) * 40}px)`,
           }}
         >
@@ -1036,7 +1046,7 @@ export const MainVideo: React.FC<MainVideoProps> = ({format, storyboard}) => {
                     lineHeight: 1.1,
                     color: '#f8fbff',
                     maxWidth: width * 0.86,
-                    textShadow: `0 ${width * 0.005}px ${width * 0.04}px rgba(0,0,0,0.6)`,
+                    textShadow: `0 ${width * 0.004}px ${width * 0.014}px rgba(0,0,0,0.6)`,
                   }}
                 >
                   {splitHighlighted(scene.text, scene.highlight, accent2)}
@@ -1072,7 +1082,7 @@ export const MainVideo: React.FC<MainVideoProps> = ({format, storyboard}) => {
             fontWeight: 800,
             color: '#ffffff',
             textAlign: 'center',
-            textShadow: `0 0 ${width * 0.06}px ${accent}66`,
+            textShadow: `0 0 ${width * 0.02}px ${accent}66`,
           }}
         >
           {splitHighlighted(story.cta ?? story.title, [story.title], accent)}
