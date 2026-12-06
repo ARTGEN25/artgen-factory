@@ -32,8 +32,9 @@ SLUG = ("artgen-gpu-smoke-" + RUN_TAG)[:50]
 KDIR = "/tmp/kg_smoke"
 OUTDIR = "/tmp/kg_out"
 TS = 15  # seconds between status polls
-WAIT_SECONDS = 1200  # 20 minutes of queue + run time
+WAIT_SECONDS = 2700  # 45 minutes: free T4 queues can be very long
 CALL_TIMEOUT = 45  # hard cap per kaggle CLI call
+QUERY_KERNEL = os.environ.get("QUERY_KERNEL", "").strip()
 
 # Code that runs inside the Kaggle GPU kernel. Kept as a constant so it can be
 # compile-checked without pushing.
@@ -286,6 +287,20 @@ def kaggle_verify(slug):
 
 
 def main():
+    if QUERY_KERNEL:
+        # Read-only probe of an existing kernel (no new queue entry).
+        slug = QUERY_KERNEL if "/" in QUERY_KERNEL else KG_USER + "/" + QUERY_KERNEL
+        print("GPU_SMOKE query kernel=%s" % slug)
+        kaggle_setup()
+        kaggle_auth()
+        state = kaggle_wait(slug)
+        if state != "COMPLETE":
+            kaggle_diag(slug)
+            raise SystemExit(1)
+        kaggle_verify(slug)
+        print("GPU_SMOKE=DONE")
+        return
+
     print("GPU_SMOKE start kernel=%s accel=%s" % (SLUG, ACCEL))
     hf_check()
     kaggle_setup()

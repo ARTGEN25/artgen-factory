@@ -8,6 +8,11 @@ name: GPU Smoke Test
 
 on:
   workflow_dispatch:
+    inputs:
+      kernel:
+        description: 'Optional: existing kernel slug to query (no new queue entry)'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -15,11 +20,12 @@ permissions:
 jobs:
   gpu-smoke:
     runs-on: ubuntu-latest
-    # Kaggle T4 queue can take 10-20 min; leave headroom for install + run.
-    timeout-minutes: 40
+    # Free T4 queues can stall 30+ min; wait window is 45 min, so allow headroom.
+    timeout-minutes: 60
     env:
       PYTHONUNBUFFERED: '1'
       RUN_ID: ${{ github.run_id }}
+      QUERY_KERNEL: ${{ inputs.kernel }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
