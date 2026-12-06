@@ -87,6 +87,11 @@ for _ in range(48):
     time.sleep(5)
 print("KAGGLE_STATUS=" + state)
 if state != "COMPLETE":
+    print("KAGGLE_RAW_STATUS=" + (st.stdout + " " + st.stderr).replace("\n", " ")[:180])
+    subprocess.run(["kaggle", "kernels", "output", slug, "-p", "/tmp/kg_out"], check=False)
+    import glob
+    for lf in glob.glob("/tmp/kg_out/*.log"):
+        print("KAGGLE_LOG=" + " | ".join(open(lf).read().splitlines()[-10:])[:220])
     raise SystemExit(1)
 
 subprocess.run(["kaggle", "kernels", "output", slug, "-p", "/tmp/kg_out"], check=False)
