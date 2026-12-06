@@ -235,6 +235,7 @@ jobs:
         if: always()
         run: |
           set -uo pipefail
+          REPO_ROOT="$(pwd)"
           cd /tmp/video_work 2>/dev/null || { echo "CHECKPOINT_SKIP: no work dir"; exit 0; }
 
           NAME="ckpt_${TASK_ID:-$RUN_ID}.tar.gz"
@@ -255,7 +256,7 @@ jobs:
           fi
           echo "CHECKPOINT_BYTES=$(wc -c < "/tmp/$NAME")"
 
-          if bash _shared/callback.sh upload video_assets "/tmp/$NAME" "$NAME" application/gzip >/tmp/ckpt_upload.log 2>&1; then
+          if bash "$REPO_ROOT/_shared/callback.sh" upload video_assets "/tmp/$NAME" "$NAME" application/gzip >/tmp/ckpt_upload.log 2>&1; then
             echo "CHECKPOINT_UPLOADED $NAME"
             grep -oE 'DRIVE_FILE_ID=[A-Za-z0-9_-]+' /tmp/ckpt_upload.log | head -n 1 || true
           else
