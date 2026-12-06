@@ -31,8 +31,9 @@ SLUG = ("artgen-gpu-smoke-" + RUN_TAG)[:50]
 
 KDIR = "/tmp/kg_smoke"
 OUTDIR = "/tmp/kg_out"
-TS = 20  # seconds between status polls
-POLLS = 90  # 15 minutes of queue + run time
+TS = 15  # seconds between status polls
+WAIT_SECONDS = 1200  # 20 minutes of queue + run time
+CALL_TIMEOUT = 45  # hard cap per kaggle CLI call
 
 # Code that runs inside the Kaggle GPU kernel. Kept as a constant so it can be
 # compile-checked without pushing.
@@ -59,8 +60,16 @@ KERNEL_CODE = "\n".join([
 ]) + "\n"
 
 
-def sh(cmd, **kw):
-    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+def sh(cmd, timeout=CALL_TIMEOUT, **kw):
+    """run() with a hard timeout; a hung Kaggle call must not stall the job."""
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **kw)
+    except subprocess.TimeoutExpired:
+        class _Timeout:
+            returncode = 124
+            stdout = ""
+            stderr = "command timed out after %ss" % timeout
+        return _Timeout()
 
 
 # ---------------------------------------------------------------------------
@@ -167,7 +176,9 @@ def kaggle_push():
 def kaggle_wait(slug):
     state = "TIMEOUT"
     last = ""
-    for i in range(POLLS):
+    deadline = time.time() + WAIT_SECONDS
+    next_beat = 0.0
+    while time.time() < deadline:
         p = sh(["kaggle", "kernels", "status", slug])
         text = (p.stdout + " " + p.stderr)
         low = text.lower()
@@ -178,8 +189,9 @@ def kaggle_wait(slug):
         if "error" in low or "cancel" in low:
             state = "ERROR"
             break
-        if i % 6 == 0:
-            print("KAGGLE_WAIT=%ds %s" % (i * TS, last))
+        if time.time() >= next_beat:
+            print("KAGGLE_WAIT=%ds %s" % (int(WAIT_SECONDS - (deadline - time.time())), last))
+            next_beat = time.time() + 60
         time.sleep(TS)
     print("KAGGLE_STATUS=" + state)
     return state

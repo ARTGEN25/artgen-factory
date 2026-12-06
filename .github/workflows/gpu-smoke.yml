@@ -15,8 +15,8 @@ permissions:
 jobs:
   gpu-smoke:
     runs-on: ubuntu-latest
-    # Kaggle T4 queue can take 10-15 min; leave headroom for install + run.
-    timeout-minutes: 30
+    # Kaggle T4 queue can take 10-20 min; leave headroom for install + run.
+    timeout-minutes: 40
     env:
       PYTHONUNBUFFERED: '1'
       RUN_ID: ${{ github.run_id }}
