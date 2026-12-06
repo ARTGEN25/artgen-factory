@@ -64,6 +64,9 @@ Exact schema (all text fields are strings; `palette` is 4 hex colours):
 
 Rules:
 
+- **Replace the boilerplate.** The work dir ships a generic
+  `public/storyboard.json` ("Cloud coding wins"). Overwrite it completely with
+  the topic's story; do not leave any of its scenes in place.
 - **3-5 scenes**, each one idea, 4-12 words of `text`.
 - `highlight` entries must be exact substrings of that scene's `text`
   (case-insensitive), 1-2 words, at most 3 per scene.

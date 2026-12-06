@@ -160,10 +160,23 @@ def normalise(data, source):
 
 
 data = None
+TEMPLATE_SCENES = {
+    "boots in seconds, not minutes",
+    "16 gb runners do the heavy work",
+    "same repo, same tools, zero setup",
+}
 if os.path.isfile(path):
     try:
         with open(path, "r", encoding="utf-8") as fh:
-            data = normalise(json.load(fh), "agent")
+            raw = json.load(fh)
+        texts = set()
+        if isinstance(raw, dict) and isinstance(raw.get("scenes"), list):
+            for item in raw["scenes"]:
+                if isinstance(item, dict):
+                    texts.add(clean_text(item.get("text")).lower())
+        if len(texts & TEMPLATE_SCENES) >= 2:
+            raise ValueError("template storyboard untouched")
+        data = normalise(raw, "agent")
     except Exception as exc:
         print("STORYBOARD_WARN: agent storyboard invalid (%s); using fallback" % exc,
               file=sys.stderr)
