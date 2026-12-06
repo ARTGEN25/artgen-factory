@@ -33,7 +33,7 @@ log "start topic_len=${#TOPIC} format=${FORMAT_IN}"
 # 1. Storyboard: validate, sanitize media, or synthesize a fallback from TOPIC.
 # ---------------------------------------------------------------------------
 TOPIC="$TOPIC" python3 - <<'PY' || fail "storyboard step"
-import json, os, re, sys, tempfile
+import json, math, os, re, sys, tempfile
 
 path = "public/storyboard.json"
 topic = os.environ.get("TOPIC", "").strip()
@@ -43,6 +43,20 @@ DEFAULT_PALETTE = ["#070b12", "#12203c", "#22d3ee", "#a78bfa"]
 
 def clean_text(value):
     return " ".join(str(value or "").split())
+
+
+def as_num(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return value if math.isfinite(value) else None
+    if isinstance(value, str):
+        try:
+            num = float(value.replace(",", "").strip())
+        except ValueError:
+            return None
+        return num if math.isfinite(num) else None
+    return None
 
 
 def is_meta(sentence):
@@ -58,11 +72,17 @@ def sentences(text):
 
 
 def fallback(topic):
+    body = topic
+    if ":" in body and len(body.split(":", 1)[0]) <= 60:
+        body = body.split(":", 1)[1]
     body = re.sub(r"^\s*(mind-blowing\s+)?\d+\s*-?\s*second\s+reel\s*:\s*", "",
-                  topic, flags=re.I)
+                  body, flags=re.I)
     body = re.sub(r"^\s*(make|create|produce)\s+(a|an)\s+[^:]{0,60}:\s*", "",
                   body, flags=re.I)
     cand = [s for s in sentences(body) if not is_meta(s)]
+    # A parenthetical often carries the one hard number the topic is about.
+    cand += [clean_text(p) for p in re.findall(r"\(([^)]{4,80})\)", topic)
+             if not is_meta(p)]
     if not cand:
         cand = [clean_text(body) or "A fact worth knowing"]
 
@@ -75,6 +95,33 @@ def fallback(topic):
     cand = uniq
 
     hook = cand[0][:110] or "Here is a fact that breaks your sense of scale"
+
+    def facts(text):
+        found = []
+        skip_units = {"s", "sec", "secs", "second", "seconds", "min", "mins",
+                      "minute", "minutes", "bar", "bars", "card", "cards",
+                      "scene", "scenes", "split", "chart", "charts"}
+        for match in re.finditer(r"(?<![\w.])(\d[\d,]*(?:\.\d+)?)\s*[- ]?\s*([A-Za-z%]{0,12})", text):
+            raw = match.group(1).replace(",", "")
+            try:
+                value = float(raw) if "." in raw else int(raw)
+            except ValueError:
+                continue
+            unit = match.group(2).strip().lower()
+            if unit in skip_units:
+                continue
+            if value <= 0:
+                continue
+            found.append((value, match.group(2).strip()))
+        return found
+
+    def versus(text):
+        match = re.search(r"\b([A-Z][a-z]+)\s+vs\.?\s+([A-Z][a-z]+)\b", text)
+        return (match.group(1), match.group(2)) if match else None
+
+    numbers = facts(topic)
+    pair = versus(topic)
+
     # Start the narration with the hook idea, then add the remaining claims.
     scenes = []
     words = hook.split()
@@ -99,6 +146,50 @@ def fallback(topic):
         if not pick:
             break
         scenes.append({"text": pick})
+
+    # Spread distinct layouts across the fallback so a stalled agent still gets
+    # a designed mix instead of five identical text cards. The outro is reserved
+    # for the callout first, then the opening gets the stat and a free middle
+    # scene gets the chart, so no layout overwrites another.
+    if len(scenes) >= 2:
+        last = scenes[-1]
+        last["layout"] = "callout"
+        last["badge"] = "THE TAKEAWAY"
+        bullets = [s["text"][:70] for s in scenes[:-1]][:3]
+        if bullets:
+            last["bullets"] = bullets
+
+    if scenes and numbers:
+        value, unit = numbers[0]
+        scenes[0]["layout"] = "stat_counter"
+        scenes[0]["stat_value"] = value
+        if unit:
+            scenes[0]["stat_unit"] = unit[:12]
+        scenes[0]["stat_label"] = scenes[0]["text"][:90]
+        scenes[0]["subtext"] = hook[:110]
+
+    free = [s for s in scenes if "layout" not in s]
+    if free and pair:
+        target = free.pop(0)
+        target["layout"] = "versus_split"
+        target["left_label"] = pair[0]
+        target["right_label"] = pair[1]
+
+    if free and len(numbers) >= 2:
+        target = free.pop(0)
+        target["layout"] = "bar_chart"
+        target["kicker"] = "SIZE COMPARISON"
+        bars = []
+        used = set()
+        for value, unit in numbers[:4]:
+            label = (unit or "value").strip() or "value"
+            label = label[0].upper() + label[1:]
+            while label.lower() in used:
+                label += "*"
+            used.add(label.lower())
+            bars.append({"label": label[:24], "value": value})
+        target["bars"] = bars
+
     title_words = " ".join(hook.split()[:4]) or "Did you know"
     return {
         "title": title_words,
@@ -132,6 +223,49 @@ def normalise(data, source):
             keep = [h for h in keep if h.lower() in text.lower()][:3]
             if keep:
                 scene["highlight"] = keep
+
+        layout = str(item.get("layout") or "").strip().lower()
+        if layout in ("card", "stat_counter", "versus_split", "bar_chart", "callout"):
+            scene["layout"] = layout
+
+        stat_value = as_num(item.get("stat_value"))
+        if stat_value is not None:
+            scene["stat_value"] = stat_value
+
+        for key in ("stat_unit", "stat_label", "left_label", "left_value",
+                    "right_label", "right_value", "vs_badge", "badge",
+                    "broll_query"):
+            value = clean_text(item.get(key))
+            if value:
+                scene[key] = value[:60]
+
+        subtext = clean_text(item.get("subtext"))
+        if subtext:
+            scene["subtext"] = subtext[:140]
+
+        bars_in = item.get("bars")
+        if isinstance(bars_in, list):
+            bars = []
+            for bar in bars_in[:4]:
+                if not isinstance(bar, dict):
+                    continue
+                label = clean_text(bar.get("label"))
+                value = as_num(bar.get("value"))
+                if not label or value is None:
+                    continue
+                entry = {"label": label[:24], "value": value}
+                if bar.get("highlight") is True:
+                    entry["highlight"] = True
+                bars.append(entry)
+            if len(bars) >= 2:
+                scene["bars"] = bars
+
+        bullets_in = item.get("bullets")
+        if isinstance(bullets_in, list):
+            bullets = [clean_text(b)[:70] for b in bullets_in if clean_text(b)][:3]
+            if bullets:
+                scene["bullets"] = bullets
+
         media = item.get("media")
         if isinstance(media, dict):
             mtype = str(media.get("type") or "").lower()
@@ -194,6 +328,23 @@ os.replace(tmp, path)
 PY
 
 # ---------------------------------------------------------------------------
+# 1b. Optional free stock B-roll. Never fatal: no key or a bad clip leaves the
+#     rich motion-graphics scene exactly as the agent designed it.
+# ---------------------------------------------------------------------------
+if [ -f stock_media.py ]; then
+  python3 stock_media.py --storyboard public/storyboard.json --out-dir public \
+    --format "${FORMAT_IN:-9:16}" > /tmp/stock_media.log 2>&1 || true
+  grep -E "STOCK_(OK|SKIP|DONE)" /tmp/stock_media.log | tail -n 8 || true
+  if grep -q "STOCK_OK" /tmp/stock_media.log; then
+    echo "STOCK_MEDIA_WIRED $(grep -c 'STOCK_OK' /tmp/stock_media.log)"
+  else
+    echo "STOCK_MEDIA_WIRED 0"
+  fi
+else
+  echo "STOCK_SKIP: stock_media.py not present"
+fi
+
+# ---------------------------------------------------------------------------
 # 2. Script: keep a real agent script, otherwise derive one from the storyboard.
 # ---------------------------------------------------------------------------
 python3 - <<'PY' || fail "script step"
@@ -245,6 +396,31 @@ if [ -d public/assets ]; then
 fi
 if [ -n "$BGM" ]; then log "bgm=$(basename "$BGM")"; else log "bgm=none"; fi
 
+# Estimated scene cuts (the same hook/outro split MainVideo uses) so procedural
+# whooshes land on transitions without a second TTS pass.
+CUTS_MS="$(python3 - <<'PY'
+import json, math
+try:
+    story = json.load(open("public/storyboard.json", encoding="utf-8"))
+    words = len(open("script.txt", encoding="utf-8").read().split())
+    scenes = max(1, min(6, len(story.get("scenes") or [])))
+except Exception:
+    raise SystemExit(0)
+seconds = max(3.0, words / 2.4)
+frames = max(30, math.ceil(seconds * 30) + 8)
+hook = max(24, round(frames * 0.22))
+outro = max(18, round(frames * 0.16))
+per = max(scenes, frames - hook - outro) / scenes
+print(",".join(str(int(round((hook + i * per) / 30 * 1000))) for i in range(1, scenes)))
+PY
+)"
+log "scene_cuts_ms=${CUTS_MS:-none}"
+AUDIO_FLAGS=()
+if [ -z "$BGM" ]; then
+  AUDIO_FLAGS+=(--with-sfx --with-ambient)
+  [ -n "$CUTS_MS" ] && AUDIO_FLAGS+=(--scene-cuts-ms "$CUTS_MS")
+fi
+
 # ---------------------------------------------------------------------------
 # 4. Voice + word timestamps (3 attempts; edge-tts is a network service).
 # ---------------------------------------------------------------------------
@@ -254,7 +430,7 @@ for attempt in 1 2 3; do
   if [ -n "$BGM" ]; then
     python3 video_audio.py --script script.txt --out-dir public --bgm "$BGM" && AUDIO_OK=1 && break
   else
-    python3 video_audio.py --script script.txt --out-dir public && AUDIO_OK=1 && break
+    python3 video_audio.py --script script.txt --out-dir public "${AUDIO_FLAGS[@]}" && AUDIO_OK=1 && break
   fi
   log "tts attempt ${attempt} failed"
   sleep 5

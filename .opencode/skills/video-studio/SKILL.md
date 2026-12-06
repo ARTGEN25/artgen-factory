@@ -55,12 +55,37 @@ Exact schema (all text fields are strings; `palette` is 4 hex colours):
   "cta": "Follow for more scale-breaking facts.",
   "palette": ["#070b12", "#12203c", "#22d3ee", "#a78bfa"],
   "scenes": [
-    {"kicker": "01", "text": "One teaspoon. Six billion tons.", "highlight": ["six billion tons"]},
-    {"kicker": "02", "text": "Heavier than Mount Everest.", "highlight": ["Mount Everest"]},
-    {"kicker": "03", "text": "A mountain inside a sugar cube.", "highlight": ["sugar cube"]}
+    {"kicker": "01", "text": "One teaspoon weighs six billion tons.",
+     "layout": "stat_counter", "stat_value": 6000000000, "stat_unit": "tons",
+     "stat_label": "in a single teaspoon", "subtext": "Neutron-star matter is absurdly dense."},
+    {"kicker": "02", "text": "A mountain inside a sugar cube.", "layout": "callout",
+     "badge": "THE SCALE", "bullets": ["One teaspoon", "Six billion tons", "One mountain"]},
+    {"kicker": "03", "text": "How a teaspoon compares to Everest.",
+     "layout": "versus_split", "left_label": "Teaspoon", "left_value": "Sugar cube",
+     "right_label": "Everest", "right_value": "Mountain", "vs_badge": "VS"}
   ]
 }
 ```
+
+### Scene layouts
+
+`text` is always required: it drives narration and captions. `layout` then
+decides how that scene is drawn on screen. Mix **at least two different
+layouts** per storyboard; do not ship four identical cards.
+
+| layout | reads best for | optional fields |
+| --- | --- | --- |
+| `card` (default) | one bold line | `text`, `highlight` |
+| `stat_counter` | one hero number that counts up | `stat_value` (number), `stat_unit`, `stat_label`, `subtext` |
+| `versus_split` | two things compared | `left_label`, `left_value`, `right_label`, `right_value`, `vs_badge` |
+| `bar_chart` | 2-4 ranked sizes | `bars`: `[{"label": "...", "value": 123, "highlight": true}]` |
+| `callout` | a takeaway with a short list | `badge`, `bullets`: up to 3 strings |
+
+- `stat_value` and every `bars[].value` must be plain finite numbers, never
+  strings with units. Put the unit in `stat_unit` / `bars[].label`.
+- `bar_chart` needs 2-4 bars with values greater than zero.
+- Keep layout text short: `stat_label` is one line, `bullets` are 2-6 words.
+- Only numbers already given by the topic; never invent a measurement.
 
 Rules:
 
@@ -76,6 +101,14 @@ Rules:
   saturated accent, one partner used sparingly. Avoid all-purple gradients.
 - Keep the total narration close to the requested duration. Do not invent
   facts; if the topic gives numbers, use them exactly.
+
+### Stock B-roll (optional)
+
+Add `"broll_query": "earth from space"` (2-5 words) to a scene when real
+footage would carry the claim better than motion graphics. The build may fetch
+a free clip from Pexels/Pixabay, validate it, and wire it automatically. If no
+stock key is configured or the fetch is skipped, the rich layout still renders,
+so never rely on B-roll for meaning.
 
 ### Real footage (optional)
 

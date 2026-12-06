@@ -10,6 +10,8 @@ Usage:
     python3 video_audio.py --script script.txt --out-dir public
     python3 video_audio.py --text "..." --voice hi-IN-MadhurNeural
     python3 video_audio.py --script script.txt --bgm public/assets/bgm.mp3
+    python3 video_audio.py --script script.txt --with-sfx --with-ambient \
+        --scene-cuts-ms "2600,5200,7800"
 
 Outputs (inside --out-dir, default "public"):
     voice.mp3   normalised narration, with the BGM bed mixed in when --bgm is given
@@ -18,6 +20,11 @@ Outputs (inside --out-dir, default "public"):
 --bgm is optional: the bed is looped to the narration length and ducked under
 the voice (sidechain compressor, static 0.14 volume as fallback). A missing or
 unreadable BGM never fails the job: it falls back to voice-only and warns.
+
+When no --bgm is supplied, --with-sfx / --with-ambient build a procedural bed
+instead: a short filtered-noise whoosh at every scene cut and a warm low-pass
+pad, both synthesised with ffmpeg, ducked under speech and limited. Every
+filter is best-effort: any failure falls back to plain narration.
 
 Exit codes: 0 ok, 1 any failure (never leaves a half-written words.json).
 """
@@ -206,9 +213,163 @@ def _mix_bgm(voice_path: str, bgm_path: str, out_path: str, volume: float) -> bo
     return False
 
 
-def normalise(raw_path: str, out_path: str, bgm_path: str = "", bgm_volume: float = 0.14) -> None:
+def _run(cmd: list) -> bool:
+    return subprocess.run(cmd, capture_output=True, text=True).returncode == 0
+
+
+def _make_whoosh(path: str) -> bool:
+    """A short filtered-noise swell: crisp, quiet, ~350 ms of air."""
+    ffmpeg = require("ffmpeg")
+    cmd = [
+        ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "lavfi", "-i",
+        "anoisesrc=color=white:sample_rate=48000:amplitude=0.6:duration=0.45",
+        "-af",
+        "highpass=f=700,lowpass=f=6500,"
+        "volume='0.55*exp(-pow((t-0.18)/0.09,2))':eval=frame,"
+        "afade=t=out:st=0.34:d=0.11",
+        "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", path,
+    ]
+    return _run(cmd) and os.path.exists(path) and os.path.getsize(path) > 0
+
+
+def _make_ambient(path: str, seconds: float) -> bool:
+    """A warm detuned pad, low-passed so it sits far under the voice."""
+    ffmpeg = require("ffmpeg")
+    expr = (
+        "0.5*sin(2*PI*110*t)+0.35*sin(2*PI*164.81*t)+"
+        "0.22*sin(2*PI*220*t)+0.14*sin(2*PI*329.63*t)"
+    )
+    cmd = [
+        ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "lavfi", "-i",
+        "aevalsrc=%s:s=48000:d=%.2f" % (expr, max(0.5, seconds)),
+        "-af", "lowpass=f=900,tremolo=f=0.12:d=0.35,volume=0.0398",
+        "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", path,
+    ]
+    return _run(cmd) and os.path.exists(path) and os.path.getsize(path) > 0
+
+
+def _procedural_mix(
+    raw_path: str,
+    out_path: str,
+    cuts_ms: list,
+    with_sfx: bool,
+    with_ambient: bool,
+) -> bool:
+    """Mix a synthetic whoosh/ambient bed into the narration.
+
+    Every branch is optional: missing cuts, a failed synth or a rejected
+    filtergraph returns False and the caller keeps the clean voice track.
+    """
+    ffmpeg = require("ffmpeg")
+    duration_ms = probe_duration_ms(raw_path)
+    if duration_ms <= 0:
+        return False
+
+    cuts = []
+    for value in cuts_ms:
+        try:
+            ms = int(value)
+        except (TypeError, ValueError):
+            continue
+        if 250 <= ms <= duration_ms - 250 and ms not in cuts:
+            cuts.append(ms)
+    cuts.sort()
+    with_sfx = bool(with_sfx and cuts)
+
+    if not (with_sfx or with_ambient):
+        return False
+
+    with tempfile.TemporaryDirectory(prefix="artgen_bed_") as tmp:
+        inputs = ["-i", raw_path]
+        parts = []
+
+        ambient_ok = with_ambient and _make_ambient(
+            os.path.join(tmp, "ambient.wav"), duration_ms / 1000.0 + 0.6)
+        if with_ambient and not ambient_ok:
+            print("AUDIO_WARN: ambient synth failed, continuing without pad",
+                  file=sys.stderr)
+
+        whoosh_ok = with_sfx and _make_whoosh(os.path.join(tmp, "whoosh.wav"))
+        if with_sfx and not whoosh_ok:
+            print("AUDIO_WARN: whoosh synth failed, continuing without sfx",
+                  file=sys.stderr)
+
+        if not ambient_ok and not whoosh_ok:
+            return False
+
+        if ambient_ok:
+            inputs += ["-i", os.path.join(tmp, "ambient.wav")]
+            parts.append("[1:a]volume=0.0398[amb];")
+            parts.append("[0:a]asplit=2[voice][key];")
+            parts.append(
+                "[amb][key]sidechaincompress=threshold=0.02:ratio=8:"
+                "attack=10:release=300[duck];"
+            )
+            parts.append(
+                "[voice][duck]amix=inputs=2:duration=first:"
+                "dropout_transition=0:normalize=0[bed];"
+            )
+            bed = "bed"
+        else:
+            bed = "0:a"
+
+        if whoosh_ok:
+            inputs += ["-i", os.path.join(tmp, "whoosh.wav")]
+            count = len(cuts)
+            parts.append(
+                "[2:a]asplit=%d%s;" % (
+                    count, "".join("[w%d]" % index for index in range(count)))
+            )
+            delayed = []
+            for index, ms in enumerate(cuts):
+                parts.append(
+                    "[w%d]adelay=%d:all=1,volume=0.45[wd%d];" % (index, ms, index)
+                )
+                delayed.append("[wd%d]" % index)
+            parts.append(
+                "[%s]%samix=inputs=%d:duration=first:"
+                "dropout_transition=0:normalize=0[sfx];" % (
+                    bed, "".join(delayed), count + 1)
+            )
+            bed = "sfx"
+
+        parts.append(
+            "[%s]alimiter=limit=0.95,loudnorm=I=-14:TP=-1.5:LRA=11[out]" % bed
+        )
+        cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y"] + inputs + [
+            "-filter_complex", "".join(parts), "-map", "[out]",
+        ] + ENCODE + [out_path]
+        if not _run(cmd):
+            return False
+        if not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
+            return False
+
+        print(
+            "AUDIO_BED: sfx=%d cuts ambient=%s duration_ms=%d" % (
+                len(cuts) if whoosh_ok else 0,
+                "yes" if ambient_ok else "no",
+                duration_ms,
+            ),
+            file=sys.stderr,
+        )
+        return True
+
+
+def normalise(raw_path: str, out_path: str, bgm_path: str = "", bgm_volume: float = 0.14,
+              scene_cuts_ms: list = None, with_sfx: bool = False,
+              with_ambient: bool = False) -> None:
     ffmpeg = require("ffmpeg")
     if not bgm_path:
+        if with_sfx or with_ambient:
+            print("AUDIO_BGM: none (procedural bed)", file=sys.stderr)
+            if _procedural_mix(raw_path, out_path, scene_cuts_ms or [],
+                               with_sfx, with_ambient):
+                return
+            print("AUDIO_WARN: procedural bed failed, voice only", file=sys.stderr)
+            _loudnorm(raw_path, out_path)
+            return
         _loudnorm(raw_path, out_path)
         print("AUDIO_BGM: none (voice only)", file=sys.stderr)
         return
@@ -254,6 +415,12 @@ def main() -> int:
     parser.add_argument("--bgm", default="", help="optional music bed mixed under the voice")
     parser.add_argument("--bgm-volume", type=float, default=0.14,
                         help="static bed volume used if ducking is unavailable (default 0.14)")
+    parser.add_argument("--scene-cuts-ms", default="",
+                        help="comma-separated scene transition timestamps in ms")
+    parser.add_argument("--with-sfx", action="store_true",
+                        help="procedural whoosh at each scene cut (no --bgm only)")
+    parser.add_argument("--with-ambient", action="store_true",
+                        help="procedural warm pad under the voice (no --bgm only)")
     args = parser.parse_args()
 
     text = args.text
@@ -274,7 +441,9 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="artgen_tts_") as tmp:
         raw_path = os.path.join(tmp, "raw.mp3")
         words = asyncio.run(synth(text, args.voice, raw_path, args.rate))
-        normalise(raw_path, out_path, args.bgm, args.bgm_volume)
+        cuts = [item.strip() for item in args.scene_cuts_ms.split(",") if item.strip()]
+        normalise(raw_path, out_path, args.bgm, args.bgm_volume,
+                  cuts, args.with_sfx, args.with_ambient)
 
     duration_ms = probe_duration_ms(out_path)
 

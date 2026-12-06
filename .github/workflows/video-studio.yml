@@ -120,7 +120,8 @@ jobs:
           mkdir -p /tmp/video_work
           cp -a _shared/video_template/. /tmp/video_work/
           cp _shared/video_audio.py /tmp/video_work/video_audio.py
-          chmod +x /tmp/video_work/video_audio.py
+          cp _shared/stock_media.py /tmp/video_work/stock_media.py
+          chmod +x /tmp/video_work/video_audio.py /tmp/video_work/stock_media.py
 
           # Pristine copy of the template sources: the build job restores it if
           # the agent leaves the TSX in a non-compiling state.
@@ -214,7 +215,7 @@ jobs:
           set -uo pipefail
           export PATH="$HOME/.opencode/bin:$PATH"
 
-          PROMPT_TEXT="Use the video-studio skill. Topic: ${TOPIC} . Aspect ratio: ${FORMAT_IN:-9:16} . Work only inside /tmp/video_work. Your ONLY outputs are two files: script.txt (plain narration, roughly 2.4 words/second) and public/storyboard.json (schema: title, hook, cta, palette[4 hex], scenes[3-5] with kicker, text, highlight[] and optional media {type,src} pointing at an existing file under public/). Replace the boilerplate public/storyboard.json; do not keep the template's 'Cloud coding wins' scenes. Do NOT edit .tsx/src, package.json, tsconfig.json or remotion.config.ts. Do NOT run npx remotion render, ffmpeg, remotion still or video_audio.py. A separate deterministic build script owns narration, typecheck, render, loudness and upload. Stop as soon as both files are valid."
+          PROMPT_TEXT="Use the video-studio skill. Topic: ${TOPIC} . Aspect ratio: ${FORMAT_IN:-9:16} . Work only inside /tmp/video_work. Your ONLY outputs are two files: script.txt (plain narration, roughly 2.4 words/second) and public/storyboard.json (schema: title, hook, cta, palette[4 hex], scenes[3-5] with kicker, text, highlight[], an optional layout (card | stat_counter | versus_split | bar_chart | callout) and optional media {type,src} pointing at an existing file under public/). Use a MIX of at least two layouts: stat_counter needs stat_value/stat_unit/stat_label/subtext; versus_split needs left_label/left_value/right_label/right_value/vs_badge; bar_chart needs bars[] of up to 4 {label,value,highlight}; callout needs badge and up to 3 bullets[]. Optionally add broll_query to a scene for stock footage. Replace the boilerplate public/storyboard.json; do not keep the template's 'Cloud coding wins' scenes. Do NOT edit .tsx/src, package.json, tsconfig.json or remotion.config.ts. Do NOT run npx remotion render, ffmpeg, remotion still or video_audio.py. A separate deterministic build script owns narration, typecheck, render, loudness and upload. Stop as soon as both files are valid."
           if [ -n "${RAW_FOLDER:-}" ]; then
             PROMPT_TEXT="$PROMPT_TEXT Raw footage/stills are already in /tmp/video_work/public/assets/ from Drive folder ${RAW_FOLDER}. Reference them only through storyboard media {type:image|video, src:'assets/<file>'} for files that actually exist there."
           fi
@@ -281,6 +282,8 @@ jobs:
       FORMAT_IN: ${{ inputs.format }}
       RAW_FOLDER: ${{ inputs.raw_folder }}
       MODEL: opencode/deepseek-v4.1-flash-free
+      PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+      PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -343,7 +346,8 @@ jobs:
           mkdir -p /tmp/video_work
           cp -a _shared/video_template/. /tmp/video_work/
           cp _shared/video_audio.py /tmp/video_work/video_audio.py
-          chmod +x /tmp/video_work/video_audio.py
+          cp _shared/stock_media.py /tmp/video_work/stock_media.py
+          chmod +x /tmp/video_work/video_audio.py /tmp/video_work/stock_media.py
 
           rm -rf /tmp/video_src_pristine
           cp -a /tmp/video_work/src /tmp/video_src_pristine
