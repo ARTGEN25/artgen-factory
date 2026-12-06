@@ -59,11 +59,25 @@ with open("/tmp/kg_smoke/kernel-metadata.json", "w") as f:
     json.dump(meta, f, indent=2)
 
 kernel_lines = [
-    "import subprocess",
-    'out = subprocess.check_output(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"]).decode().strip()',
-    'print("NVIDIA_GPU:", out)',
-    'with open("gpu_ok.txt", "w") as f:',
-    '    f.write(out + "\\n")',
+    "import shutil, subprocess",
+    "info = []",
+    "try:",
+    "    import torch",
+    "    avail = torch.cuda.is_available()",
+    "    dev = torch.cuda.get_device_name(0) if avail else 'NONE'",
+    "    info.append(f'CUDA={avail} DEV={dev}')",
+    "except Exception as e:",
+    "    info.append(f'TORCH_ERR={e}')",
+    "nsmi = shutil.which('nvidia-smi') or '/usr/bin/nvidia-smi'",
+    "try:",
+    "    out = subprocess.check_output([nsmi, '--query-gpu=name,memory.total', '--format=csv,noheader']).decode().strip()",
+    "    info.append('SMI=' + out)",
+    "except Exception as e:",
+    "    info.append('SMI_ERR=' + str(e))",
+    "res = ' | '.join(info)",
+    "print('KAGGLE_PROBE:', res)",
+    "with open('gpu_ok.txt', 'w') as f:",
+    "    f.write(res + '\\n')",
 ]
 with open("/tmp/kg_smoke/smoke.py", "w") as f:
     f.write("\n".join(kernel_lines) + "\n")
