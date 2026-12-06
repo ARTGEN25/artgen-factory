@@ -130,7 +130,7 @@ def kaggle_push():
     slug = (KG_USER + "/" + SLUG)[:60]
     meta = {
         "id": slug,
-        "title": "artgen-gpu-smoke",
+        "title": SLUG,
         "code_file": "smoke.py",
         "language": "python",
         "kernel_type": "script",

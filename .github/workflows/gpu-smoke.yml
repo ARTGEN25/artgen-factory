@@ -19,6 +19,7 @@ jobs:
     timeout-minutes: 30
     env:
       PYTHONUNBUFFERED: '1'
+      RUN_ID: ${{ github.run_id }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
