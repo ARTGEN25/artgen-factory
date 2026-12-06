@@ -133,6 +133,16 @@ def kaggle_auth():
     print("KAGGLE_AUTH=OK")
 
 
+def kaggle_quota():
+    p = sh(["kaggle", "quota"], timeout=45)
+    if p.returncode == 0:
+        for line in p.stdout.splitlines()[:5]:
+            if line.strip():
+                print("KAGGLE_QUOTA=" + line.strip()[:180])
+    else:
+        print("KAGGLE_QUOTA=UNAVAILABLE")
+
+
 def kaggle_push():
     os.makedirs(KDIR, exist_ok=True)
     os.makedirs(OUTDIR, exist_ok=True)
@@ -158,6 +168,8 @@ def kaggle_push():
     with open(os.path.join(KDIR, "smoke.py"), "w", encoding="utf-8") as fh:
         fh.write(KERNEL_CODE)
 
+    cleanup_stale(slug)
+
     p = sh(["kaggle", "kernels", "push", "-p", KDIR, "--accelerator", ACCEL])
     if p.returncode != 0:
         text = (p.stderr or p.stdout).lower()
@@ -182,7 +194,7 @@ def kaggle_wait(slug):
         p = sh(["kaggle", "kernels", "status", slug])
         text = (p.stdout + " " + p.stderr)
         low = text.lower()
-        last = text.strip().replace("\n", " ")[:200]
+        last = text.strip().replace("\n", " ")[:300]
         if "complete" in low:
             state = "COMPLETE"
             break
@@ -194,6 +206,8 @@ def kaggle_wait(slug):
             next_beat = time.time() + 60
         time.sleep(TS)
     print("KAGGLE_STATUS=" + state)
+    if state != "COMPLETE":
+        print("KAGGLE_RAW_STATUS=" + last)
     return state
 
 
@@ -207,19 +221,43 @@ def kaggle_fetch(slug):
 
 
 def kaggle_diag(slug):
+    # The status call already carried the failure message; also try the log.
+    p = sh(["kaggle", "kernels", "logs", slug], timeout=60)
+    out = (p.stdout or "") + (p.stderr or "")
+    lines = [ln for ln in out.splitlines() if ln.strip()]
+    for ln in lines[-8:]:
+        print("KAGGLE_KERNEL_LOG=" + ln[:220])
     kaggle_fetch(slug)
-    logs = []
     for name in sorted(os.listdir(OUTDIR)) if os.path.isdir(OUTDIR) else []:
         if name.endswith((".log", ".txt")):
             try:
                 with open(os.path.join(OUTDIR, name), "r", encoding="utf-8", errors="replace") as fh:
                     tail = [ln for ln in fh.read().splitlines() if ln.strip()][-6:]
                 if tail:
-                    logs.append(name + ": " + " | ".join(tail)[:240])
+                    print("KAGGLE_FILE=" + name + ": " + " | ".join(tail)[:240])
             except Exception:
                 pass
-    for line in logs:
-        print("KAGGLE_LOG=" + line)
+
+
+def cleanup_stale(current_id):
+    """Delete older smoke kernels so a stuck QUEUED one cannot hold a slot."""
+    p = sh(["kaggle", "kernels", "list", "-m", "--page-size", "50"], timeout=60)
+    if p.returncode != 0:
+        return
+    removed = 0
+    for line in p.stdout.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        ref = parts[0]
+        if "artgen-gpu-smoke" not in ref or ref == current_id:
+            continue
+        d = sh(["kaggle", "kernels", "delete", ref, "--yes"], timeout=45)
+        if d.returncode == 0:
+            removed += 1
+            print("KAGGLE_STALE_DELETED=" + ref)
+        if removed >= 10:
+            break
 
 
 def gpu_probe_ok(flat):
@@ -252,6 +290,7 @@ def main():
     hf_check()
     kaggle_setup()
     kaggle_auth()
+    kaggle_quota()
     slug = kaggle_push()
     state = kaggle_wait(slug)
     if state != "COMPLETE":
