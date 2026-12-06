@@ -184,12 +184,12 @@ jobs:
         run: |
           set -uo pipefail
           export PATH="$HOME/.opencode/bin:$PATH"
+          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
           OK=0
           for attempt in 1 2 3; do
             echo "OPENCODE_INSTALL attempt ${attempt}/3"
             if curl -fsSL --max-time 180 https://opencode.ai/v2/install | bash >/tmp/opencode_install.log 2>&1; then
-              export PATH="$HOME/.opencode/bin:$PATH"
-              if command -v opencode >/dev/null 2>&1 && opencode --version >/dev/null 2>&1; then
+              if [ -x "$HOME/.opencode/bin/opencode" ] && "$HOME/.opencode/bin/opencode" --version >/dev/null 2>&1; then
                 OK=1
                 break
               fi
@@ -205,7 +205,7 @@ jobs:
             tail -n 40 /tmp/opencode_install.log 2>/dev/null || true
             exit 1
           fi
-          echo "OPENCODE_INSTALL_OK version=$(opencode --version 2>&1 | head -n 1)"
+          echo "OPENCODE_INSTALL_OK version=$("$HOME/.opencode/bin/opencode" --version 2>&1 | head -n 1)"
           mkdir -p /tmp/video_work/.opencode/skills
           cp -a .opencode/skills/video-studio /tmp/video_work/.opencode/skills/
 
@@ -214,9 +214,9 @@ jobs:
           set -uo pipefail
           export PATH="$HOME/.opencode/bin:$PATH"
 
-          PROMPT_TEXT="Use the video-studio skill. Topic: ${TOPIC} . Aspect ratio: ${FORMAT_IN:-9:16} . Work only inside /tmp/video_work. Write script.txt, public/storyboard.json and the edited src/, then stop once 'npx tsc --noEmit' passes. Do NOT run npx remotion render, ffmpeg, or remotion still; a separate build job renders, grades, verifies and uploads the final MP4."
+          PROMPT_TEXT="Use the video-studio skill. Topic: ${TOPIC} . Aspect ratio: ${FORMAT_IN:-9:16} . Work only inside /tmp/video_work. Your ONLY outputs are two files: script.txt (plain narration, roughly 2.4 words/second) and public/storyboard.json (schema: title, hook, cta, palette[4 hex], scenes[3-5] with kicker, text, highlight[] and optional media {type,src} pointing at an existing file under public/). Do NOT edit .tsx/src, package.json, tsconfig.json or remotion.config.ts. Do NOT run npx remotion render, ffmpeg, remotion still or video_audio.py. A separate deterministic build script owns narration, typecheck, render, loudness and upload. Stop as soon as both files are valid."
           if [ -n "${RAW_FOLDER:-}" ]; then
-            PROMPT_TEXT="$PROMPT_TEXT Raw footage/stills (and an optional music bed) are already in /tmp/video_work/public/assets/ from Drive folder ${RAW_FOLDER}. Use them as scene media where they fit, and pass any music file with --bgm so the narration stays on top."
+            PROMPT_TEXT="$PROMPT_TEXT Raw footage/stills are already in /tmp/video_work/public/assets/ from Drive folder ${RAW_FOLDER}. Reference them only through storyboard media {type:image|video, src:'assets/<file>'} for files that actually exist there."
           fi
 
           RC=0
@@ -227,7 +227,9 @@ jobs:
 
           echo "AGENT_RUN_DONE exit=$RC log_lines=$(wc -l < /tmp/video_studio.log 2>/dev/null || echo 0)"
           tail -n 3 /tmp/video_studio.log 2>/dev/null | cut -c1-200 || true
-          [ "$RC" -eq 0 ]
+          # Never fail the job here: video_build.sh validates the two authored
+          # files and deterministically fills any gap (429, timeout, bad JSON).
+          [ "$RC" -eq 0 ] || echo "WARN: opencode exited non-zero (exit=$RC); deterministic build still runs"
 
       - name: Checkpoint
         if: always()
@@ -508,7 +510,7 @@ jobs:
           w = video[0].get("width") if video else 0
           h = video[0].get("height") if video else 0
           print(f"duration={dur:.2f}s video={len(video)} audio={len(audio)} res={w}x{h}")
-          ok = bool(video) and bool(audio) and dur > 0.5
+          ok = bool(video) and bool(audio) and dur > 1.0
           open("/tmp/video_check.env", "w").write(("OK" if ok else "FAILED") + "\n" + (f"{dur:.2f}s {w}x{h}" if ok else "invalid streams") + "\n")
           PY
           )"

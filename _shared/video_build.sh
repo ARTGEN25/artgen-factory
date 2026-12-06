@@ -75,19 +75,29 @@ def fallback(topic):
     cand = uniq
 
     hook = cand[0][:110] or "Here is a fact that breaks your sense of scale"
+    # Start the narration with the hook idea, then add the remaining claims.
     scenes = []
+    words = hook.split()
+    for chunk in [words[i:i + 6] for i in range(0, len(words), 6)][:3]:
+        text = " ".join(chunk)
+        if text:
+            scenes.append({"text": text})
+        if len(scenes) >= 3:
+            break
     for text in cand[1:5]:
-        scenes.append({"text": text[:120]})
-    if len(scenes) < 3:
-        words = hook.split()
-        chunks = [words[i:i + 6] for i in range(0, len(words), 6)][:3]
-        scenes = [{"text": " ".join(c)} for c in chunks if c]
+        if text and all(text.lower() != s["text"].lower() for s in scenes):
+            scenes.append({"text": text[:120]})
+        if len(scenes) >= 5:
+            break
     fillers = ["Here is the scale that matters.",
                "That is how extreme the universe gets.",
                "Follow for more facts like this."]
-    while len(scenes) < 3:
+    while len(scenes) < 3 or (len(scenes) < 5 and
+                              sum(len(s["text"].split()) for s in scenes) < 24):
         existing = {s["text"].lower() for s in scenes}
-        pick = next((f for f in fillers if f.lower() not in existing), fillers[0])
+        pick = next((f for f in fillers if f.lower() not in existing), None)
+        if not pick:
+            break
         scenes.append({"text": pick})
     title_words = " ".join(hook.split()[:4]) or "Did you know"
     return {
@@ -161,6 +171,7 @@ if os.path.isfile(path):
 if data is None:
     data = normalise(fallback(topic), "fallback")
     print("STORYBOARD_FALLBACK", file=sys.stderr)
+    print("WARN: fallback_storyboard_used", file=sys.stderr)
 
 fd, tmp = tempfile.mkstemp(dir="public", prefix="storyboard.", suffix=".json")
 with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -266,6 +277,16 @@ fi
 # ---------------------------------------------------------------------------
 # 6. Render (one retry after a clean slate), then loudness polish.
 # ---------------------------------------------------------------------------
+# Root.tsx defaults to 9:16 but reads props.format for both size and layout, so
+# always pass the exact requested aspect ratio.
+FORMAT="$(printf '%s' "${FORMAT_IN:-9:16}" | tr -d '[:space:]')"
+case "$FORMAT" in
+  9:16|16:9) : ;;
+  *) FORMAT="9:16" ;;
+esac
+PROPS_JSON="{\"format\":\"$FORMAT\"}"
+log "render_format=$FORMAT props=$PROPS_JSON"
+
 CHROME_FLAG=""
 [ -n "${CHROME_BIN:-}" ] && CHROME_FLAG="--browser-executable=$CHROME_BIN"
 
@@ -273,7 +294,8 @@ RENDER_OK=0
 for attempt in 1 2; do
   rm -f out/raw.mp4
   log "render attempt ${attempt}/2"
-  if npx remotion render src/index.ts MainVideo out/raw.mp4 --concurrency="${RENDER_CONCURRENCY:-4}" $CHROME_FLAG \
+  if npx remotion render src/index.ts MainVideo out/raw.mp4 \
+      --concurrency=3 --props="$PROPS_JSON" $CHROME_FLAG \
       > /tmp/video_render.log 2>&1; then
     RENDER_OK=1
     break
