@@ -263,7 +263,10 @@ def _procedural_mix(
     filtergraph returns False and the caller keeps the clean voice track.
     """
     ffmpeg = require("ffmpeg")
-    duration_ms = probe_duration_ms(raw_path)
+    try:
+        duration_ms = probe_duration_ms(raw_path)
+    except SystemExit:
+        return False
     if duration_ms <= 0:
         return False
 
@@ -317,10 +320,12 @@ def _procedural_mix(
 
         if whoosh_ok:
             inputs += ["-i", os.path.join(tmp, "whoosh.wav")]
+            whoosh_index = 2 if ambient_ok else 1
             count = len(cuts)
             parts.append(
-                "[2:a]asplit=%d%s;" % (
-                    count, "".join("[w%d]" % index for index in range(count)))
+                "[%d:a]asplit=%d%s;" % (
+                    whoosh_index, count,
+                    "".join("[w%d]" % index for index in range(count)))
             )
             delayed = []
             for index, ms in enumerate(cuts):
