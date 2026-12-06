@@ -16,6 +16,14 @@ import {
 import {CaptionTrack} from './CaptionTrack';
 import {EdgeShade, Grain, Vignette} from './Looks';
 import {enter, punch} from './motion';
+import {
+  AnimatedObject,
+  hasAnimatedObject,
+  hasIcon,
+  NarratorCharacter,
+  SceneIconBadge,
+  useSpeaking,
+} from './VisualElements';
 
 export type VideoFormat = '9:16' | '16:9';
 
@@ -58,6 +66,12 @@ export type Scene = {
   /** callout */
   badge?: string;
   bullets?: string[];
+  /** Large animated SVG object, e.g. "solar_planets" or "rocket". */
+  visual?: string;
+  /** Lucide icon key for a small badge, e.g. "rocket" or "brain". */
+  icon?: string;
+  /** Narrator bot visibility + expression for this scene. */
+  character?: {enabled?: boolean; mood?: string};
   /** stock_media.py hint: ignored by the renderer. */
   broll_query?: string;
 };
@@ -205,6 +219,123 @@ const groupDigits = (value: number): string => {
   const [whole, decimal] = String(rounded).split('.');
   const grouped = whole.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
   return decimal ? `${grouped}.${decimal}` : grouped;
+};
+
+/**
+ * Scene-level motion graphics: one large animated SVG object plus an optional
+ * Lucide badge. Positioned clear of the caption zone and the text layouts, and
+ * animated with springs only (no blur, no filters) so it stays cheap on CPU.
+ */
+const SceneVisualStage: React.FC<{
+  scene: Scene;
+  local: number;
+  fps: number;
+  isPortrait: boolean;
+  width: number;
+  accent: string;
+  accent2: string;
+}> = ({scene, local, fps, isPortrait, width, accent, accent2}) => {
+  const visual = textOf(scene.visual);
+  const icon = textOf(scene.icon);
+  const showObject = hasAnimatedObject(visual);
+  const showIcon = hasIcon(icon);
+  if (!showObject && !showIcon) return null;
+
+  const entry = spring({frame: local - 1, fps, config: {damping: 18, mass: 0.7, stiffness: 95}});
+  const pop = Math.max(0, Math.min(1, entry));
+  const floatY = Math.sin((local / fps) * 1.3) * (isPortrait ? 7 : 5);
+  const objectSize = Math.round(width * (isPortrait ? 0.46 : 0.235));
+  const iconSize = Math.round(width * (isPortrait ? 0.08 : 0.05));
+
+  return (
+    <div
+      style={{
+        position: 'absolute',
+        display: 'flex',
+        flexDirection: 'column',
+        alignItems: 'center',
+        gap: Math.round(width * 0.012),
+        ...(isPortrait
+          ? {top: Math.round(width * 0.055), left: 0, right: 0}
+          : {top: '16%', right: Math.round(width * 0.03)}),
+        opacity: pop,
+        transform: `translateY(${(1 - pop) * (isPortrait ? 34 : 22) + floatY}px) scale(${0.86 + pop * 0.14})`,
+        pointerEvents: 'none',
+      }}
+    >
+      {showObject ? (
+        <div style={{position: 'relative', display: 'flex', alignItems: 'center', justifyContent: 'center'}}>
+          <div
+            style={{
+              position: 'absolute',
+              width: objectSize * 1.2,
+              height: objectSize * 0.94,
+              borderRadius: '50%',
+              background: `radial-gradient(circle, ${accent}1f 0%, ${accent2}0f 45%, transparent 70%)`,
+            }}
+          />
+          <AnimatedObject visual={visual} size={objectSize} accent={accent} accent2={accent2} />
+          {showIcon ? (
+            <div style={{position: 'absolute', right: -iconSize * 0.18, top: -iconSize * 0.12}}>
+              <SceneIconBadge icon={icon} size={iconSize} accent={accent} accent2={accent2} />
+            </div>
+          ) : null}
+        </div>
+      ) : (
+        <SceneIconBadge
+          icon={icon}
+          size={Math.round(width * (isPortrait ? 0.15 : 0.08))}
+          accent={accent}
+          accent2={accent2}
+        />
+      )}
+    </div>
+  );
+};
+
+/** Corner explainer bot that blinks, bobs and lip-syncs to words.json. */
+const NarratorBadge: React.FC<{
+  mood?: string;
+  speaking: boolean;
+  isPortrait: boolean;
+  width: number;
+  accent: string;
+  accent2: string;
+}> = ({mood, speaking, isPortrait, width, accent, accent2}) => {
+  const size = Math.round(width * (isPortrait ? 0.14 : 0.075));
+  return (
+    <div
+      style={{
+        position: 'absolute',
+        left: Math.round(width * 0.04),
+        top: Math.round(width * 0.035),
+        display: 'flex',
+        alignItems: 'center',
+        gap: Math.round(width * 0.012),
+        pointerEvents: 'none',
+      }}
+    >
+      <div
+        style={{
+          position: 'relative',
+          width: size,
+          height: size,
+          borderRadius: '50%',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          background: `radial-gradient(circle at 50% 35%, ${accent}26 0%, rgba(6,12,24,0.72) 68%, rgba(6,12,24,0.86) 100%)`,
+          border: `2px solid ${accent}66`,
+          boxShadow: `0 ${Math.round(size * 0.06)}px ${Math.round(size * 0.2)}px rgba(0,0,0,0.35)`,
+          overflow: 'hidden',
+        }}
+      >
+        <div style={{width: size * 0.92, display: 'flex', justifyContent: 'center'}}>
+          <NarratorCharacter mood={mood} speaking={speaking} size={Math.round(size * 0.92)} accent={accent} accent2={accent2} />
+        </div>
+      </div>
+    </div>
+  );
 };
 
 type LayoutProps = {
@@ -662,6 +793,16 @@ export const MainVideo: React.FC<MainVideoProps> = ({format, storyboard}) => {
   const sceneFrames = Math.max(scenes.length, durationInFrames - hookFrames - outroFrames);
   const perScene = sceneFrames / Math.max(1, scenes.length);
 
+  // Narrator: lip-syncs to the same words.json the captions use and takes its
+  // expression from the scene that is currently on screen.
+  const speaking = useSpeaking();
+  const showNarrator = scenes.some((scene) => scene.character && scene.character.enabled !== false);
+  const activeIndex = Math.min(
+    scenes.length - 1,
+    Math.max(0, Math.floor((frame - hookFrames) / Math.max(1, perScene))),
+  );
+  const narratorMood = scenes[activeIndex]?.character?.mood ?? 'explaining';
+
   const drift = interpolate(frame, [0, durationInFrames], [0, 140], {
     extrapolateLeft: 'clamp',
     extrapolateRight: 'clamp',
@@ -706,29 +847,27 @@ export const MainVideo: React.FC<MainVideoProps> = ({format, storyboard}) => {
           WebkitMaskImage: 'radial-gradient(75% 60% at 50% 40%, #000 40%, transparent 100%)',
         }}
       />
-      {/* soft motion blobs */}
+      {/* soft motion blobs: pure radial gradients, no filter blur (CPU win) */}
       <div
         style={{
           position: 'absolute',
-          width: width * 0.55,
-          height: width * 0.55,
+          width: width * 0.62,
+          height: width * 0.62,
           borderRadius: '50%',
-          left: -width * 0.16,
-          top: width * 0.12 + float(0),
-          background: `radial-gradient(circle, ${accent}55 0%, transparent 70%)`,
-          filter: 'blur(6px)',
+          left: -width * 0.18,
+          top: width * 0.1 + float(0),
+          background: `radial-gradient(circle, ${accent}3d 0%, ${accent}14 46%, transparent 72%)`,
         }}
       />
       <div
         style={{
           position: 'absolute',
-          width: width * 0.42,
-          height: width * 0.42,
+          width: width * 0.5,
+          height: width * 0.5,
           borderRadius: '50%',
-          right: -width * 0.1,
-          bottom: width * 0.18 + float(2.1),
-          background: `radial-gradient(circle, ${accent2}55 0%, transparent 70%)`,
-          filter: 'blur(6px)',
+          right: -width * 0.14,
+          bottom: width * 0.16 + float(2.1),
+          background: `radial-gradient(circle, ${accent2}3d 0%, ${accent2}14 46%, transparent 72%)`,
         }}
       />
 
@@ -853,6 +992,16 @@ export const MainVideo: React.FC<MainVideoProps> = ({format, storyboard}) => {
               </AbsoluteFill>
             ) : null}
 
+            <SceneVisualStage
+              scene={scene}
+              local={local}
+              fps={fps}
+              isPortrait={isPortrait}
+              width={width}
+              accent={accent}
+              accent2={accent2}
+            />
+
             {rich ? (
               <>
                 {layout === 'stat_counter' ? <StatCounter {...layoutProps} /> : null}
@@ -946,9 +1095,19 @@ export const MainVideo: React.FC<MainVideoProps> = ({format, storyboard}) => {
         }}
       />
 
-      {/* grade: vignette + edge falloff, then captions, then grain on top */}
+      {/* grade: vignette + edge falloff, then narrator, captions, grain on top */}
       <Vignette strength={0.6} />
       <EdgeShade height={width * 0.3} />
+      {showNarrator ? (
+        <NarratorBadge
+          mood={narratorMood}
+          speaking={speaking}
+          isPortrait={isPortrait}
+          width={width}
+          accent={accent}
+          accent2={accent2}
+        />
+      ) : null}
       <CaptionTrack accent={accent} isPortrait={isPortrait} />
       <Grain opacity={0.07} />
       <Audio src={staticFile('voice.mp3')} />

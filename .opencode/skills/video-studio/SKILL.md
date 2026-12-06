@@ -57,12 +57,17 @@ Exact schema (all text fields are strings; `palette` is 4 hex colours):
   "scenes": [
     {"kicker": "01", "text": "One teaspoon weighs six billion tons.",
      "layout": "stat_counter", "stat_value": 6000000000, "stat_unit": "tons",
-     "stat_label": "in a single teaspoon", "subtext": "Neutron-star matter is absurdly dense."},
+     "stat_label": "in a single teaspoon", "subtext": "Neutron-star matter is absurdly dense.",
+     "visual": "scale_balance", "icon": "atom",
+     "character": {"enabled": true, "mood": "shocked"}},
     {"kicker": "02", "text": "A mountain inside a sugar cube.", "layout": "callout",
-     "badge": "THE SCALE", "bullets": ["One teaspoon", "Six billion tons", "One mountain"]},
+     "badge": "THE SCALE", "bullets": ["One teaspoon", "Six billion tons", "One mountain"],
+     "icon": "sparkles", "character": {"enabled": true, "mood": "explaining"}},
     {"kicker": "03", "text": "How a teaspoon compares to Everest.",
      "layout": "versus_split", "left_label": "Teaspoon", "left_value": "Sugar cube",
-     "right_label": "Everest", "right_value": "Mountain", "vs_badge": "VS"}
+     "right_label": "Everest", "right_value": "Mountain", "vs_badge": "VS",
+     "visual": "earth_globe", "icon": "globe",
+     "character": {"enabled": true, "mood": "celebrating"}}
   ]
 }
 ```
@@ -86,6 +91,26 @@ layouts** per storyboard; do not ship four identical cards.
 - `bar_chart` needs 2-4 bars with values greater than zero.
 - Keep layout text short: `stat_label` is one line, `bullets` are 2-6 words.
 - Only numbers already given by the topic; never invent a measurement.
+
+### Motion graphics: `visual`, `icon`, `character`
+
+Every scene may also carry three optional fields that make the reel look
+produced instead of like a slideshow.
+
+| field | meaning | values |
+| --- | --- | --- |
+| `visual` | one large animated SVG object drawn above the text | `solar_planets`, `earth_globe`, `rocket`, `brain_ai`, `scale_balance`, `trophy`, `cpu_chip`, `clock_time` |
+| `icon` | small Lucide icon badge on the scene | `rocket`, `star`, `brain`, `cpu`, `globe`, `zap`, `flame`, `trophy`, `clock`, `sparkles`, `trending`, `shield`, `atom`, `layers` |
+| `character` | corner explainer bot, lip-synced to the narration | `{"enabled": true, "mood": "shocked" \| "explaining" \| "celebrating" \| "thinking"}` |
+
+- Use 1-2 `visual`s per reel, on the scenes where a picture beats a number
+  (e.g. `solar_planets` for a space comparison, `rocket` for launches,
+  `brain_ai` for AI, `cpu_chip` for hardware).
+- Add `icon` to most scenes; it is cheap and makes captions feel designed.
+- Turn `character` on for the hook and the takeaway at least. Match the mood to
+  the line: `shocked` on the twist, `thinking` mid-explanation, `celebrating`
+  on the payoff.
+- Unknown keys are ignored safely, so never use a made-up `visual` name.
 
 Rules:
 

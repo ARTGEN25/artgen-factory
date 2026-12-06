@@ -190,6 +190,36 @@ def fallback(topic):
             bars.append({"label": label[:24], "value": value})
         target["bars"] = bars
 
+    # Motion-graphics defaults so a fallback still looks produced: a themed
+    # object on the opener plus a Lucide badge on every scene, and the narrator
+    # bot on with a mood that follows the arc.
+    probe_text = (str(topic) + " " + hook).lower()
+    if any(word in probe_text for word in ("planet", "solar", "jupiter", "saturn",
+                                           "mars", "earth", "sun", "space", "galaxy")):
+        opener_visual = "solar_planets"
+    elif any(word in probe_text for word in ("brain", "neural", "ai ", "model", "intelligence")):
+        opener_visual = "brain_ai"
+    elif any(word in probe_text for word in ("rocket", "launch", "orbit", "spacex")):
+        opener_visual = "rocket"
+    elif any(word in probe_text for word in ("chip", "cpu", "gpu", "processor")):
+        opener_visual = "cpu_chip"
+    elif any(word in probe_text for word in ("second", "minute", "hour", "time", "fast")):
+        opener_visual = "clock_time"
+    elif any(word in probe_text for word in ("win", "best", "award", "record", "trophy")):
+        opener_visual = "trophy"
+    else:
+        opener_visual = "earth_globe"
+
+    icons = ["sparkles", "globe", "trending", "star", "zap"]
+    moods = ["shocked", "explaining", "thinking", "explaining", "celebrating"]
+    for index, scene in enumerate(scenes):
+        if index == 0:
+            scene["visual"] = opener_visual
+        if index == 1 and "layout" in scene and scene["layout"] == "versus_split":
+            scene["visual"] = "scale_balance"
+        scene["icon"] = icons[index % len(icons)]
+        scene["character"] = {"enabled": True, "mood": moods[index % len(moods)]}
+
     title_words = " ".join(hook.split()[:4]) or "Did you know"
     return {
         "title": title_words,
@@ -242,6 +272,28 @@ def normalise(data, source):
         subtext = clean_text(item.get("subtext"))
         if subtext:
             scene["subtext"] = subtext[:140]
+
+        visual = str(item.get("visual") or "").strip().lower()
+        if visual in ("solar_planets", "earth_globe", "rocket", "brain_ai",
+                      "scale_balance", "trophy", "cpu_chip", "clock_time"):
+            scene["visual"] = visual
+
+        icon = str(item.get("icon") or "").strip().lower()
+        if icon in ("rocket", "star", "brain", "cpu", "globe", "zap", "flame",
+                    "trophy", "clock", "sparkles", "trending", "shield",
+                    "atom", "layers"):
+            scene["icon"] = icon
+
+        character = item.get("character")
+        if isinstance(character, dict):
+            entry = {}
+            if character.get("enabled") is False:
+                entry["enabled"] = False
+            mood = str(character.get("mood") or "").strip().lower()
+            if mood in ("shocked", "explaining", "celebrating", "thinking"):
+                entry["mood"] = mood
+            if entry:
+                scene["character"] = entry
 
         bars_in = item.get("bars")
         if isinstance(bars_in, list):
@@ -476,6 +528,21 @@ esac
 PROPS_JSON="{\"format\":\"$FORMAT\"}"
 log "render_format=$FORMAT props=$PROPS_JSON"
 
+# Optional fast preview: VIDEO_QUALITY=fast halves the pixels and drops to 24fps
+# without touching the default 1080x1920@30 benchmark path.
+QUALITY_FLAGS=()
+if [ "${VIDEO_QUALITY:-}" = "fast" ]; then
+  if [ "$FORMAT" = "16:9" ]; then
+    QUALITY_FLAGS+=(--width=1280 --height=720)
+  else
+    QUALITY_FLAGS+=(--width=720 --height=1280)
+  fi
+  QUALITY_FLAGS+=(--fps=24)
+  log "quality=fast ${QUALITY_FLAGS[*]}"
+else
+  log "quality=default 1080x1920@30"
+fi
+
 CHROME_FLAG=""
 [ -n "${CHROME_BIN:-}" ] && CHROME_FLAG="--browser-executable=$CHROME_BIN"
 
@@ -484,7 +551,9 @@ for attempt in 1 2; do
   rm -f out/raw.mp4
   log "render attempt ${attempt}/2"
   if npx remotion render src/index.ts MainVideo out/raw.mp4 \
-      --concurrency=3 --props="$PROPS_JSON" $CHROME_FLAG \
+      --concurrency=4 --image-format=jpeg --jpeg-quality=82 \
+      --x264-preset=veryfast --props="$PROPS_JSON" \
+      "${QUALITY_FLAGS[@]}" $CHROME_FLAG \
       > /tmp/video_render.log 2>&1; then
     RENDER_OK=1
     break
