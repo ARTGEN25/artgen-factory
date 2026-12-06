@@ -56,32 +56,98 @@ async def synth(text: str, voice: str, raw_path: str, rate: str = "+0%") -> list
     except Exception:
         die("edge-tts not installed (pip install edge-tts)")
 
+    # edge-tts >= 7 defaults to SentenceBoundary. Ask for WordBoundary when the
+    # installed version supports it; the sentence fallback below keeps older or
+    # newer versions working even if the service ignores the request.
+    boundary_kwargs = {}
+    try:
+        import inspect
+        params = inspect.signature(edge_tts.Communicate.__init__).parameters
+        if "boundary" in params:
+            boundary_kwargs["boundary"] = "WordBoundary"
+    except Exception:
+        pass
+
     last_error = None
     for attempt in range(1, 4):
         words = []
+        sentences = []
+        audio_bytes = 0
         try:
-            communicate = edge_tts.Communicate(text, voice, rate=rate)
+            communicate = edge_tts.Communicate(text, voice, rate=rate,
+                                               **boundary_kwargs)
             with open(raw_path, "wb") as fh:
                 async for chunk in communicate.stream():
                     kind = chunk.get("type")
                     if kind == "audio":
-                        fh.write(chunk["data"])
-                    elif kind == "WordBoundary":
+                        data = chunk.get("data") or b""
+                        fh.write(data)
+                        audio_bytes += len(data)
+                    elif kind in ("WordBoundary", "SentenceBoundary"):
                         start_ms = int(round(chunk["offset"] / TICKS_PER_MS))
                         end_ms = start_ms + int(round(chunk["duration"] / TICKS_PER_MS))
-                        words.append({
-                            "word": str(chunk.get("text", "")).strip(),
-                            "startMs": start_ms,
-                            "endMs": max(start_ms + 1, end_ms),
-                        })
-            if os.path.getsize(raw_path) > 0 and words:
-                return words
-            last_error = "empty synthesis result"
+                        end_ms = max(start_ms + 1, end_ms)
+                        label = str(chunk.get("text", "")).strip()
+                        if kind == "WordBoundary":
+                            words.append({"word": label, "startMs": start_ms,
+                                          "endMs": end_ms})
+                        else:
+                            sentences.append({"text": label, "start_ms": start_ms,
+                                              "end_ms": end_ms})
+            if audio_bytes <= 0:
+                last_error = "empty synthesis result"
+            else:
+                if not words:
+                    words = _words_from_boundaries(sentences, text, raw_path)
+                if words:
+                    return words
+                last_error = "no word timings produced"
         except Exception as exc:  # network hiccups are common on shared runners
             last_error = str(exc)[:200]
         await asyncio.sleep(2 * attempt)
 
     die(f"tts failed after 3 attempts: {last_error}")
+
+
+def _words_from_boundaries(sentences: list, text: str, raw_path: str) -> list:
+    """Derive word timings when edge-tts only returns sentence boundaries."""
+    words = []
+    for sentence in sentences:
+        tokens = [t for t in str(sentence.get("text") or "").split() if t]
+        if not tokens:
+            continue
+        start = int(sentence["start_ms"])
+        end = max(start + 1, int(sentence["end_ms"]))
+        weights = [max(1, len(token)) for token in tokens]
+        total = sum(weights)
+        cursor = start
+        for token, weight in zip(tokens, weights):
+            span = max(1, int(round((end - start) * weight / total)))
+            words.append({"word": token, "startMs": cursor,
+                          "endMs": min(end, cursor + span)})
+            cursor += span
+        words[-1]["endMs"] = max(words[-1]["startMs"] + 1, end)
+    if words:
+        return words
+
+    # Last resort: spread every word over the real audio duration.
+    try:
+        duration_ms = probe_duration_ms(raw_path)
+    except SystemExit:
+        duration_ms = 0
+    tokens = [t for t in str(text).split() if t]
+    if duration_ms <= 0 or not tokens:
+        return []
+    weights = [max(1, len(token)) for token in tokens]
+    total = sum(weights)
+    cursor = 0
+    for token, weight in zip(tokens, weights):
+        span = max(1, int(round(duration_ms * weight / total)))
+        words.append({"word": token, "startMs": cursor,
+                      "endMs": min(duration_ms, cursor + span)})
+        cursor += span
+    words[-1]["endMs"] = max(words[-1]["startMs"] + 1, duration_ms)
+    return words
 
 
 ENCODE = ["-ar", "48000", "-ac", "1", "-codec:a", "libmp3lame", "-b:a", "192k"]
