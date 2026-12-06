@@ -8,7 +8,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Mask dynamic secrets
+      - uses: actions/checkout@v4
+      - name: Mask secrets
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
@@ -17,98 +18,11 @@ jobs:
           echo "::add-mask::${HF_TOKEN}"
           echo "::add-mask::${KAGGLE_USERNAME}"
           echo "::add-mask::${KAGGLE_KEY}"
-
-      - name: Setup Python & GPU Clients
-        run: |
-          python3 -m pip install -q --upgrade pip
-          python3 -m pip install -q kaggle gradio_client huggingface_hub
-
-      - name: Test Hugging Face Auth & ZeroGPU
+      - name: Install GPU clients
+        run: python3 -m pip install -q kaggle gradio_client huggingface_hub
+      - name: Run GPU Smoke Test
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
-        run: |
-          python3 - << 'PY'
-          import os, urllib.request, json
-          tok = os.environ["HF_TOKEN"]
-          req = urllib.request.Request("https://huggingface.co/api/whoami-v2", headers={"Authorization": f"Bearer {tok}"})
-          try:
-              with urllib.request.urlopen(req, timeout=15) as r:
-                  d = json.loads(r.read().decode())
-              print("HF_AUTH=OK type=" + str(d.get("type", "user")))
-          except Exception as e:
-              print("HF_AUTH=FAIL", str(e)[:80])
-              raise SystemExit(1)
-
-          try:
-              from gradio_client import Client
-              c = Client("black-forest-labs/FLUX.1-schnell", token=tok)
-              res = c.predict(prompt="a tiny glowing blue cube floating in dark space, 3d render", api_name="/infer")
-              path = res[0] if isinstance(res, (list, tuple)) else res
-              sz = os.path.getsize(path) if path and os.path.exists(str(path)) else 0
-              print(f"HF_ZEROGPU=OK bytes={sz}")
-          except Exception as e:
-              print("HF_ZEROGPU=WARN", str(e).replace("\n", " ")[:120])
-          PY
-
-      - name: Test Kaggle Auth & Real GPU Kernel
-        env:
           KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
           KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
-        run: |
-          mkdir -p ~/.kaggle /tmp/kg_smoke /tmp/kg_out
-          python3 - << 'PY'
-          import os, json
-          u, k = os.environ["KAGGLE_USERNAME"], os.environ["KAGGLE_KEY"]
-          with open(os.path.expanduser("~/.kaggle/kaggle.json"), "w") as f:
-              json.dump({"username": u, "key": k}, f)
-          os.chmod(os.path.expanduser("~/.kaggle/kaggle.json"), 0o600)
-
-          meta = {
-              "id": f"{u}/artgen-gpu-smoke",
-              "title": "artgen-gpu-smoke",
-              "code_file": "smoke.py",
-              "language": "python",
-              "kernel_type": "script",
-              "is_private": True,
-              "enable_gpu": True,
-              "enable_tpu": False,
-              "enable_internet": False,
-              "dataset_sources": [],
-              "competition_sources": [],
-              "kernel_sources": []
-          }
-          with open("/tmp/kg_smoke/kernel-metadata.json", "w") as f:
-              json.dump(meta, f, indent=2)
-
-          code = '''import subprocess, json
-out = subprocess.check_output(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"]).decode().strip()
-print("NVIDIA_GPU:", out)
-with open("gpu_ok.txt", "w") as f:
-    f.write(out + "\\n")
-'''
-          with open("/tmp/kg_smoke/smoke.py", "w") as f:
-              f.write(code)
-          PY
-
-          kaggle kernels list -m >/dev/null 2>&1 && echo "KAGGLE_AUTH=OK" || { echo "KAGGLE_AUTH=FAIL"; exit 1; }
-          PUSH_OUT=$(kaggle kernels push -p /tmp/kg_smoke 2>&1) || { echo "KAGGLE_PUSH=FAIL $PUSH_OUT" | head -c 160; exit 1; }
-          echo "KAGGLE_PUSH=OK"
-
-          SLUG="${KAGGLE_USERNAME}/artgen-gpu-smoke"
-          STATE=""
-          for _ in $(seq 1 42); do
-            ST_OUT=$(kaggle kernels status "$SLUG" 2>&1 || true)
-            echo "$ST_OUT" | grep -qiE "complete" && { STATE="COMPLETE"; break; }
-            echo "$ST_OUT" | grep -qiE "error|cancel" && { STATE="ERROR"; break; }
-            sleep 5
-          done
-          echo "KAGGLE_STATUS=$STATE"
-          [ "$STATE" = "COMPLETE" ] || { echo "KAGGLE_GPU=FAIL status=$STATE"; exit 1; }
-
-          kaggle kernels output "$SLUG" -p /tmp/kg_out >/dev/null 2>&1
-          if [ -s /tmp/kg_out/gpu_ok.txt ]; then
-            echo "KAGGLE_GPU=OK device=$(cat /tmp/kg_out/gpu_ok.txt | tr '\n' ' ')"
-          else
-            echo "KAGGLE_GPU=FAIL no gpu_ok.txt"
-            exit 1
-          fi
+        run: python3 _shared/gpu_smoke.py
