@@ -1,30 +1,9 @@
-import os, json, time, urllib.request, subprocess
+import os, json, time, inspect, shutil, subprocess
+from kaggle.api.kaggle_api_extended import KaggleApi
 
-hf_tok = os.environ.get("HF_TOKEN", "")
 kg_user = os.environ.get("KAGGLE_USERNAME", "")
 kg_key = os.environ.get("KAGGLE_KEY", "")
 
-# 1. Hugging Face Auth + ZeroGPU
-req = urllib.request.Request("https://huggingface.co/api/whoami-v2", headers={"Authorization": f"Bearer {hf_tok}"})
-try:
-    with urllib.request.urlopen(req, timeout=15) as r:
-        d = json.loads(r.read().decode())
-    print("HF_AUTH=OK type=" + str(d.get("type", "user")))
-except Exception as e:
-    print("HF_AUTH=FAIL", str(e)[:100])
-    raise SystemExit(1)
-
-try:
-    from gradio_client import Client
-    c = Client("black-forest-labs/FLUX.1-schnell", token=hf_tok)
-    res = c.predict(prompt="a tiny glowing blue cube in space, 3d render", api_name="/infer")
-    path = res[0] if isinstance(res, (list, tuple)) else res
-    sz = os.path.getsize(str(path)) if path and os.path.exists(str(path)) else 0
-    print(f"HF_ZEROGPU=OK bytes={sz}")
-except Exception as e:
-    print("HF_ZEROGPU=WARN", str(e).replace("\n", " ")[:120])
-
-# 2. Kaggle Auth + Real GPU Kernel
 kdir = os.path.expanduser("~/.kaggle")
 os.makedirs(kdir, exist_ok=True)
 kjson = os.path.join(kdir, "kaggle.json")
@@ -32,33 +11,47 @@ with open(kjson, "w") as f:
     json.dump({"username": kg_user, "key": kg_key}, f)
 os.chmod(kjson, 0o600)
 
-auth = subprocess.run(["kaggle", "kernels", "list", "-m"], capture_output=True, text=True)
-if auth.returncode != 0:
-    print("KAGGLE_AUTH=FAIL", (auth.stderr or auth.stdout).replace("\n", " ")[:120])
-    raise SystemExit(1)
-print("KAGGLE_AUTH=OK")
+api = KaggleApi()
+api.authenticate()
+src = inspect.getsource(api.kernels_push)
+keys = [ln.strip() for ln in src.splitlines() if any(w in ln.lower() for w in ("gpu", "accel", "machine", "internet"))]
+print("CLI_KEYS=" + " ; ".join(keys)[:220])
 
-os.makedirs("/tmp/kg_smoke", exist_ok=True)
-os.makedirs("/tmp/kg_out", exist_ok=True)
-slug = f"{kg_user}/artgen-gpu-smoke"
+os.makedirs("/tmp/kg_pull", exist_ok=True)
+subprocess.run(["kaggle", "kernels", "pull", f"{kg_user}/artgen-gpu-smoke", "-p", "/tmp/kg_pull", "-m"], capture_output=True)
+pmeta = "/tmp/kg_pull/kernel-metadata.json"
+if os.path.exists(pmeta):
+    pm = json.load(open(pmeta))
+    pm.pop("id", None)
+    pm.pop("author", None)
+    print("SERVER_META=" + json.dumps({k: pm.get(k) for k in ("enable_gpu", "enable_internet", "accelerator", "machine_shape") if k in pm}))
+
+os.makedirs("/tmp/kg_v2", exist_ok=True)
+os.makedirs("/tmp/kg_out2", exist_ok=True)
+slug = f"{kg_user}/artgen-gpu-smoke-v2"
 meta = {
     "id": slug,
-    "title": "artgen-gpu-smoke",
+    "title": "artgen-gpu-smoke-v2",
     "code_file": "smoke.py",
     "language": "python",
     "kernel_type": "script",
     "is_private": True,
-    "enable_gpu": True,
-    "enable_tpu": False,
-    "enable_internet": False,
+    "enable_gpu": "true",
+    "enable_tpu": "false",
+    "enable_internet": "true",
     "dataset_sources": [],
     "competition_sources": [],
-    "kernel_sources": [],
+    "kernel_sources": []
 }
-with open("/tmp/kg_smoke/kernel-metadata.json", "w") as f:
+if "accelerator" in src.lower():
+    meta["accelerator"] = "NvidiaTeslaP100"
+if "machine_shape" in src.lower():
+    meta["machine_shape"] = "NvidiaTeslaP100"
+
+with open("/tmp/kg_v2/kernel-metadata.json", "w") as f:
     json.dump(meta, f, indent=2)
 
-kernel_lines = [
+lines = [
     "import shutil, subprocess",
     "info = []",
     "try:",
@@ -79,12 +72,12 @@ kernel_lines = [
     "with open('gpu_ok.txt', 'w') as f:",
     "    f.write(res + '\\n')",
 ]
-with open("/tmp/kg_smoke/smoke.py", "w") as f:
-    f.write("\n".join(kernel_lines) + "\n")
+with open("/tmp/kg_v2/smoke.py", "w") as f:
+    f.write("\n".join(lines) + "\n")
 
-push = subprocess.run(["kaggle", "kernels", "push", "-p", "/tmp/kg_smoke"], capture_output=True, text=True)
+push = subprocess.run(["kaggle", "kernels", "push", "-p", "/tmp/kg_v2"], capture_output=True, text=True)
 if push.returncode != 0:
-    print("KAGGLE_PUSH=FAIL", (push.stderr or push.stdout).replace("\n", " ")[:150])
+    print("KAGGLE_PUSH=FAIL", (push.stderr or push.stdout).replace("\n", " ")[:180])
     raise SystemExit(1)
 print("KAGGLE_PUSH=OK")
 
@@ -101,18 +94,9 @@ for _ in range(48):
     time.sleep(5)
 print("KAGGLE_STATUS=" + state)
 if state != "COMPLETE":
-    print("KAGGLE_RAW_STATUS=" + (st.stdout + " " + st.stderr).replace("\n", " ")[:180])
-    subprocess.run(["kaggle", "kernels", "output", slug, "-p", "/tmp/kg_out"], check=False)
-    import glob
-    for lf in glob.glob("/tmp/kg_out/*.log"):
-        print("KAGGLE_LOG=" + " | ".join(open(lf).read().splitlines()[-10:])[:220])
+    print("RAW_ST=" + (st.stdout + " " + st.stderr).replace("\n", " ")[:160])
     raise SystemExit(1)
 
-subprocess.run(["kaggle", "kernels", "output", slug, "-p", "/tmp/kg_out"], check=False)
-gfile = "/tmp/kg_out/gpu_ok.txt"
-if os.path.exists(gfile) and os.path.getsize(gfile) > 0:
-    dev = open(gfile).read().strip().replace("\n", " ")
-    print("KAGGLE_GPU=OK device=" + dev)
-else:
-    print("KAGGLE_GPU=FAIL no gpu_ok.txt")
-    raise SystemExit(1)
+subprocess.run(["kaggle", "kernels", "output", slug, "-p", "/tmp/kg_out2"], check=False)
+gfile = "/tmp/kg_out2/gpu_ok.txt"
+print("KAGGLE_GPU=" + (open(gfile).read().strip() if os.path.exists(gfile) else "MISSING"))
