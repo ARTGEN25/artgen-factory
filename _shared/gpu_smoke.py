@@ -1,102 +1,253 @@
-import os, json, time, inspect, shutil, subprocess
-from kaggle.api.kaggle_api_extended import KaggleApi
+"""GPU smoke test: Hugging Face ZeroGPU + Kaggle real GPU.
 
-kg_user = os.environ.get("KAGGLE_USERNAME", "")
-kg_key = os.environ.get("KAGGLE_KEY", "")
+Prints one marker per capability so the workflow log is machine-readable:
+  HF_AUTH, HF_ZEROGPU, KAGGLE_AUTH, KAGGLE_PUSH, KAGGLE_STATUS, KAGGLE_GPU
 
-kdir = os.path.expanduser("~/.kaggle")
-os.makedirs(kdir, exist_ok=True)
-kjson = os.path.join(kdir, "kaggle.json")
-with open(kjson, "w") as f:
-    json.dump({"username": kg_user, "key": kg_key}, f)
-os.chmod(kjson, 0o600)
+Design notes (learned the hard way):
+- Kaggle must be told the accelerator explicitly. `enable_gpu: true` alone can
+  keep a previously CPU-pinned kernel on CPU, so we set `machine_shape` in the
+  metadata and pass `--accelerator NvidiaTeslaT4` on push.
+- A fresh kernel slug per run avoids stale machine shapes entirely.
+- A T4 can sit in QUEUED for well over 4 minutes, so the poll window is 15 min.
+- `gpu_ok.txt` existing is not proof of a GPU. We require CUDA=True and a real
+  device name; CUDA=False is a hard failure.
+"""
 
-api = KaggleApi()
-api.authenticate()
-src = inspect.getsource(api.kernels_push)
-keys = [ln.strip() for ln in src.splitlines() if any(w in ln.lower() for w in ("gpu", "accel", "machine", "internet"))]
-print("CLI_KEYS=" + " ; ".join(keys)[:220])
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.request
 
-os.makedirs("/tmp/kg_pull", exist_ok=True)
-subprocess.run(["kaggle", "kernels", "pull", f"{kg_user}/artgen-gpu-smoke", "-p", "/tmp/kg_pull", "-m"], capture_output=True)
-pmeta = "/tmp/kg_pull/kernel-metadata.json"
-if os.path.exists(pmeta):
-    pm = json.load(open(pmeta))
-    pm.pop("id", None)
-    pm.pop("author", None)
-    print("SERVER_META=" + json.dumps({k: pm.get(k) for k in ("enable_gpu", "enable_internet", "accelerator", "machine_shape") if k in pm}))
+HF_TOKEN = os.environ.get("HF_TOKEN", "")
+KG_USER = os.environ.get("KAGGLE_USERNAME", "")
+KG_KEY = os.environ.get("KAGGLE_KEY", "")
 
-os.makedirs("/tmp/kg_v2", exist_ok=True)
-os.makedirs("/tmp/kg_out2", exist_ok=True)
-slug = f"{kg_user}/artgen-gpu-smoke-v2"
-meta = {
-    "id": slug,
-    "title": "artgen-gpu-smoke-v2",
-    "code_file": "smoke.py",
-    "language": "python",
-    "kernel_type": "script",
-    "is_private": True,
-    "enable_gpu": "true",
-    "enable_tpu": "false",
-    "enable_internet": "true",
-    "dataset_sources": [],
-    "competition_sources": [],
-    "kernel_sources": []
-}
-if "accelerator" in src.lower():
-    meta["accelerator"] = "NvidiaTeslaP100"
-if "machine_shape" in src.lower():
-    meta["machine_shape"] = "NvidiaTeslaP100"
+ACCEL = "NvidiaTeslaT4"  # T4 x2 on Kaggle
+RUN_TAG = re.sub(r"[^0-9A-Za-z-]", "", os.environ.get("RUN_ID", "")) or str(int(time.time()))
+SLUG = ("artgen-gpu-smoke-" + RUN_TAG)[:50]
 
-with open("/tmp/kg_v2/kernel-metadata.json", "w") as f:
-    json.dump(meta, f, indent=2)
+KDIR = "/tmp/kg_smoke"
+OUTDIR = "/tmp/kg_out"
+TS = 20  # seconds between status polls
+POLLS = 90  # 15 minutes of queue + run time
 
-lines = [
+# Code that runs inside the Kaggle GPU kernel. Kept as a constant so it can be
+# compile-checked without pushing.
+KERNEL_CODE = "\n".join([
     "import shutil, subprocess",
     "info = []",
     "try:",
     "    import torch",
-    "    avail = torch.cuda.is_available()",
+    "    avail = bool(torch.cuda.is_available())",
     "    dev = torch.cuda.get_device_name(0) if avail else 'NONE'",
-    "    info.append(f'CUDA={avail} DEV={dev}')",
+    "    info.append('CUDA=%s DEV=%s' % (avail, dev))",
     "except Exception as e:",
-    "    info.append(f'TORCH_ERR={e}')",
+    "    info.append('TORCH_ERR=' + str(e))",
     "nsmi = shutil.which('nvidia-smi') or '/usr/bin/nvidia-smi'",
     "try:",
     "    out = subprocess.check_output([nsmi, '--query-gpu=name,memory.total', '--format=csv,noheader']).decode().strip()",
-    "    info.append('SMI=' + out)",
+    "    info.append('SMI=' + out.replace(chr(10), '; '))",
     "except Exception as e:",
     "    info.append('SMI_ERR=' + str(e))",
     "res = ' | '.join(info)",
     "print('KAGGLE_PROBE:', res)",
     "with open('gpu_ok.txt', 'w') as f:",
-    "    f.write(res + '\\n')",
-]
-with open("/tmp/kg_v2/smoke.py", "w") as f:
-    f.write("\n".join(lines) + "\n")
+    "    f.write(res + chr(10))",
+]) + "\n"
 
-push = subprocess.run(["kaggle", "kernels", "push", "-p", "/tmp/kg_v2"], capture_output=True, text=True)
-if push.returncode != 0:
-    print("KAGGLE_PUSH=FAIL", (push.stderr or push.stdout).replace("\n", " ")[:180])
-    raise SystemExit(1)
-print("KAGGLE_PUSH=OK")
 
-state = "TIMEOUT"
-for _ in range(48):
-    st = subprocess.run(["kaggle", "kernels", "status", slug], capture_output=True, text=True)
-    txt = (st.stdout + " " + st.stderr).lower()
-    if "complete" in txt:
-        state = "COMPLETE"
-        break
-    if "error" in txt or "cancel" in txt:
-        state = "ERROR"
-        break
-    time.sleep(5)
-print("KAGGLE_STATUS=" + state)
-if state != "COMPLETE":
-    print("RAW_ST=" + (st.stdout + " " + st.stderr).replace("\n", " ")[:160])
-    raise SystemExit(1)
+def sh(cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, **kw)
 
-subprocess.run(["kaggle", "kernels", "output", slug, "-p", "/tmp/kg_out2"], check=False)
-gfile = "/tmp/kg_out2/gpu_ok.txt"
-print("KAGGLE_GPU=" + (open(gfile).read().strip() if os.path.exists(gfile) else "MISSING"))
+
+# ---------------------------------------------------------------------------
+# Hugging Face: token auth + one ZeroGPU image generation.
+# ---------------------------------------------------------------------------
+def hf_check():
+    if not HF_TOKEN:
+        print("HF_AUTH=FAIL token missing")
+        return
+    req = urllib.request.Request(
+        "https://huggingface.co/api/whoami-v2",
+        headers={"Authorization": "Bearer " + HF_TOKEN},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            data = json.loads(r.read().decode())
+        print("HF_AUTH=OK type=" + str(data.get("type", "user")))
+    except Exception as exc:
+        print("HF_AUTH=FAIL " + str(exc)[:100])
+        raise SystemExit(1)
+
+    try:
+        from gradio_client import Client
+
+        client = Client("black-forest-labs/FLUX.1-schnell", token=HF_TOKEN)
+        res = client.predict(
+            prompt="a tiny glowing blue cube floating in dark space, 3d render",
+            api_name="/infer",
+        )
+        path = res[0] if isinstance(res, (list, tuple)) else res
+        size = os.path.getsize(path) if path and os.path.exists(str(path)) else 0
+        if size > 0:
+            print("HF_ZEROGPU=OK bytes=%d" % size)
+        else:
+            print("HF_ZEROGPU=WARN empty output")
+    except Exception as exc:
+        # ZeroGPU quota is shared and flaky; auth already passed, so warn only.
+        print("HF_ZEROGPU=WARN " + str(exc).replace("\n", " ")[:120])
+
+
+# ---------------------------------------------------------------------------
+# Kaggle: auth, push a GPU kernel, wait, then verify the real device.
+# ---------------------------------------------------------------------------
+def kaggle_setup():
+    kdir = os.path.expanduser("~/.kaggle")
+    os.makedirs(kdir, exist_ok=True)
+    path = os.path.join(kdir, "kaggle.json")
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump({"username": KG_USER, "key": KG_KEY}, fh)
+    os.chmod(path, 0o600)
+
+
+def kaggle_auth():
+    p = sh(["kaggle", "kernels", "list", "-m", "--page-size", "1"])
+    if p.returncode != 0:
+        # Older CLIs do not know --page-size; retry plain.
+        p = sh(["kaggle", "kernels", "list", "-m"])
+    if p.returncode != 0:
+        print("KAGGLE_AUTH=FAIL " + (p.stderr or p.stdout).replace("\n", " ")[:140])
+        raise SystemExit(1)
+    print("KAGGLE_AUTH=OK")
+
+
+def kaggle_push():
+    os.makedirs(KDIR, exist_ok=True)
+    os.makedirs(OUTDIR, exist_ok=True)
+    slug = (KG_USER + "/" + SLUG)[:60]
+    meta = {
+        "id": slug,
+        "title": "artgen-gpu-smoke",
+        "code_file": "smoke.py",
+        "language": "python",
+        "kernel_type": "script",
+        "is_private": True,
+        "enable_gpu": True,
+        "enable_tpu": False,
+        "enable_internet": True,
+        "machine_shape": ACCEL,
+        "dataset_sources": [],
+        "competition_sources": [],
+        "kernel_sources": [],
+    }
+    with open(os.path.join(KDIR, "kernel-metadata.json"), "w", encoding="utf-8") as fh:
+        json.dump(meta, fh, indent=2)
+
+    with open(os.path.join(KDIR, "smoke.py"), "w", encoding="utf-8") as fh:
+        fh.write(KERNEL_CODE)
+
+    p = sh(["kaggle", "kernels", "push", "-p", KDIR, "--accelerator", ACCEL])
+    if p.returncode != 0:
+        text = (p.stderr or p.stdout).lower()
+        if "no such option" in text or "unrecognized" in text:
+            # Very old CLI: metadata machine_shape is still set above.
+            p = sh(["kaggle", "kernels", "push", "-p", KDIR])
+    if p.returncode != 0:
+        print("KAGGLE_PUSH=FAIL " + (p.stderr or p.stdout).replace("\n", " ")[:160])
+        raise SystemExit(1)
+    print("KAGGLE_PUSH=OK")
+    print("KAGGLE_KERNEL=" + slug)
+    print("KAGGLE_MACHINE=" + ACCEL)
+    return slug
+
+
+def kaggle_wait(slug):
+    state = "TIMEOUT"
+    last = ""
+    for i in range(POLLS):
+        p = sh(["kaggle", "kernels", "status", slug])
+        text = (p.stdout + " " + p.stderr)
+        low = text.lower()
+        last = text.strip().replace("\n", " ")[:200]
+        if "complete" in low:
+            state = "COMPLETE"
+            break
+        if "error" in low or "cancel" in low:
+            state = "ERROR"
+            break
+        if i % 6 == 0:
+            print("KAGGLE_WAIT=%ds %s" % (i * TS, last))
+        time.sleep(TS)
+    print("KAGGLE_STATUS=" + state)
+    return state
+
+
+def kaggle_fetch(slug):
+    for attempt in range(3):
+        p = sh(["kaggle", "kernels", "output", slug, "-p", OUTDIR])
+        if p.returncode == 0:
+            break
+        print("KAGGLE_OUTPUT_RETRY=%d %s" % (attempt + 1, (p.stderr or "").replace("\n", " ")[:120]))
+        time.sleep(5)
+
+
+def kaggle_diag(slug):
+    kaggle_fetch(slug)
+    logs = []
+    for name in sorted(os.listdir(OUTDIR)) if os.path.isdir(OUTDIR) else []:
+        if name.endswith((".log", ".txt")):
+            try:
+                with open(os.path.join(OUTDIR, name), "r", encoding="utf-8", errors="replace") as fh:
+                    tail = [ln for ln in fh.read().splitlines() if ln.strip()][-6:]
+                if tail:
+                    logs.append(name + ": " + " | ".join(tail)[:240])
+            except Exception:
+                pass
+    for line in logs:
+        print("KAGGLE_LOG=" + line)
+
+
+def gpu_probe_ok(flat):
+    """True only when the kernel actually saw CUDA and a named device."""
+    cuda = re.search(r"CUDA=True\b", flat) is not None
+    dev = re.search(r"DEV=(?!NONE\b)([^|]+)", flat)
+    return cuda and bool(dev)
+
+
+def kaggle_verify(slug):
+    kaggle_fetch(slug)
+    path = os.path.join(OUTDIR, "gpu_ok.txt")
+    if not os.path.isfile(path) or os.path.getsize(path) == 0:
+        print("KAGGLE_GPU=FAIL no gpu_ok.txt")
+        raise SystemExit(1)
+
+    probe = open(path, "r", encoding="utf-8", errors="replace").read().strip()
+    flat = probe.replace("\n", " ")
+    print("KAGGLE_PROBE=" + flat[:240])
+
+    if not gpu_probe_ok(flat):
+        print("KAGGLE_GPU=FAIL gpu_ok.txt proved no usable GPU: " + flat[:200])
+        raise SystemExit(1)
+
+    print("KAGGLE_GPU=OK device=" + flat[:220])
+
+
+def main():
+    print("GPU_SMOKE start kernel=%s accel=%s" % (SLUG, ACCEL))
+    hf_check()
+    kaggle_setup()
+    kaggle_auth()
+    slug = kaggle_push()
+    state = kaggle_wait(slug)
+    if state != "COMPLETE":
+        kaggle_diag(slug)
+        raise SystemExit(1)
+    kaggle_verify(slug)
+    print("GPU_SMOKE=DONE")
+
+
+if __name__ == "__main__":
+    main()

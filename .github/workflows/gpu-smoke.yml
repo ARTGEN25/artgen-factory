@@ -1,14 +1,33 @@
 name: GPU Smoke Test
 
+# Proves the two GPU paths before a real build:
+#   - Hugging Face token + ZeroGPU image generation (gradio_client)
+#   - Kaggle real GPU: auth -> push T4 kernel -> wait -> verify CUDA device
+# Prints HF_AUTH / HF_ZEROGPU / KAGGLE_AUTH / KAGGLE_PUSH / KAGGLE_STATUS /
+# KAGGLE_GPU markers; secrets are masked before anything runs.
+
 on:
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   gpu-smoke:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # Kaggle T4 queue can take 10-15 min; leave headroom for install + run.
+    timeout-minutes: 30
+    env:
+      PYTHONUNBUFFERED: '1'
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
       - name: Mask secrets
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
@@ -18,8 +37,10 @@ jobs:
           echo "::add-mask::${HF_TOKEN}"
           echo "::add-mask::${KAGGLE_USERNAME}"
           echo "::add-mask::${KAGGLE_KEY}"
+
       - name: Install GPU clients
-        run: python3 -m pip install -q kaggle gradio_client huggingface_hub
+        run: python3 -m pip install -q --disable-pip-version-check kaggle six gradio_client huggingface_hub
+
       - name: Run GPU Smoke Test
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
