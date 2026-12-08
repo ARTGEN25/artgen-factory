@@ -583,6 +583,11 @@ def main():
     os.makedirs(ASSETS, exist_ok=True)
     target = os.path.join(ASSETS, "kaggle_3d.mp4")
     shutil.copyfile(dest, target)
+
+    # Done with this kernel: delete it now. Every leftover QUEUED kernel used to
+    # hold the account's GPU slot and stall the next run for 40+ minutes.
+    if sh(["kaggle", "kernels", "delete", slug, "--yes"], timeout=45).returncode == 0:
+        log("KAGGLE_3D_CLEANED %s" % slug.split("/")[-1][:46])
     log("KAGGLE_3D=OK scene=%d bytes=%d seconds=%.0f"
         % (index, os.path.getsize(target), time.time() - started))
     return 0

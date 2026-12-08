@@ -314,8 +314,12 @@ def main():
     state = kaggle_wait(slug)
     if state != "COMPLETE":
         kaggle_diag(slug)
+        # Leave nothing QUEUED behind: that is what stalled later runs.
+        sh(["kaggle", "kernels", "delete", slug, "--yes"], timeout=45)
         raise SystemExit(1)
     kaggle_verify(slug)
+    if sh(["kaggle", "kernels", "delete", slug, "--yes"], timeout=45).returncode == 0:
+        print("KAGGLE_SMOKE_CLEANED=" + slug.split("/")[-1][:46])
     print("GPU_SMOKE=DONE")
 
 
