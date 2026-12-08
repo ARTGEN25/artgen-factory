@@ -349,7 +349,7 @@ jobs:
           echo "FONTS_N=$(fc-list 2>/dev/null | wc -l)"
 
           python3 -m pip install --quiet --disable-pip-version-check \
-            edge-tts gradio_client huggingface_hub "kaggle<2"
+            edge-tts gradio_client huggingface_hub six "kaggle<2"
 
           CHROME="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser || true)"
           echo "CHROME_BIN=$CHROME" >> "$GITHUB_ENV"

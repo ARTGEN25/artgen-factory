@@ -164,16 +164,19 @@ def make_i2v(image_path, prompt, width, height, dest, seconds=3.5):
             api_name="/image_to_video",
         )
     except Exception as exc:
-        warn("i2v call failed: %s" % str(exc).replace("\n", " ")[:200])
-        return False
+        reason = str(exc).replace("\n", " ")[:160]
+        warn("i2v call failed: %s" % reason)
+        return False, "call:%s" % reason
 
     path = result[0] if isinstance(result, (list, tuple)) else result
     path = str(path)
     if not ffprobe_video_ok(path):
         warn("i2v output failed ffprobe")
-        return False
+        return False, "invalid_output"
     shutil.copyfile(path, dest)
-    return ffprobe_video_ok(dest)
+    if not ffprobe_video_ok(dest):
+        return False, "invalid_copy"
+    return True, "ok"
 
 
 def main():
@@ -222,12 +225,13 @@ def main():
             continue
         hero_budget -= 1
         mp4 = os.path.join(OUT_DIR, "hf_scene_%d.mp4" % index)
-        if make_i2v(png, full_prompt, width, height, mp4):
+        ok, reason = make_i2v(png, full_prompt, width, height, mp4)
+        if ok:
             clips += 1
             manifest["clips"].append({"scene": index, "file": mp4})
             log("HF_I2V_CLIP scene=%d bytes=%d" % (index, os.path.getsize(mp4)))
         else:
-            log("HF_I2V_SKIP scene=%d reason=space_busy_or_invalid" % index)
+            log("HF_I2V_SKIP scene=%d reason=%s" % (index, reason))
 
     with open(os.path.join(OUT_DIR, "hf_manifest.json"), "w", encoding="utf-8") as fh:
         json.dump(manifest, fh, indent=1)
