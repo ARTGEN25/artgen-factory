@@ -87,8 +87,21 @@ jobs:
             echo "WS_URL=${WS_URL}"
           } >> "$GITHUB_ENV"
 
+          # Wait until cloudflared reports a live edge connection before probing;
+          # the URL appears in the log ~seconds before the tunnel is usable.
+          for _ in $(seq 1 40); do
+            grep -q "Registered tunnel connection" /tmp/cf_stream.log 2>/dev/null && break
+            sleep 1
+          done
+
           # Prove the public door actually serves the local stream server.
-          CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "${BASE_URL}/health" || true)"
+          CODE=""
+          for attempt in 1 2 3 4; do
+            CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "${BASE_URL}/health" || true)"
+            [ "$CODE" = "200" ] && break
+            echo "STREAM_TUNNEL_RETRY attempt=${attempt} health=${CODE}"
+            sleep 5
+          done
           [ "$CODE" = "200" ] || { echo "STREAM_TUNNEL_FAIL health=${CODE}"; exit 1; }
           echo "STREAM_TUNNEL_UP"
 
