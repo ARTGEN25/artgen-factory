@@ -320,28 +320,6 @@ bpy.ops.render.render(animation=True)
 """
 
 
-def recent_states(limit=8):
-    """Best-effort view of our recent kernels; explains long QUEUED waits."""
-    p = sh(["kaggle", "kernels", "list", "-m", "--page-size", "20"], timeout=60)
-    if p.returncode != 0:
-        return ""
-    rows = []
-    for line in p.stdout.splitlines():
-        parts = line.split()
-        if not parts or len(parts) < 2:
-            continue
-        ref = parts[0]
-        if "artgen" not in ref:
-            continue
-        state = " ".join(parts[1:])[:28]
-        if KG_USER:
-            ref = ref.replace(KG_USER + "/", "")
-        rows.append("%s=%s" % (ref[:46], state))
-        if len(rows) >= limit:
-            break
-    return " ".join(rows)[:400]
-
-
 def main():
     blender = install_blender()
     if not blender:
@@ -398,6 +376,28 @@ def write_kernel(theme, width, height):
     with open(os.path.join(KDIR, "render.py"), "w", encoding="utf-8") as fh:
         fh.write(kernel_script(theme, width, height))
     return slug
+
+
+def recent_states(limit=8):
+    """Best-effort view of our recent kernels; explains long QUEUED waits."""
+    p = sh(["kaggle", "kernels", "list", "-m", "--page-size", "20"], timeout=60)
+    if p.returncode != 0:
+        return ""
+    rows = []
+    for line in p.stdout.splitlines():
+        parts = line.split()
+        if not parts or len(parts) < 2:
+            continue
+        ref = parts[0]
+        if "artgen" not in ref:
+            continue
+        state = " ".join(parts[1:])[:28]
+        if KG_USER:
+            ref = ref.replace(KG_USER + "/", "")
+        rows.append("%s=%s" % (ref[:46], state))
+        if len(rows) >= limit:
+            break
+    return " ".join(rows)[:400]
 
 
 def kaggle_setup():
@@ -487,4 +487,14 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except Exception as exc:  # noqa: BLE001 - optional booster, never fatal
+        import traceback
+
+        traceback.print_exc()
+        detail = str(exc).replace("\n", " ")[:160]
+        print("KAGGLE_3D_SKIP reason=crash:%s" % detail)
+        sys.exit(0)

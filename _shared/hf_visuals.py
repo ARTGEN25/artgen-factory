@@ -71,6 +71,17 @@ def is_blocked(exc):
     return "content filter" in text or "blocked" in text or "moderation" in text
 
 
+# Free ZeroGPU gives a small daily quota, and one LTX image-to-video call asks
+# for 120 s of it. Once the quota is gone every further call fails instantly,
+# so we stop instead of burning a minute on retries.
+QUOTA = {"hit": False}
+
+
+def is_quota(exc):
+    text = str(exc).lower()
+    return ("zerogpu" in text and ("quota" in text or "limit" in text)) or "gpu quota" in text
+
+
 def log(msg):
     print(msg, flush=True)
 
@@ -174,6 +185,10 @@ def make_image(client, prompt, width, height, dest, index=0):
             return True
         except Exception as exc:
             detail = str(exc).replace("\n", " ")[:160]
+            if is_quota(exc):
+                QUOTA["hit"] = True
+                warn("flux quota exhausted: %s" % detail[:120])
+                return False
             warn("flux attempt %d failed: %s" % (attempt, detail))
             if is_blocked(exc) and current == prompt:
                 current = SAFE_PROMPTS[index % len(SAFE_PROMPTS)]
@@ -202,6 +217,10 @@ def make_i2v(image_path, prompt, width, height, dest, seconds=3.5):
         )
     except Exception as exc:
         reason = str(exc).replace("\n", " ")[:160]
+        if is_quota(exc):
+            QUOTA["hit"] = True
+            warn("i2v quota exhausted: %s" % reason[:120])
+            return False, "quota"
         warn("i2v call failed: %s" % reason)
         return False, "call:%s" % reason
 
@@ -248,6 +267,9 @@ def main():
     clips = 0
     hero_budget = 2
 
+    # Pass 1: stills. They are the backbone of the reel, so they get the quota
+    # first; a hero clip must never starve a scene of its artwork.
+    stills = []
     for index, scene in enumerate(scenes):
         prompt = str(scene.get("visual_prompt") or "").strip()
         if not prompt:
@@ -265,23 +287,29 @@ def main():
                                    "prompt": prompt[:200]})
         log("HF_FLUX_IMAGE scene=%d %dx%d bytes=%d" % (index, width, height,
                                                        os.path.getsize(png)))
+        stills.append((index, scene, full_prompt, width, height, png))
 
-        hero = bool(scene.get("hero")) and hero_budget > 0
-        if not hero:
-            continue
-        hero_budget -= 1
-        mp4 = os.path.join(OUT_DIR, "hf_scene_%d.mp4" % index)
-        ok, reason = make_i2v(png, full_prompt, width, height, mp4)
-        if ok:
-            clips += 1
-            manifest["clips"].append({"scene": index, "file": mp4})
-            log("HF_I2V_CLIP scene=%d bytes=%d" % (index, os.path.getsize(mp4)))
-        else:
-            log("HF_I2V_SKIP scene=%d reason=%s" % (index, reason))
+    # Pass 2: optional image-to-video on hero scenes, cheapest-first (largest
+    # quota left goes to the first hero shot).
+    if os.environ.get("HF_I2V", "1") != "0":
+        for index, scene, full_prompt, width, height, png in stills:
+            if not bool(scene.get("hero")) or hero_budget <= 0 or QUOTA["hit"]:
+                continue
+            hero_budget -= 1
+            mp4 = os.path.join(OUT_DIR, "hf_scene_%d.mp4" % index)
+            ok, reason = make_i2v(png, full_prompt, width, height, mp4)
+            if ok:
+                clips += 1
+                manifest["clips"].append({"scene": index, "file": mp4})
+                log("HF_I2V_CLIP scene=%d bytes=%d" % (index, os.path.getsize(mp4)))
+            else:
+                log("HF_I2V_SKIP scene=%d reason=%s" % (index, reason))
 
     with open(os.path.join(OUT_DIR, "hf_manifest.json"), "w", encoding="utf-8") as fh:
         json.dump(manifest, fh, indent=1)
 
+    if QUOTA["hit"]:
+        log("HF_QUOTA_EXHAUSTED free ZeroGPU quota spent; visuals degraded softly")
     log("HF_FLUX_IMAGES=%d" % images)
     log("HF_I2V_CLIPS=%d" % clips)
     log("HF_VISUALS_DONE")

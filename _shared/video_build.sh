@@ -575,6 +575,16 @@ for pid in "${VIS_PIDS[@]:-}"; do
   wait "$pid" || log "visual worker failed (non-fatal)"
 done
 
+# A worker that dies before printing a verdict is a bug we must see, not guess at.
+if ! grep -qaE "^KAGGLE_3D=|^KAGGLE_3D_SKIP" /tmp/kaggle_3d.log 2>/dev/null; then
+  log "kaggle_3d gave no verdict; tail:"
+  tail -n 5 /tmp/kaggle_3d.log 2>/dev/null | sed 's/^/  kaggle_log: /' >&2 || true
+fi
+if ! grep -qaE "^HF_FLUX_IMAGES=|^HF_VISUALS_SKIP" /tmp/hf_visuals.log 2>/dev/null; then
+  log "hf_visuals gave no verdict; tail:"
+  tail -n 5 /tmp/hf_visuals.log 2>/dev/null | sed 's/^/  hf_log: /' >&2 || true
+fi
+
 log "hf=$(grep -aE 'HF_FLUX_IMAGES=|HF_I2V_CLIPS=|HF_VISUALS_SKIP' /tmp/hf_visuals.log | tail -n 2 | tr '\n' ' ')"
 log "kaggle=$(grep -aE 'KAGGLE_3D=|KAGGLE_3D_SKIP' /tmp/kaggle_3d.log | tail -n 1)"
 grep -aE "HF_CLIENT|HF_FLUX_IMAGE |HF_I2V_CLIP |HF_IMAGE_FAIL|HF_I2V_SKIP|HF_PROMPT_FALLBACK|HF_WARN|HF_VISUALS_SKIP" /tmp/hf_visuals.log | tail -n 10 || true
