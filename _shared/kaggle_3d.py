@@ -24,7 +24,8 @@ KG_USER = os.environ.get("KAGGLE_USERNAME", "").strip()
 KG_KEY = os.environ.get("KAGGLE_KEY", "").strip()
 
 ACCEL = "NvidiaTeslaT4"
-WAIT_SECONDS = 240          # hard cap: this step must never block the build
+QUEUE_WAIT = 240            # free T4 queue cap: never block the build on QUEUED
+RUN_WAIT = 600              # once RUNNING, Blender needs room to install+render
 CALL_TIMEOUT = 45           # one hung CLI call may not eat the whole budget
 POLL_SECONDS = 15
 
@@ -508,18 +509,30 @@ def main():
 
     state = "TIMEOUT"
     last = ""
-    while time.time() - started < WAIT_SECONDS:
+    running_at = 0.0
+    while True:
         probe = sh(["kaggle", "kernels", "status", slug])
         text = probe.stdout + " " + probe.stderr
         low = text.lower()
         last = text.strip().replace("\n", " ")[:200]
         if KG_USER:
             last = last.replace(KG_USER + "/", "***/")
+        now = time.time()
         if "complete" in low:
             state = "COMPLETE"
             break
         if "error" in low or "cancel" in low:
             state = "ERROR"
+            break
+        if "running" in low and not running_at:
+            running_at = now
+            log("KAGGLE_3D_RUNNING after_queue=%ds" % int(now - started))
+        if running_at:
+            # A real render is running: give Blender its own budget.
+            if now - running_at > RUN_WAIT:
+                break
+        elif now - started > QUEUE_WAIT:
+            log("KAGGLE_3D_QUEUE_TIMEOUT waited=%ds" % int(now - started))
             break
         time.sleep(POLL_SECONDS)
 
