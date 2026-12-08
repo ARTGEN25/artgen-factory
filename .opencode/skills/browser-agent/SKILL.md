@@ -6,7 +6,9 @@ description: Drive the visible Chrome already running on DISPLAY=:99 through the
 # Browser Agent
 
 You are controlling a **real, visible Chrome** on the runner's virtual X display.
-A human may be watching the same screen through noVNC and can act in it.
+A human may be watching the same screen through the CDP stream UI (one-tap
+link) and can act in it. The UI badge mirrors `/tmp/ai_state.txt`
+(IDLE / COUNTDOWN / AI_RUNNING / DONE).
 
 ## Ground rules
 

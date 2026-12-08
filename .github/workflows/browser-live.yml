@@ -1,7 +1,8 @@
 name: Browser Live (Side A)
 
 # BROWSER_LIVE Side A: a real visible Chrome on a virtual X display, reachable
-# by a human through noVNC, drivable by an agent through the Playwright MCP.
+# by a human through the CDP screencast stream (plain HTML/JS over WebSocket),
+# drivable by an agent through the Playwright MCP.
 # The encrypted profile is restored at boot and pushed back on the way out.
 #
 # Contract with artgen-gateway/api/dispatch.js: these exact three inputs.
@@ -56,6 +57,7 @@ jobs:
           echo "PROFILE_NAME=$PROFILE" >> "$GITHUB_ENV"
 
           rm -f /tmp/takeover.flag /tmp/takeover.done /tmp/artgen_stop_requested /tmp/artgen_diag.json
+          rm -f /tmp/ai_state.txt /tmp/ai_go.flag /tmp/stream.token /tmp/cf_stream.url
           mkdir -p /tmp/chrome-profile
           chmod 700 /tmp/chrome-profile
 
@@ -66,38 +68,58 @@ jobs:
           set -euo pipefail
           bash _shared/browser_boot.sh
 
-      - name: NoVNC tunnel
+      - name: Stream tunnel
         run: |
           set -euo pipefail
-          bash _shared/tunnel_mgr.sh start novnc 6080
+          bash _shared/tunnel_mgr.sh start stream 6080
 
-          BASE_URL="$(cat /tmp/cf_novnc.url)"
-          NOVNC_URL="${BASE_URL}/vnc.html?autoconnect=true&resize=scale"
-          echo "::add-mask::$BASE_URL"
-          echo "::add-mask::$NOVNC_URL"
-          echo "NOVNC_URL=$NOVNC_URL" >> "$GITHUB_ENV"
+          BASE_URL="$(cat /tmp/cf_stream.url)"
+          HOST="${BASE_URL#https://}"
+          STREAM_TOKEN="$(cat /tmp/stream.token)"
+          UI_URL="${BASE_URL}/?t=${STREAM_TOKEN}"
+          WS_URL="wss://${HOST}/ws?t=${STREAM_TOKEN}"
+          echo "::add-mask::${BASE_URL}"
+          echo "::add-mask::${STREAM_TOKEN}"
+          echo "::add-mask::${UI_URL}"
+          echo "::add-mask::${WS_URL}"
+          {
+            echo "UI_URL=${UI_URL}"
+            echo "WS_URL=${WS_URL}"
+          } >> "$GITHUB_ENV"
 
-          echo "NOVNC_TUNNEL_UP"
+          # Prove the public door actually serves the local stream server.
+          CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "${BASE_URL}/health" || true)"
+          [ "$CODE" = "200" ] || { echo "STREAM_TUNNEL_FAIL health=${CODE}"; exit 1; }
+          echo "STREAM_TUNNEL_UP"
 
       - name: Announce session
         run: |
           set -euo pipefail
-          NOVNC_URL="$(cat /tmp/cf_novnc.url)"
-          NOVNC_URL="${NOVNC_URL}/vnc.html?autoconnect=true&resize=scale"
-          VNC_PIN="$(cat /tmp/vnc.pin)"
-          echo "::add-mask::$NOVNC_URL"
-          echo "::add-mask::$VNC_PIN"
+          STREAM_TOKEN="$(cat /tmp/stream.token)"
+          UI_URL="${UI_URL:-}"
+          WS_URL="${WS_URL:-}"
+          if [ -z "$UI_URL" ]; then
+            BASE_URL="$(cat /tmp/cf_stream.url)"
+            HOST="${BASE_URL#https://}"
+            UI_URL="${BASE_URL}/?t=${STREAM_TOKEN}"
+            WS_URL="wss://${HOST}/ws?t=${STREAM_TOKEN}"
+          fi
+          echo "::add-mask::$UI_URL"
+          echo "::add-mask::$WS_URL"
+          echo "::add-mask::$STREAM_TOKEN"
 
-          SESSION_JSON="$(NOVNC_URL="$NOVNC_URL" VNC_PIN="$VNC_PIN" \
+          SESSION_JSON="$(UI_URL="$UI_URL" WS_URL="$WS_URL" STREAM_TOKEN="$STREAM_TOKEN" \
                           python3 - <<'PY'
           import json, os
           body = {
               "event_type": "SESSION_READY",
               "mode": "BROWSER_LIVE",
               "run_id": os.environ["RUN_ID"],
-              "tunnel_url": os.environ["NOVNC_URL"],
-              "pin": os.environ["VNC_PIN"],
+              "tunnel_url": os.environ["UI_URL"],
+              "ws_url": os.environ["WS_URL"],
+              "pin": os.environ["STREAM_TOKEN"],
               "ttl_sec": 20400,
+              "ui": "chrome-cdp",
               "profile_name": os.environ.get("PROFILE_NAME", "default"),
           }
           # Only carried when a Task_Queue row exists, so the brain can attach
@@ -129,6 +151,22 @@ jobs:
           MODEL: 'opencode/deepseek-v4.1-flash-free'
         run: |
           set -uo pipefail
+
+          set_state() { printf '%s\n' "$1" > /tmp/ai_state.txt; }
+
+          # Hand-off window: the human watching the stream can grab the wheel
+          # (badge shows COUNTDOWN) or press "Let AI take over" to start early.
+          set_state COUNTDOWN
+          echo "AI_STATE: COUNTDOWN (25s hand-off window)"
+          for _ in $(seq 1 25); do
+            [ -f /tmp/ai_go.flag ] && break
+            [ -f /tmp/takeover.flag ] && break
+            [ -f /tmp/artgen_stop_requested ] && break
+            sleep 1
+          done
+          rm -f /tmp/ai_go.flag /tmp/takeover.done
+          set_state AI_RUNNING
+          echo "AI_STATE: AI_RUNNING"
 
           mkdir -p /tmp/browser_work
           git -C /tmp/browser_work init -q >/dev/null 2>&1 || true
@@ -188,6 +226,16 @@ jobs:
             >/tmp/browser_agent.log 2>&1 || RC=$?
 
           echo "AGENT_RUN_DONE exit=$RC log_lines=$(wc -l < /tmp/browser_agent.log 2>/dev/null || echo 0)"
+
+          # DONE badge + short hold so the human can see the final page and grab
+          # the wheel for a follow-up before cleanup tears the session down.
+          set_state DONE
+          echo "AI_STATE: DONE (60s hold)"
+          for _ in $(seq 1 60); do
+            [ -f /tmp/artgen_stop_requested ] && break
+            sleep 1
+          done
+
           [ "$RC" -eq 0 ]
 
       - name: Browser evidence
@@ -217,6 +265,24 @@ jobs:
               print("BROWSER_PAGE: title=%r url=%s" % (t.get("title") or "", safe or "about:blank"))
           PY
 
+      - name: Stream evidence
+        if: always()
+        run: |
+          set -uo pipefail
+          python3 - <<'PY' || echo "STREAM_EVIDENCE: unavailable"
+          import json, urllib.request
+          try:
+              with urllib.request.urlopen("http://127.0.0.1:6080/health", timeout=10) as fh:
+                  data = json.load(fh)
+          except Exception:
+              print("STREAM_EVIDENCE: unavailable")
+              raise SystemExit(0)
+          print("STREAM_HEALTH: ok=%s mode=%s cdp=%s frames=%s" % (
+              data.get("ok"), data.get("mode"), data.get("cdp"), data.get("frames")))
+          PY
+          echo "--- chrome_ui.log (tail 10) ---"
+          tail -10 /tmp/chrome_ui.log 2>/dev/null || true
+
       - name: Keepalive
         if: inputs.prompt == 'manual'
         run: |
@@ -240,13 +306,11 @@ jobs:
 
           bash _shared/browser_save.sh || true
 
-          bash _shared/tunnel_mgr.sh stop novnc || true
+          bash _shared/tunnel_mgr.sh stop stream || true
 
           DISPLAY=:99 xdotool key --clearmodifiers alt+F4 2>/dev/null || true
+          pkill -f 'chrome_ui.py' 2>/dev/null || true
           pkill -f 'remote-debugging-port=9222' 2>/dev/null || true
-          pkill -x websockify 2>/dev/null || true
-          pkill -x x11vnc 2>/dev/null || true
-          pkill -x openbox 2>/dev/null || true
           pkill -x Xvfb 2>/dev/null || true
 
           SESSION_JSON="$(python3 - <<'PY'

@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# _shared/browser_boot.sh — visible Chrome + VNC on a headless runner.
+# _shared/browser_boot.sh — visible Chrome + CDP screencast stream on a runner.
 #
-# Brings up, in order: packages, profile restore, Xvfb :99, openbox, Chrome with
-# CDP on 127.0.0.1:9222, x11vnc on 5900 and noVNC/websockify on 6080.
+# Brings up, in order: packages, profile restore, Xvfb :99, Chrome with CDP on
+# 127.0.0.1:9222, and the decoupled stream server (_shared/chrome_ui.py) on
+# 127.0.0.1:6080. No x11vnc, no noVNC, no websockify: the UI is plain HTML/JS
+# fed by JPEG frames straight off Chrome's DevTools screencast.
 #
-# The VNC PIN is generated here, masked immediately and written to
-# /tmp/vnc.pin (0600). It is never echoed.
+# The stream token is generated here, masked immediately and written to
+# /tmp/stream.token (0600). It is never echoed.
 #
 # Env: PROFILE_NAME (default "default"), APPS_SCRIPT_URL, APPS_SCRIPT_TOKEN.
 
@@ -14,8 +16,10 @@ set -uo pipefail
 PROFILE="${PROFILE_NAME:-default}"
 DISPLAY_NUM=":99"
 CDP_PORT=9222
-VNC_PORT=5900
-NOVNC_PORT=6080
+STREAM_PORT=6080
+STREAM_TOKEN_FILE=/tmp/stream.token
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 say() { echo "$*"; }
 
@@ -24,11 +28,8 @@ say() { echo "$*"; }
 # --------------------------------------------------------------------------
 say "BOOT_STAGE: packages"
 need_pkgs=()
-command -v Xvfb      >/dev/null 2>&1 || need_pkgs+=(xvfb)
-command -v openbox   >/dev/null 2>&1 || need_pkgs+=(openbox)
-command -v x11vnc    >/dev/null 2>&1 || need_pkgs+=(x11vnc)
-command -v websockify >/dev/null 2>&1 || need_pkgs+=(websockify)
-[ -f /usr/share/novnc/vnc.html ] || need_pkgs+=(novnc)
+command -v Xvfb >/dev/null 2>&1 || need_pkgs+=(xvfb)
+command -v xdpyinfo >/dev/null 2>&1 || need_pkgs+=(x11-utils)
 
 if [ "${#need_pkgs[@]}" -gt 0 ]; then
   say "PKGS_INSTALL: ${need_pkgs[*]}"
@@ -69,10 +70,18 @@ if [ -z "$CHROME" ]; then
 fi
 [ -n "$CHROME" ] || { say "BROWSER_BOOT_FAIL: no chrome binary"; exit 1; }
 
-if [ ! -f /usr/share/novnc/vnc.html ]; then
-  say "BROWSER_BOOT_FAIL: novnc missing"
-  exit 1
+# aiohttp powers the stream server. Only the 16 GB runner installs it; Cloud
+# Shell never runs this script.
+if ! python3 -c 'import aiohttp' >/dev/null 2>&1; then
+  say "PIP_INSTALL: aiohttp"
+  python3 -m pip install --quiet --disable-pip-version-check aiohttp >/dev/null 2>&1 \
+    || python3 -m pip install --quiet --disable-pip-version-check --break-system-packages aiohttp >/dev/null 2>&1 \
+    || python3 -m pip install --quiet --disable-pip-version-check --user aiohttp >/dev/null 2>&1 \
+    || true
 fi
+python3 -c 'import aiohttp' >/dev/null 2>&1 \
+  || { say "BROWSER_BOOT_FAIL: aiohttp missing (pip install aiohttp)"; exit 1; }
+say "AIOHTTP_OK"
 
 # --------------------------------------------------------------------------
 # 2. restore the encrypted profile (best effort)
@@ -81,7 +90,7 @@ say "BOOT_STAGE: profile"
 mkdir -p /tmp/chrome-profile
 rm -f /tmp/prof.enc /tmp/prof.tar.gz
 
-if bash _shared/callback.sh download_small browser_profiles \
+if bash "${SCRIPT_DIR}/callback.sh" download_small browser_profiles \
       "profile_${PROFILE}.tar.gz.enc" /tmp/prof.enc >/dev/null 2>&1; then
   if [ -s /tmp/prof.enc ] && \
      timeout 90 openssl enc -d -aes-256-cbc -pbkdf2 -pass env:APPS_SCRIPT_TOKEN \
@@ -101,7 +110,7 @@ rm -f /tmp/chrome-profile/Singleton* 2>/dev/null || true
 rm -f /tmp/chrome-profile/DevToolsActivePort 2>/dev/null || true
 
 # --------------------------------------------------------------------------
-# 3. X + window manager
+# 3. X display (Chrome window host; frames come from CDP, not from X grabs)
 # --------------------------------------------------------------------------
 say "BOOT_STAGE: x"
 export DISPLAY="$DISPLAY_NUM"
@@ -111,18 +120,17 @@ if ! ( command -v xdpyinfo >/dev/null 2>&1 && xdpyinfo -display "$DISPLAY_NUM" >
   sleep 1
 fi
 
-openbox >/tmp/openbox.log 2>&1 &
-sleep 0.5
-
 # --------------------------------------------------------------------------
 # 4. Chrome with CDP, on the visible display
 # --------------------------------------------------------------------------
+say "BOOT_STAGE: chrome"
 "$CHROME" \
   --user-data-dir=/tmp/chrome-profile \
   --remote-debugging-port="$CDP_PORT" \
   --remote-debugging-address=127.0.0.1 \
   --no-sandbox \
   --disable-dev-shm-usage \
+  --disable-gpu \
   --no-first-run \
   --no-default-browser-check \
   --password-store=basic \
@@ -147,41 +155,40 @@ fi
 say "CHROME_CDP_OK"
 
 # --------------------------------------------------------------------------
-# 5. VNC + noVNC
+# 5. CDP screencast stream server (replaces x11vnc + noVNC + websockify)
 # --------------------------------------------------------------------------
-VNC_PIN="$(head -c 128 /dev/urandom | tr -dc 'A-Za-z0-9' | cut -c1-8)"
-if [ "${#VNC_PIN}" -ne 8 ]; then
-  VNC_PIN="$(openssl rand -hex 4)"
+say "BOOT_STAGE: stream"
+STREAM_TOKEN="$(head -c 256 /dev/urandom | tr -dc 'A-Za-z0-9' | cut -c1-16)"
+if [ "${#STREAM_TOKEN}" -ne 16 ]; then
+  STREAM_TOKEN="$(openssl rand -hex 8)"
 fi
-echo "::add-mask::${VNC_PIN}"
-( umask 077; printf '%s\n' "$VNC_PIN" > /tmp/vnc.pin )
-chmod 600 /tmp/vnc.pin
+echo "::add-mask::${STREAM_TOKEN}"
+( umask 077; printf '%s\n' "$STREAM_TOKEN" > "$STREAM_TOKEN_FILE" )
+chmod 600 "$STREAM_TOKEN_FILE"
+unset STREAM_TOKEN
 
-rm -f /tmp/vnc.pass
-timeout 30 x11vnc -storepasswd "$VNC_PIN" /tmp/vnc.pass >/tmp/x11vnc_store.log 2>&1 </dev/null
-chmod 600 /tmp/vnc.pass
+printf 'IDLE\n' > /tmp/ai_state.txt
+rm -f /tmp/ai_go.flag /tmp/takeover.done
 
-x11vnc -display "$DISPLAY_NUM" -rfbauth /tmp/vnc.pass -rfbport "$VNC_PORT" \
-  -localhost -forever -shared -noxdamage -nolookup -nopw \
-  >/tmp/x11vnc.log 2>&1 &
-sleep 1
+python3 "${SCRIPT_DIR}/chrome_ui.py" >/tmp/chrome_ui.log 2>&1 &
+CHROME_UI_PID=$!
+echo "$CHROME_UI_PID" > /tmp/chrome_ui.pid
+say "CHROME_UI_PID: ${CHROME_UI_PID}"
 
-websockify --web=/usr/share/novnc "127.0.0.1:${NOVNC_PORT}" "127.0.0.1:${VNC_PORT}" \
-  >/tmp/websockify.log 2>&1 &
-
-NOVNC_OK=0
-for _ in $(seq 1 30); do
-  if curl -fsS --max-time 2 "http://127.0.0.1:${NOVNC_PORT}/vnc.html" >/dev/null 2>&1; then
-    NOVNC_OK=1
+STREAM_OK=0
+for _ in $(seq 1 40); do
+  if curl -fsS --max-time 2 "http://127.0.0.1:${STREAM_PORT}/health" >/dev/null 2>&1; then
+    STREAM_OK=1
     break
   fi
   sleep 1
 done
-if [ "$NOVNC_OK" -ne 1 ]; then
-  say "BROWSER_BOOT_FAIL: novnc not reachable"
+if [ "$STREAM_OK" -ne 1 ]; then
+  say "BROWSER_BOOT_FAIL: chrome_ui /health not reachable"
+  tail -8 /tmp/chrome_ui.log 2>/dev/null || true
   exit 1
 fi
+say "STREAM_LOCAL_OK"
 
-say "NOVNC_LOCAL_OK"
 say "BROWSER_BOOT_OK"
 ( umask 077; printf '%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > /tmp/browser_ready )

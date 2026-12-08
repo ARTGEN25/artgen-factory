@@ -6,8 +6,8 @@
 # Why this exists
 # ---------------
 # A live session is three moving parts: the worker (dev_agent.py or
-# x11vnc+websockify), a local port, and a Cloudflare quick tunnel. Any of them
-# can die silently while the runner keeps billing. This loop notices within
+# Chrome + chrome_ui.py), a local port, and a Cloudflare quick tunnel. Any of
+# them can die silently while the runner keeps billing. This loop notices within
 # ~20s, restarts the dead part (max 5 consecutive retries per component),
 # re-publishes SESSION_READY when the tunnel URL changed, and writes
 # /tmp/artgen_diag.json so the next failure is explainable.
@@ -39,8 +39,15 @@ esac
 
 HEALS=0
 LAST_ERROR=""
+LAST_ANNOUNCED=""
 STATUS="healthy"
 STARTED_AT="$(date -u +%FT%TZ)"
+
+# The workflow already announced the initial session; only re-announce when the
+# tunnel URL actually changes under us.
+if [ "$MODE" = "browser" ]; then
+  LAST_ANNOUNCED="$(cat /tmp/cf_stream.url 2>/dev/null || true)"
+fi
 
 declare -A RETRIES=()
 declare -A COMP_STATE=()
@@ -54,8 +61,9 @@ diag_write() {
   MODE="$MODE" RUN_ID="$RUN_ID" STATUS="$STATUS" HEALS="$HEALS" \
   LAST_ERROR="$LAST_ERROR" STARTED_AT="$STARTED_AT" \
   DEV_AGENT="${COMP_STATE[dev_agent]:-unknown}" \
-  X11VNC="${COMP_STATE[x11vnc]:-unknown}" \
-  WEBSOCKIFY="${COMP_STATE[websockify]:-unknown}" \
+  CHROME_UI="${COMP_STATE[chrome_ui]:-unknown}" \
+  CHROME="${COMP_STATE[chrome]:-unknown}" \
+  STREAM="${COMP_STATE[stream]:-unknown}" \
   TUNNEL="${COMP_STATE[tunnel]:-unknown}" \
   python3 - "$DIAG" <<'PY'
 import json, os, sys, time
@@ -71,8 +79,9 @@ data = {
     "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     "components": {
         "dev_agent": os.environ.get("DEV_AGENT", "unknown"),
-        "x11vnc": os.environ.get("X11VNC", "unknown"),
-        "websockify": os.environ.get("WEBSOCKIFY", "unknown"),
+        "chrome_ui": os.environ.get("CHROME_UI", "unknown"),
+        "chrome": os.environ.get("CHROME", "unknown"),
+        "stream": os.environ.get("STREAM", "unknown"),
         "tunnel": os.environ.get("TUNNEL", "unknown"),
     },
 }
@@ -157,13 +166,18 @@ print(json.dumps({
 PY
 )"
   else
-    local base novnc pin
-    mask_url_file /tmp/cf_novnc.url || return 1
+    local base host ui_url ws_url token
+    mask_url_file /tmp/cf_stream.url || return 1
     base="$MASKED_URL"
-    novnc="${base}/vnc.html?autoconnect=true&resize=scale"
-    echo "::add-mask::$novnc"
-    pin="$(cat /tmp/vnc.pin 2>/dev/null || true)"
-    json="$(NOVNC_URL="$novnc" VNC_PIN="$pin" RUN_ID="$RUN_ID" \
+    host="${base#https://}"
+    token="$(cat /tmp/stream.token 2>/dev/null || true)"
+    [ -n "$token" ] || return 1
+    echo "::add-mask::${token}"
+    ui_url="${base}/?t=${token}"
+    ws_url="wss://${host}/ws?t=${token}"
+    echo "::add-mask::${ui_url}"
+    echo "::add-mask::${ws_url}"
+    json="$(UI_URL="$ui_url" WS_URL="$ws_url" STREAM_TOKEN="$token" RUN_ID="$RUN_ID" \
             TASK_ID="${TASK_ID:-}" PROFILE_NAME="${PROFILE_NAME:-default}" \
             python3 - <<'PY'
 import json, os
@@ -171,9 +185,11 @@ body = {
     "event_type": "SESSION_READY",
     "mode": "BROWSER_LIVE",
     "run_id": os.environ.get("RUN_ID", ""),
-    "tunnel_url": os.environ.get("NOVNC_URL", ""),
-    "pin": os.environ.get("VNC_PIN", ""),
+    "tunnel_url": os.environ.get("UI_URL", ""),
+    "ws_url": os.environ.get("WS_URL", ""),
+    "pin": os.environ.get("STREAM_TOKEN", ""),
     "ttl_sec": 20400,
+    "ui": "chrome-cdp",
     "profile_name": os.environ.get("PROFILE_NAME", "default"),
     "supervisor_refresh": True,
 }
@@ -188,6 +204,7 @@ PY
   [ -n "${json:-}" ] || return 1
   if bash "$SCRIPT_DIR/callback.sh" post "$json" >/dev/null 2>&1; then
     note "SESSION_READY republished"
+    LAST_ANNOUNCED="$(cat /tmp/cf_stream.url 2>/dev/null || true)"
     return 0
   fi
   mark_error "callback.sh post failed"
@@ -241,38 +258,73 @@ restart_dev_agent() {
   return 1
 }
 
-restart_x11vnc() {
-  bump "x11vnc" || { COMP_STATE[x11vnc]="gave_up"; mark_error "x11vnc exceeded retries"; return 1; }
-  note "restarting x11vnc"
-  x11vnc -display :99 -rfbauth /tmp/vnc.pass -rfbport 5900 \
-    -localhost -forever -shared -noxdamage -nolookup -nopw \
-    >>/tmp/x11vnc.log 2>&1 &
-  sleep 2
-  if port_open 5900; then
-    HEALS=$((HEALS + 1))
-    COMP_STATE[x11vnc]="restarted"
-    reset_retry "x11vnc"
-    return 0
-  fi
-  COMP_STATE[x11vnc]="restart_failed"
-  mark_error "x11vnc restart failed"
+stream_health() {
+  curl -fsS --max-time 4 "http://127.0.0.1:6080/health" >/dev/null 2>&1
+}
+
+find_chrome() {
+  local candidate
+  for candidate in google-chrome google-chrome-stable chromium chromium-browser; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+      command -v "$candidate"
+      return 0
+    fi
+  done
   return 1
 }
 
-restart_websockify() {
-  bump "websockify" || { COMP_STATE[websockify]="gave_up"; mark_error "websockify exceeded retries"; return 1; }
-  note "restarting websockify"
-  websockify --web=/usr/share/novnc "127.0.0.1:6080" "127.0.0.1:5900" \
-    >>/tmp/websockify.log 2>&1 &
-  sleep 2
-  if port_open 6080; then
+restart_chrome_ui() {
+  bump "chrome_ui" || { COMP_STATE[chrome_ui]="gave_up"; mark_error "chrome_ui exceeded retries"; return 1; }
+  note "restarting chrome_ui"
+  pkill -f "chrome_ui.py" >/dev/null 2>&1 || true
+  sleep 0.5
+  python3 "$SCRIPT_DIR/chrome_ui.py" >>/tmp/chrome_ui.log 2>&1 &
+  echo "$!" > /tmp/chrome_ui.pid
+  local ok=0
+  for _ in $(seq 1 20); do
+    if stream_health; then ok=1; break; fi
+    sleep 1
+  done
+  if [ "$ok" -eq 1 ]; then
     HEALS=$((HEALS + 1))
-    COMP_STATE[websockify]="restarted"
-    reset_retry "websockify"
+    COMP_STATE[chrome_ui]="restarted"
+    reset_retry "chrome_ui"
     return 0
   fi
-  COMP_STATE[websockify]="restart_failed"
-  mark_error "websockify restart failed"
+  COMP_STATE[chrome_ui]="restart_failed"
+  mark_error "chrome_ui restart failed"
+  return 1
+}
+
+restart_chrome() {
+  bump "chrome" || { COMP_STATE[chrome]="gave_up"; mark_error "chrome exceeded retries"; return 1; }
+  note "restarting chrome"
+  local bin
+  bin="$(find_chrome)" || { COMP_STATE[chrome]="no_binary"; mark_error "chrome binary missing"; return 1; }
+  pkill -f "remote-debugging-port=9222" >/dev/null 2>&1 || true
+  sleep 1
+  DISPLAY=:99 "$bin" \
+    --user-data-dir=/tmp/chrome-profile \
+    --remote-debugging-port=9222 \
+    --remote-debugging-address=127.0.0.1 \
+    --no-sandbox --disable-dev-shm-usage --disable-gpu \
+    --no-first-run --no-default-browser-check \
+    --password-store=basic \
+    --window-size=1280,800 --window-position=0,0 \
+    about:blank >>/tmp/chrome.log 2>&1 &
+  local ok=0
+  for _ in $(seq 1 40); do
+    if curl -fsS --max-time 2 "http://127.0.0.1:9222/json/version" >/dev/null 2>&1; then ok=1; break; fi
+    sleep 1
+  done
+  if [ "$ok" -eq 1 ]; then
+    HEALS=$((HEALS + 1))
+    COMP_STATE[chrome]="restarted"
+    reset_retry "chrome"
+    return 0
+  fi
+  COMP_STATE[chrome]="restart_failed"
+  mark_error "chrome restart failed"
   return 1
 }
 
@@ -306,18 +358,31 @@ check_dev() {
 }
 
 check_browser() {
-  COMP_STATE[x11vnc]="ok"
-  COMP_STATE[websockify]="ok"
+  COMP_STATE[chrome_ui]="ok"
+  COMP_STATE[chrome]="ok"
+  COMP_STATE[stream]="ok"
   COMP_STATE[tunnel]="ok"
 
-  if ! proc_alive "x11vnc -display :99" || ! port_open 5900; then
-    restart_x11vnc || true
+  # Chrome must answer CDP on 9222; anything else means the tab is gone.
+  if ! curl -fsS --max-time 3 "http://127.0.0.1:9222/json/version" >/dev/null 2>&1; then
+    COMP_STATE[chrome]="down"
+    restart_chrome || true
   fi
-  if ! proc_alive "websockify" || ! port_open 6080; then
-    restart_websockify || true
+
+  # The stream server is the only public door: pid + real HTTP /health.
+  if ! proc_alive "chrome_ui.py" || ! stream_health; then
+    COMP_STATE[chrome_ui]="down"
+    restart_chrome_ui || true
   fi
-  if ! tunnel_alive novnc 6080; then
-    restart_tunnel novnc 6080 || true
+
+  if ! tunnel_alive stream 6080; then
+    COMP_STATE[tunnel]="down"
+    restart_tunnel stream 6080 || true
+  elif [ "$(cat /tmp/cf_stream.url 2>/dev/null || true)" != "$LAST_ANNOUNCED" ]; then
+    # Tunnel URL changed (fresh start or a heal): re-announce it exactly once.
+    if publish_session; then
+      LAST_ANNOUNCED="$(cat /tmp/cf_stream.url 2>/dev/null || true)"
+    fi
   fi
 }
 
