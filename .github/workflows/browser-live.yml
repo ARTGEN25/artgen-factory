@@ -277,6 +277,8 @@ jobs:
               safe = "{}://{}{}".format(parts.scheme, parts.netloc, parts.path) if parts.scheme else ""
               print("BROWSER_PAGE: title=%r url=%s" % (t.get("title") or "", safe or "about:blank"))
           PY
+          echo "--- browser_agent.log (tail 20) ---"
+          tail -20 /tmp/browser_agent.log 2>/dev/null || true
 
       - name: Stream evidence
         if: always()
