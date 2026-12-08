@@ -95,8 +95,20 @@ def ffprobe_video_ok(path):
         return False
     streams = data.get("streams") or []
     video = [s for s in streams if s.get("codec_type") == "video"]
-    duration = float((data.get("format") or {}).get("duration") or 0)
-    return bool(video) and duration > 1.0
+    if not video:
+        warn("ffprobe: no video stream (%s)" % (out.stderr or "")[:110])
+        return False
+    durations = [float((data.get("format") or {}).get("duration") or 0)]
+    for stream in video:
+        for key in ("duration", "tags"):
+            value = stream.get(key)
+            if isinstance(value, dict):
+                value = value.get("DURATION") or value.get("duration")
+            try:
+                durations.append(float(value))
+            except Exception:
+                pass
+    return max(durations) > 1.0
 
 
 def load_scenes():
@@ -175,9 +187,11 @@ def make_i2v(image_path, prompt, width, height, dest, seconds=3.5):
     """LTX image-to-video. Returns True only when ffprobe likes the clip."""
     from gradio_client import Client, handle_file
 
-    # Round to the nearest multiple of 32 that the space accepts.
-    w = max(256, (int(width) // 32) * 32)
-    h = max(256, (int(height) // 32) * 32)
+    # LTX wants multiples of 32 capped at 1280 per side (768x1344 is rejected).
+    w, h = int(width), int(height)
+    scale = min(1.0, 1280.0 / max(w, h))
+    w = max(256, int(w * scale) // 32 * 32)
+    h = max(256, int(h * scale) // 32 * 32)
     try:
         client = make_client(LTX_SPACE)
         result = client.predict(
@@ -191,11 +205,20 @@ def make_i2v(image_path, prompt, width, height, dest, seconds=3.5):
         warn("i2v call failed: %s" % reason)
         return False, "call:%s" % reason
 
-    path = result[0] if isinstance(result, (list, tuple)) else result
+    if isinstance(result, dict):
+        path = result.get("video") or result.get("path") or result.get("name") or ""
+    elif isinstance(result, (list, tuple)):
+        path = result[0] if result else ""
+    else:
+        path = result
     path = str(path)
+    if not path or not os.path.isfile(path):
+        warn("i2v returned no file: %s" % repr(result)[:120])
+        return False, "no_file"
+    size = os.path.getsize(path)
     if not ffprobe_video_ok(path):
-        warn("i2v output failed ffprobe")
-        return False, "invalid_output"
+        warn("i2v output failed ffprobe size=%d file=%s" % (size, os.path.basename(path)))
+        return False, "invalid_output:size=%d" % size
     shutil.copyfile(path, dest)
     if not ffprobe_video_ok(dest):
         return False, "invalid_copy"
