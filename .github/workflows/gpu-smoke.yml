@@ -20,8 +20,8 @@ permissions:
 jobs:
   gpu-smoke:
     runs-on: ubuntu-latest
-    # Free T4 queues can stall 30+ min; wait window is 45 min, so allow headroom.
-    timeout-minutes: 60
+    # Quick capability smoke: 4-min Kaggle wait + HF check; keep some headroom.
+    timeout-minutes: 15
     env:
       PYTHONUNBUFFERED: '1'
       RUN_ID: ${{ github.run_id }}

@@ -12,7 +12,8 @@ exactly two files inside `/tmp/video_work`:
 2. `public/storyboard.json` — title, hook, CTA, palette, and 3-5 scenes.
 
 A separate, deterministic build step owns voice generation, word timestamps,
-typechecking, Remotion rendering, loudness polish, verification and Drive
+ZeroGPU artwork, the optional Kaggle T4 Blender shot, Remotion HUD cards, the
+fast FFmpeg master (2.5D motion + karaoke captions), verification and Drive
 upload. Your job ends when those two files are valid.
 
 ## Hard boundaries
@@ -20,7 +21,8 @@ upload. Your job ends when those two files are valid.
 - **Do not edit** `.tsx`, `src/`, `package.json`, `tsconfig.json`,
   `remotion.config.ts`, or anything under `public/` except `storyboard.json`.
 - **Do not run** `npx remotion render`, `remotion still`, `ffmpeg`, `npx tsc`,
-  or `video_audio.py`. The build step runs them with the right flags.
+  `video_audio.py`, `hf_visuals.py` or `kaggle_3d.py`. The build step runs them
+  with the right flags, quota and parallelism.
 - **Do not** create a second composition, delete `voice.mp3`/`words.json`, or
   print tokens, keys, or upload URLs.
 - Read-only inspection is fine: `ls public/assets`, `cat public/assets/...`
@@ -126,6 +128,28 @@ Rules:
   saturated accent, one partner used sparingly. Avoid all-purple gradients.
 - Keep the total narration close to the requested duration. Do not invent
   facts; if the topic gives numbers, use them exactly.
+
+### AI 3D visuals: `visual_prompt`, `hero`, `blender_3d`, `hud`
+
+These four optional fields upgrade the reel from motion graphics to real 3D art.
+
+| field | meaning | values |
+| --- | --- | --- |
+| `visual_prompt` | shot description for a ZeroGPU 3D still (FLUX) | 10-30 words, visible subject + camera + light |
+| `hero` | also try a 3-5 s image-to-video clip of this scene | `true` on 1-2 scenes max |
+| `blender_3d` | one optional Kaggle T4 Blender Cycles shot | `true`, or a theme: `solar_planets` / `neutron_star` / `3d_orbit` / `3d_stat_towers` |
+| `hud` | override the compact glass HUD card | `{"badge": "...", "title": "...", "stat": 6000000000, "unit": "tons", "icon": "atom"}` |
+
+- `visual_prompt` must describe what the viewer sees, in 3D Pixar / cinematic
+  terms, and must never contain text, letters, watermarks or captions.
+  Good: `"a shocked 3D Pixar astronaut holding a glowing teaspoon of starlight,
+  planet-sized neutron star behind him, rim light, shallow depth of field"`.
+- Put `visual_prompt` on 2-3 scenes: the hook, the scale shot, and the payoff.
+- `hero: true` costs extra GPU seconds; use it on one scene, two at most.
+- `blender_3d` is a bonus render that can be skipped by the T4 queue; the scene
+  still looks good without it, so never depend on it for meaning.
+- `hud` is a small pill in the upper third (badge + title + optional big stat).
+  Keep `title` under 8 words; it is a card, not a paragraph.
 
 ### Stock B-roll (optional)
 

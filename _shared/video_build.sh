@@ -219,6 +219,15 @@ def fallback(topic):
             scene["visual"] = "scale_balance"
         scene["icon"] = icons[index % len(icons)]
         scene["character"] = {"enabled": True, "mood": moods[index % len(moods)]}
+        # Even a fallback reel gets real 3D artwork from ZeroGPU.
+        if index < 2:
+            scene["visual_prompt"] = (
+                "cinematic 3D Pixar-style scene illustrating: %s"
+                % (hook if index == 0 else topic or hook)
+            )[:300]
+        if index == 0:
+            scene["hero"] = True
+            scene["blender_3d"] = True
 
     title_words = " ".join(hook.split()[:4]) or "Did you know"
     return {
@@ -268,6 +277,33 @@ def normalise(data, source):
             value = clean_text(item.get(key))
             if value:
                 scene[key] = value[:60]
+
+        # AI visual contract (hf_visuals.py / kaggle_3d.py).
+        visual_prompt = clean_text(item.get("visual_prompt"))
+        if visual_prompt:
+            scene["visual_prompt"] = visual_prompt[:400]
+
+        if item.get("hero") is True:
+            scene["hero"] = True
+
+        blender = item.get("blender_3d")
+        if blender is True:
+            scene["blender_3d"] = True
+        elif isinstance(blender, str) and blender.strip().lower() not in ("", "false", "no", "0"):
+            scene["blender_3d"] = blender.strip().lower()[:24]
+
+        hud = item.get("hud")
+        if isinstance(hud, dict):
+            entry = {}
+            for hkey in ("badge", "title", "unit", "icon"):
+                hval = clean_text(hud.get(hkey))
+                if hval:
+                    entry[hkey] = hval[:60]
+            hstat = as_num(hud.get("stat"))
+            if hstat is not None:
+                entry["stat"] = hstat
+            if entry:
+                scene["hud"] = entry
 
         subtext = clean_text(item.get("subtext"))
         if subtext:
@@ -492,10 +528,29 @@ done
 [ -s public/words.json ] || fail "words.json missing after tts"
 log "audio bytes=$(wc -c < public/voice.mp3) words=$(python3 -c 'import json;print(len(json.load(open("public/words.json"))))')"
 
+
 # ---------------------------------------------------------------------------
-# 5. Typecheck. The agent may have broken the look, so fall back to the
-#    pristine template sources once instead of shipping nothing.
+# 5. Visual assets: ZeroGPU artwork (+ I2V) and the optional Kaggle T4 Blender
+#    shot run in the background while the template typechecks. Neither worker
+#    may fail the build.
 # ---------------------------------------------------------------------------
+VIS_PIDS=()
+if [ -f hf_visuals.py ]; then
+  log "hf_visuals start"
+  ( python3 hf_visuals.py > /tmp/hf_visuals.log 2>&1 ) &
+  VIS_PIDS+=($!)
+else
+  echo "HF_VISUALS_SKIP reason=module_missing" > /tmp/hf_visuals.log
+fi
+
+if [ -f kaggle_3d.py ]; then
+  log "kaggle_3d start"
+  ( python3 kaggle_3d.py > /tmp/kaggle_3d.log 2>&1 ) &
+  VIS_PIDS+=($!)
+else
+  echo "KAGGLE_3D_SKIP reason=module_missing" > /tmp/kaggle_3d.log
+fi
+
 if ! npx tsc --noEmit > /tmp/video_tsc.log 2>&1; then
   log "tsc failed; see /tmp/video_tsc.log"
   head -n 20 /tmp/video_tsc.log >&2 || true
@@ -515,65 +570,63 @@ else
   log "tsc ok"
 fi
 
-# ---------------------------------------------------------------------------
-# 6. Render (one retry after a clean slate), then loudness polish.
-# ---------------------------------------------------------------------------
-# Root.tsx defaults to 9:16 but reads props.format for both size and layout, so
-# always pass the exact requested aspect ratio.
-FORMAT="$(printf '%s' "${FORMAT_IN:-9:16}" | tr -d '[:space:]')"
-case "$FORMAT" in
-  9:16|16:9) : ;;
-  *) FORMAT="9:16" ;;
-esac
-PROPS_JSON="{\"format\":\"$FORMAT\"}"
-log "render_format=$FORMAT props=$PROPS_JSON"
+for pid in "${VIS_PIDS[@]:-}"; do
+  [ -n "$pid" ] || continue
+  wait "$pid" || log "visual worker failed (non-fatal)"
+done
 
-# Optional fast preview: VIDEO_QUALITY=fast halves the pixels and drops to 24fps
-# without touching the default 1080x1920@30 benchmark path.
-QUALITY_FLAGS=()
-if [ "${VIDEO_QUALITY:-}" = "fast" ]; then
-  if [ "$FORMAT" = "16:9" ]; then
-    QUALITY_FLAGS+=(--width=1280 --height=720)
-  else
-    QUALITY_FLAGS+=(--width=720 --height=1280)
-  fi
-  QUALITY_FLAGS+=(--fps=24)
-  log "quality=fast ${QUALITY_FLAGS[*]}"
-else
-  log "quality=default 1080x1920@30"
-fi
+log "hf=$(grep -aE 'HF_FLUX_IMAGES=|HF_I2V_CLIPS=|HF_VISUALS_SKIP' /tmp/hf_visuals.log | tail -n 2 | tr '\n' ' ')"
+log "kaggle=$(grep -aE 'KAGGLE_3D=|KAGGLE_3D_SKIP' /tmp/kaggle_3d.log | tail -n 1)"
+grep -aE "HF_FLUX_IMAGE |HF_I2V_CLIP |HF_IMAGE_FAIL|HF_I2V_SKIP" /tmp/hf_visuals.log | tail -n 8 || true
+grep -aE "BLENDER_|KAGGLE_3D" /tmp/kaggle_3d.log | tail -n 4 || true
 
+# ---------------------------------------------------------------------------
+# 6. Transparent Remotion HUD cards (max three stills, one per distinct card).
+# ---------------------------------------------------------------------------
 CHROME_FLAG=""
 [ -n "${CHROME_BIN:-}" ] && CHROME_FLAG="--browser-executable=$CHROME_BIN"
 
-RENDER_OK=0
-for attempt in 1 2; do
-  rm -f out/raw.mp4
-  log "render attempt ${attempt}/2"
-  if npx remotion render src/index.ts MainVideo out/raw.mp4 \
-      --concurrency=4 --image-format=jpeg --jpeg-quality=82 \
-      --x264-preset=veryfast --props="$PROPS_JSON" \
-      "${QUALITY_FLAGS[@]}" $CHROME_FLAG \
-      > /tmp/video_render.log 2>&1; then
-    RENDER_OK=1
-    break
-  fi
-  log "render attempt ${attempt} failed"
-  tail -n 15 /tmp/video_render.log >&2 || true
-done
-[ "$RENDER_OK" -eq 1 ] || fail "remotion render"
-[ -s out/raw.mp4 ] || fail "out/raw.mp4 missing after render"
+HUD_COUNT="$(python3 video_assemble.py hud-specs 2>/tmp/hud_specs.err || echo 0)"
+case "$HUD_COUNT" in ''|*[!0-9]*) HUD_COUNT=0 ;; esac
+log "hud_specs=${HUD_COUNT}"
 
-if ffmpeg -hide_banner -loglevel error -y -i out/raw.mp4 \
-    -af "loudnorm=I=-14:TP=-1.5:LRA=11" -c:v copy out/final.mp4; then
-  log "loudnorm ok"
-else
-  log "loudnorm failed; keeping raw video"
-  cp -f out/raw.mp4 out/final.mp4 || fail "cannot write final.mp4"
-fi
+mkdir -p out/hud
+HUD_PIDS=()
+i=0
+while [ "$i" -lt "$HUD_COUNT" ]; do
+  log "hud_still ${i}"
+  ( npx remotion still src/index.ts HudCard "out/hud/hud_$i.png" \
+      --props="/tmp/hud_spec_$i.json" --image-format=png --omit-background \
+      --concurrency=1 $CHROME_FLAG > "/tmp/hud_$i.log" 2>&1 ) &
+  HUD_PIDS+=($!)
+  i=$((i + 1))
+done
+for pid in "${HUD_PIDS[@]:-}"; do
+  [ -n "$pid" ] || continue
+  wait "$pid" || log "hud still failed (non-fatal)"
+done
+
+HUD_OK=0
+i=0
+while [ "$i" -lt "$HUD_COUNT" ]; do
+  if [ -s "out/hud/hud_$i.png" ]; then
+    HUD_OK=$((HUD_OK + 1))
+  else
+    tail -n 6 "/tmp/hud_$i.log" >&2 || true
+  fi
+  i=$((i + 1))
+done
+log "REMOTION_HUD_CARDS=${HUD_OK}"
 
 # ---------------------------------------------------------------------------
-# 7. Probe: a real video+audio pair, longer than a second.
+# 7. Fast FFmpeg master: per-scene segments -> 0.25s xfade -> HUD overlay ->
+#    burned .ass karaoke captions -> narration mux. No full Remotion render.
+# ---------------------------------------------------------------------------
+python3 video_assemble.py assemble || fail "ffmpeg master assembly"
+[ -s out/final.mp4 ] || fail "out/final.mp4 missing after assembly"
+
+# ---------------------------------------------------------------------------
+# 8. Probe: a real video+audio pair, longer than a second.
 # ---------------------------------------------------------------------------
 PROBE="$(ffprobe -v error -print_format json -show_format -show_streams out/final.mp4 2>/dev/null || true)"
 PROBE_JSON="$PROBE" python3 - <<'PY' || fail "ffprobe verification"

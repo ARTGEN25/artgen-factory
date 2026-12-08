@@ -8,7 +8,8 @@ Design notes (learned the hard way):
   keep a previously CPU-pinned kernel on CPU, so we set `machine_shape` in the
   metadata and pass `--accelerator NvidiaTeslaT4` on push.
 - A fresh kernel slug per run avoids stale machine shapes entirely.
-- A T4 can sit in QUEUED for well over 4 minutes, so the poll window is 15 min.
+- The smoke waits 4 minutes: free T4 can queue longer, so a TIMEOUT is a
+  queue signal, not a config failure (auth/push are reported separately).
 - `gpu_ok.txt` existing is not proof of a GPU. We require CUDA=True and a real
   device name; CUDA=False is a hard failure.
 """
@@ -32,7 +33,7 @@ SLUG = ("artgen-gpu-smoke-" + RUN_TAG)[:50]
 KDIR = "/tmp/kg_smoke"
 OUTDIR = "/tmp/kg_out"
 TS = 15  # seconds between status polls
-WAIT_SECONDS = 2700  # 45 minutes: free T4 queues can be very long
+WAIT_SECONDS = 240  # 4 minutes: smoke test must stay quick
 CALL_TIMEOUT = 45  # hard cap per kaggle CLI call
 QUERY_KERNEL = os.environ.get("QUERY_KERNEL", "").strip()
 

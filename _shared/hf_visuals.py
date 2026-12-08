@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""_shared/hf_visuals.py - storyboard -> ZeroGPU 3D artwork (+ optional I2V).
+
+Reads public/storyboard.json and, for every scene that carries a
+`visual_prompt`, generates a native-aspect 3D Pixar / cinematic still with
+FLUX.1-schnell on Hugging Face ZeroGPU. For 1-2 `hero: true` AI scenes it also
+tries a 3-5 s image-to-video clip with LTX-Video (distilled) and keeps the clip
+only when ffprobe proves it is a real, longer-than-a-second video.
+
+Everything is best-effort: a busy ZeroGPU queue, a moderation rejection or a
+missing token leaves the storyboard's motion graphics in charge, and the build
+still ships. Nothing here is allowed to fail the job.
+
+Verified APIs (space app.py, 2026-12):
+  black-forest-labs/FLUX.1-schnell   /infer
+      (prompt, seed, randomize_seed, width, height, num_inference_steps)
+      -> (image, seed); width/height 256..2048 step 32
+  Lightricks/ltx-video-distilled     /image_to_video
+      (prompt, negative_prompt, image, video, height, width, mode,
+       duration, frames_to_use, seed, randomize_seed, guidance, improve_texture)
+      -> (video, seed); 30fps, duration 0.3..8.5, dims multiple of 32
+
+Outputs:
+  public/assets/hf_scene_<i>.png|mp4   validated per-scene assets
+  public/assets/hf_manifest.json       what was produced, so the build can log it
+
+Markers: HF_FLUX_IMAGES=<n>, HF_I2V_CLIPS=<n>, HF_VISUALS_DONE.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+OUT_DIR = os.environ.get("HF_OUT_DIR", "public/assets")
+STORYBOARD = os.environ.get("HF_STORYBOARD", "public/storyboard.json")
+HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()
+
+FLUX_SPACE = "black-forest-labs/FLUX.1-schnell"
+LTX_SPACE = "Lightricks/ltx-video-distilled"
+
+# 9:16 native SDXL-ish sizes (multiples of 32) and 16:9 equivalents.
+SIZES = {
+    "9:16": [(768, 1344), (576, 1024)],
+    "16:9": [(1344, 768), (1024, 576)],
+}
+
+STYLE = ("3D Pixar-style cinematic render, volumetric lighting, soft global "
+         "illumination, glossy materials, shallow depth of field, ultra detailed, "
+         "rich colors, dramatic rim light, 8k octane render")
+NEGATIVE = ("text, watermark, logo, caption, subtitles, letters, low quality, "
+            "blurry, deformed, extra limbs, flat 2d, ugly")
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def warn(msg):
+    print("HF_WARN: %s" % msg, file=sys.stderr, flush=True)
+
+
+def ffprobe_video_ok(path):
+    """True only for a real video stream longer than one second."""
+    if not os.path.isfile(path) or os.path.getsize(path) < 4096:
+        return False
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-print_format", "json",
+             "-show_format", "-show_streams", path],
+            capture_output=True, text=True, timeout=60,
+        )
+        data = json.loads(out.stdout or "{}")
+    except Exception as exc:
+        warn("ffprobe failed: %s" % str(exc)[:120])
+        return False
+    streams = data.get("streams") or []
+    video = [s for s in streams if s.get("codec_type") == "video"]
+    duration = float((data.get("format") or {}).get("duration") or 0)
+    return bool(video) and duration > 1.0
+
+
+def load_scenes():
+    try:
+        with open(STORYBOARD, "r", encoding="utf-8") as fh:
+            story = json.load(fh)
+    except Exception as exc:
+        warn("storyboard unreadable: %s" % str(exc)[:120])
+        return [], "9:16"
+    fmt = str(story.get("format") or os.environ.get("FORMAT_IN") or "9:16")
+    if fmt not in ("9:16", "16:9"):
+        fmt = "9:16"
+    return [s for s in (story.get("scenes") or []) if isinstance(s, dict)], fmt
+
+
+def flux_client():
+    from gradio_client import Client
+    kwargs = {"verbose": False}
+    if HF_TOKEN:
+        kwargs["hf_token"] = HF_TOKEN
+    return Client(FLUX_SPACE, **kwargs)
+
+
+def make_image(client, prompt, width, height, dest):
+    """One FLUX call with a couple of retries; returns True on a valid PNG."""
+    for attempt in range(1, 4):
+        try:
+            result = client.predict(
+                prompt, 42 + attempt, True, width, height, 4,
+                api_name="/infer",
+            )
+            path = result[0] if isinstance(result, (list, tuple)) else result
+            path = str(path)
+            if not os.path.isfile(path) or os.path.getsize(path) < 1024:
+                raise RuntimeError("empty image result")
+            shutil.copyfile(path, dest)
+            return True
+        except Exception as exc:
+            warn("flux attempt %d failed: %s" % (attempt, str(exc).replace("\n", " ")[:160]))
+            time.sleep(3 * attempt)
+    return False
+
+
+def make_i2v(image_path, prompt, width, height, dest, seconds=3.5):
+    """LTX image-to-video. Returns True only when ffprobe likes the clip."""
+    from gradio_client import Client, handle_file
+
+    kwargs = {"verbose": False}
+    if HF_TOKEN:
+        kwargs["hf_token"] = HF_TOKEN
+    # Round to the nearest multiple of 32 that the space accepts.
+    w = max(256, (int(width) // 32) * 32)
+    h = max(256, (int(height) // 32) * 32)
+    try:
+        client = Client(LTX_SPACE, **kwargs)
+        result = client.predict(
+            prompt, NEGATIVE, handle_file(image_path), None,
+            h, w, "image-to-video", float(seconds), 9,
+            1234, True, 3.0, False,
+            api_name="/image_to_video",
+        )
+    except Exception as exc:
+        warn("i2v call failed: %s" % str(exc).replace("\n", " ")[:200])
+        return False
+
+    path = result[0] if isinstance(result, (list, tuple)) else result
+    path = str(path)
+    if not ffprobe_video_ok(path):
+        warn("i2v output failed ffprobe")
+        return False
+    shutil.copyfile(path, dest)
+    return ffprobe_video_ok(dest)
+
+
+def main():
+    scenes, fmt = load_scenes()
+    if not scenes:
+        log("HF_VISUALS_SKIP reason=no_scenes")
+        return 0
+    if not HF_TOKEN:
+        log("HF_VISUALS_SKIP reason=no_token")
+        return 0
+
+    os.makedirs(OUT_DIR, exist_ok=True)
+    sizes = SIZES.get(fmt, SIZES["9:16"])
+
+    try:
+        client = flux_client()
+    except Exception as exc:
+        log("HF_VISUALS_SKIP reason=flux_init %s" % str(exc).replace("\n", " ")[:140])
+        return 0
+
+    manifest = {"format": fmt, "images": [], "clips": []}
+    images = 0
+    clips = 0
+    hero_budget = 2
+
+    for index, scene in enumerate(scenes):
+        prompt = str(scene.get("visual_prompt") or "").strip()
+        if not prompt:
+            continue
+        width, height = sizes[0] if index % 2 == 0 else sizes[1]
+        full_prompt = "%s. %s" % (prompt, STYLE)
+
+        png = os.path.join(OUT_DIR, "hf_scene_%d.png" % index)
+        if not make_image(client, full_prompt, width, height, png):
+            log("HF_IMAGE_FAIL scene=%d" % index)
+            continue
+        images += 1
+        manifest["images"].append({"scene": index, "file": png,
+                                   "size": "%dx%d" % (width, height),
+                                   "prompt": prompt[:200]})
+        log("HF_FLUX_IMAGE scene=%d %dx%d bytes=%d" % (index, width, height,
+                                                       os.path.getsize(png)))
+
+        hero = bool(scene.get("hero")) and hero_budget > 0
+        if not hero:
+            continue
+        hero_budget -= 1
+        mp4 = os.path.join(OUT_DIR, "hf_scene_%d.mp4" % index)
+        if make_i2v(png, full_prompt, width, height, mp4):
+            clips += 1
+            manifest["clips"].append({"scene": index, "file": mp4})
+            log("HF_I2V_CLIP scene=%d bytes=%d" % (index, os.path.getsize(mp4)))
+        else:
+            log("HF_I2V_SKIP scene=%d reason=space_busy_or_invalid" % index)
+
+    with open(os.path.join(OUT_DIR, "hf_manifest.json"), "w", encoding="utf-8") as fh:
+        json.dump(manifest, fh, indent=1)
+
+    log("HF_FLUX_IMAGES=%d" % images)
+    log("HF_I2V_CLIPS=%d" % clips)
+    log("HF_VISUALS_DONE")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
