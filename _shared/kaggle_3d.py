@@ -123,7 +123,7 @@ def pick_scene():
 # ---------------------------------------------------------------------------
 def kernel_script(theme, width, height, frames=72):
     return r'''
-import json, os, re, subprocess, sys, tarfile, urllib.request
+import glob, json, os, re, subprocess, sys, tarfile, urllib.request
 
 THEME = %(theme)r
 WIDTH = %(width)d
@@ -176,7 +176,7 @@ def install_blender():
     return found or ""
 
 
-BLENDER_SCRIPT = r"""import bpy, math, random
+BLENDER_SCRIPT = r"""import bpy, glob, math, random
 from mathutils import Vector
 
 W, H, FRAMES = %(width)d, %(height)d, %(frames)d
@@ -347,12 +347,15 @@ def main():
         for line in (proc.stderr or "").splitlines()[-8:]:
             log("BLENDER_ERR " + line[:200])
 
-    for candidate in ("/kaggle/working/blender_3d.mp4",
-                      "/kaggle/working/blender_3d0001-0096.mp4"):
-        if os.path.isfile(candidate) and os.path.getsize(candidate) > 4096:
-            log("KAGGLE_3D_RENDERED bytes=%%d" %% os.path.getsize(candidate))
+    # Blender names movie output "<filepath><start>-<end>.mp4", so the frame
+    # range in the name changes whenever we tune the shot: glob, never hardcode.
+    made = sorted(glob.glob("/kaggle/working/blender_3d*.mp4"))
+    for candidate in made:
+        if os.path.getsize(candidate) > 4096:
+            log("KAGGLE_3D_RENDERED bytes=%%d file=%%s"
+                %% (os.path.getsize(candidate), os.path.basename(candidate)))
             return 0
-    log("KAGGLE_3D_RENDER_FAIL")
+    log("KAGGLE_3D_RENDER_FAIL files=%%s" %% repr(sorted(os.listdir("/kaggle/working"))[:12]))
     sys.exit(1)
 
 main()
@@ -425,17 +428,28 @@ def cleanup_stale(current_slug):
     return removed
 
 
-def kernel_log_tail(slug, lines=6):
-    """Last interesting kernel log lines; tells us where a render got stuck."""
-    p = sh(["kaggle", "kernels", "logs", slug], timeout=60)
+CLI_NOISE = ("outdated `kaggle`", "consider upgrading", "{current_version}",
+             "{latest_version_str}")
+
+
+def cli_noise(line):
+    return any(mark in line for mark in CLI_NOISE)
+
+
+def kernel_log_tail(slug, lines=10):
+    """Last real kernel log lines; tells us where a render got stuck or died."""
+    p = sh(["kaggle", "kernels", "logs", slug], timeout=90)
     if p.returncode != 0:
         return ""
     picked = [ln.strip() for ln in ((p.stdout or "") + (p.stderr or "")).splitlines()
-              if ln.strip() and ("RENDER_" in ln or "Fra:" in ln or "Error" in ln
-                                 or "error" in ln or "Saved" in ln)]
+              if ln.strip() and not cli_noise(ln)]
+    picked = [ln for ln in picked if ln not in ("stdout:", "stderr:", "---")]
     if KG_USER:
         picked = [ln.replace(KG_USER + "/", "***/") for ln in picked]
-    return " | ".join(picked[-lines:])[:300]
+    if not picked:
+        return ""
+    joined = " | ".join(picked[-lines:])
+    return joined[:900]
 
 
 def recent_states(limit=6):
@@ -533,7 +547,8 @@ def main():
         probe = sh(["kaggle", "kernels", "status", slug])
         text = probe.stdout + " " + probe.stderr
         low = text.lower()
-        last = text.strip().replace("\n", " ")[:200]
+        kept = [ln.strip() for ln in text.splitlines() if ln.strip() and not cli_noise(ln)]
+        last = " ".join(kept)[:260]
         if KG_USER:
             last = last.replace(KG_USER + "/", "***/")
         now = time.time()
@@ -562,8 +577,18 @@ def main():
         queue_state = recent_states()
         if queue_state:
             log("KAGGLE_3D_QUEUE %s" % queue_state)
+        if state == "ERROR":
+            files = sh(["kaggle", "kernels", "output", slug, "-p", OUTDIR], timeout=120)
+            found = []
+            for root, _dirs, names in os.walk(OUTDIR):
+                for name in names:
+                    found.append("%s(%d)" % (name, os.path.getsize(os.path.join(root, name))))
+            if found:
+                log("KAGGLE_3D_OUTPUT_FILES %s" % " ".join(found[:6])[:200])
+            if files.returncode != 0:
+                log("KAGGLE_3D_OUTPUT_WARN rc=%d" % files.returncode)
         sh(["kaggle", "kernels", "delete", slug, "--yes"], timeout=45)
-        return skip("%s:%s" % (state.lower(), last[:120]))
+        return skip("%s:%s" % (state.lower(), last[:180]))
 
     dest = ""
     for attempt in range(3):
