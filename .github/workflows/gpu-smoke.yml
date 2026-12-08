@@ -46,7 +46,7 @@ jobs:
           echo "::add-mask::${KAGGLE_KEY}"
 
       - name: Install GPU clients
-        run: python3 -m pip install -q --disable-pip-version-check kaggle six gradio_client huggingface_hub
+        run: python3 -m pip install -q --disable-pip-version-check "kaggle<2" six gradio_client huggingface_hub
 
       - name: Run GPU Smoke Test
         env:

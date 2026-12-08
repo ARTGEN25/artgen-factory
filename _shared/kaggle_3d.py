@@ -408,7 +408,14 @@ def main():
         if "no such option" in text or "unrecognized" in text:
             push = sh(["kaggle", "kernels", "push", "-p", KDIR], timeout=120)
     if push.returncode != 0:
-        return skip("push_failed:%s" % (push.stderr or push.stdout).replace("\n", " ")[:120])
+        err = (push.stderr or "") + "\n" + (push.stdout or "")
+        if KG_USER:
+            err = err.replace(KG_USER, "***")
+        lines = [line.strip() for line in err.splitlines() if line.strip()]
+        detail = " | ".join(lines[-3:])[:220]
+        if "authentication required" in err.lower() or "kaggle_api_token" in err.lower():
+            return skip("kaggle_auth_unavailable:%s" % detail[:140])
+        return skip("push_failed:%s" % detail)
 
     state = "TIMEOUT"
     last = ""

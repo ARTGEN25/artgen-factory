@@ -95,12 +95,37 @@ def load_scenes():
     return [s for s in (story.get("scenes") or []) if isinstance(s, dict)], fmt
 
 
-def flux_client():
+def client_kwargs():
+    """hf_token (gradio_client 1.x) vs token (2.x): pick what this build has."""
+    import inspect
     from gradio_client import Client
+
     kwargs = {"verbose": False}
+    params = inspect.signature(Client.__init__).parameters
     if HF_TOKEN:
-        kwargs["hf_token"] = HF_TOKEN
-    return Client(FLUX_SPACE, **kwargs)
+        if "hf_token" in params:
+            kwargs["hf_token"] = HF_TOKEN
+        elif "token" in params:
+            kwargs["token"] = HF_TOKEN
+    return kwargs
+
+
+def make_client(space):
+    import importlib.metadata as meta
+    from gradio_client import Client
+
+    kwargs = client_kwargs()
+    auth = "hf_token" if "hf_token" in kwargs else ("token" if "token" in kwargs else "anonymous")
+    try:
+        version = meta.version("gradio_client")
+    except Exception:
+        version = "?"
+    print("HF_CLIENT gradio_client=%s auth=%s space=%s" % (version, auth, space), flush=True)
+    try:
+        return Client(space, **kwargs)
+    except TypeError:
+        # Unknown kwarg in this gradio_client version: stay anonymous.
+        return Client(space, verbose=False)
 
 
 def make_image(client, prompt, width, height, dest):
@@ -127,14 +152,11 @@ def make_i2v(image_path, prompt, width, height, dest, seconds=3.5):
     """LTX image-to-video. Returns True only when ffprobe likes the clip."""
     from gradio_client import Client, handle_file
 
-    kwargs = {"verbose": False}
-    if HF_TOKEN:
-        kwargs["hf_token"] = HF_TOKEN
     # Round to the nearest multiple of 32 that the space accepts.
     w = max(256, (int(width) // 32) * 32)
     h = max(256, (int(height) // 32) * 32)
     try:
-        client = Client(LTX_SPACE, **kwargs)
+        client = make_client(LTX_SPACE)
         result = client.predict(
             prompt, NEGATIVE, handle_file(image_path), None,
             h, w, "image-to-video", float(seconds), 9,
@@ -167,7 +189,7 @@ def main():
     sizes = SIZES.get(fmt, SIZES["9:16"])
 
     try:
-        client = flux_client()
+        client = make_client(FLUX_SPACE)
     except Exception as exc:
         log("HF_VISUALS_SKIP reason=flux_init %s" % str(exc).replace("\n", " ")[:140])
         return 0
