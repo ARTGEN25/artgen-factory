@@ -53,6 +53,23 @@ STYLE = ("3D Pixar-style cinematic render, volumetric lighting, soft global "
 NEGATIVE = ("text, watermark, logo, caption, subtitles, letters, low quality, "
             "blurry, deformed, extra limbs, flat 2d, ugly")
 
+# FLUX.1-schnell runs a moderation pass before generation. Dramatic storyboard
+# wording ("shocked", "exploding") can trip it, so a blocked prompt is retried
+# with calm, unambiguous 3D space wording instead of shipping no visual at all.
+SAFE_PROMPTS = (
+    "3D Pixar-style cinematic render of glowing spheres and thin rings floating "
+    "in deep space, soft blue and violet volumetric light, calm atmosphere, no text",
+    "3D Pixar-style cinematic render of a small explorer figure in a glossy "
+    "spacesuit looking at a giant luminous orb, warm rim light, no text",
+    "3D Pixar-style cinematic render of luminous planets orbiting a bright glowing "
+    "core, fine particle dust, shallow depth of field, no text",
+)
+
+
+def is_blocked(exc):
+    text = str(exc).lower()
+    return "content filter" in text or "blocked" in text or "moderation" in text
+
 
 def log(msg):
     print(msg, flush=True)
@@ -128,12 +145,13 @@ def make_client(space):
         return Client(space, verbose=False)
 
 
-def make_image(client, prompt, width, height, dest):
-    """One FLUX call with a couple of retries; returns True on a valid PNG."""
+def make_image(client, prompt, width, height, dest, index=0):
+    """One FLUX call with retries; a moderated prompt falls back to safe art."""
+    current = prompt
     for attempt in range(1, 4):
         try:
             result = client.predict(
-                prompt, 42 + attempt, True, width, height, 4,
+                current, 42 + attempt, True, width, height, 4,
                 api_name="/infer",
             )
             path = result[0] if isinstance(result, (list, tuple)) else result
@@ -143,7 +161,12 @@ def make_image(client, prompt, width, height, dest):
             shutil.copyfile(path, dest)
             return True
         except Exception as exc:
-            warn("flux attempt %d failed: %s" % (attempt, str(exc).replace("\n", " ")[:160]))
+            detail = str(exc).replace("\n", " ")[:160]
+            warn("flux attempt %d failed: %s" % (attempt, detail))
+            if is_blocked(exc) and current == prompt:
+                current = SAFE_PROMPTS[index % len(SAFE_PROMPTS)]
+                print("HF_PROMPT_FALLBACK scene=%d safe=true" % index, flush=True)
+                continue
             time.sleep(3 * attempt)
     return False
 
@@ -210,7 +233,7 @@ def main():
         full_prompt = "%s. %s" % (prompt, STYLE)
 
         png = os.path.join(OUT_DIR, "hf_scene_%d.png" % index)
-        if not make_image(client, full_prompt, width, height, png):
+        if not make_image(client, full_prompt, width, height, png, index):
             log("HF_IMAGE_FAIL scene=%d" % index)
             continue
         images += 1

@@ -577,7 +577,7 @@ done
 
 log "hf=$(grep -aE 'HF_FLUX_IMAGES=|HF_I2V_CLIPS=|HF_VISUALS_SKIP' /tmp/hf_visuals.log | tail -n 2 | tr '\n' ' ')"
 log "kaggle=$(grep -aE 'KAGGLE_3D=|KAGGLE_3D_SKIP' /tmp/kaggle_3d.log | tail -n 1)"
-grep -aE "HF_CLIENT|HF_FLUX_IMAGE |HF_I2V_CLIP |HF_IMAGE_FAIL|HF_I2V_SKIP|HF_WARN|HF_VISUALS_SKIP" /tmp/hf_visuals.log | tail -n 10 || true
+grep -aE "HF_CLIENT|HF_FLUX_IMAGE |HF_I2V_CLIP |HF_IMAGE_FAIL|HF_I2V_SKIP|HF_PROMPT_FALLBACK|HF_WARN|HF_VISUALS_SKIP" /tmp/hf_visuals.log | tail -n 10 || true
 grep -aE "BLENDER_|KAGGLE_3D" /tmp/kaggle_3d.log | tail -n 4 || true
 
 # ---------------------------------------------------------------------------
