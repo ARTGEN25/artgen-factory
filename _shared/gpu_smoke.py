@@ -242,24 +242,27 @@ def kaggle_diag(slug):
 
 
 def cleanup_stale(current_id):
-    """Delete older smoke kernels so a stuck QUEUED one cannot hold a slot."""
-    p = sh(["kaggle", "kernels", "list", "-m", "--page-size", "50"], timeout=60)
+    """Delete leftover QUEUED artgen kernels so they cannot hold a GPU slot.
+
+    A kernel stuck in QUEUED for hours blocks every later push on the account,
+    which is exactly what made the smoke look broken. Running work is untouched.
+    """
+    import csv
+    import io
+
+    p = sh(["kaggle", "kernels", "list", "-m", "--page-size", "50", "-v"], timeout=60)
     if p.returncode != 0:
         return
-    removed = 0
-    for line in p.stdout.splitlines():
-        parts = line.split()
-        if not parts:
+    for row in csv.DictReader(io.StringIO(p.stdout)):
+        ref = str(row.get("ref") or row.get("Ref") or "")
+        status = " ".join(str(v) for k, v in row.items() if k and "status" in k.lower())
+        if not ref or ref == current_id or "artgen" not in ref:
             continue
-        ref = parts[0]
-        if "artgen-gpu-smoke" not in ref or ref == current_id:
+        if "queued" not in status.lower():
             continue
         d = sh(["kaggle", "kernels", "delete", ref, "--yes"], timeout=45)
         if d.returncode == 0:
-            removed += 1
-            print("KAGGLE_STALE_DELETED=" + ref)
-        if removed >= 10:
-            break
+            print("KAGGLE_STALE_DELETED=" + ref.split("/")[-1][:46])
 
 
 def gpu_probe_ok(flat):

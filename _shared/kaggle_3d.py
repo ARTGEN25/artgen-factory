@@ -378,26 +378,89 @@ def write_kernel(theme, width, height):
     return slug
 
 
-def recent_states(limit=8):
-    """Best-effort view of our recent kernels; explains long QUEUED waits."""
-    p = sh(["kaggle", "kernels", "list", "-m", "--page-size", "20"], timeout=60)
-    if p.returncode != 0:
-        return ""
-    rows = []
-    for line in p.stdout.splitlines():
-        parts = line.split()
-        if not parts or len(parts) < 2:
+def kernel_rows():
+    """CSV rows for our own kernels (empty list when the CLI cannot answer)."""
+    import csv
+    import io
+
+    p = sh(["kaggle", "kernels", "list", "-m", "--page-size", "40", "-v"], timeout=60)
+    if p.returncode != 0 or not p.stdout.strip():
+        return []
+    try:
+        reader = csv.DictReader(io.StringIO(p.stdout))
+        return [row for row in reader if row]
+    except Exception:
+        return []
+
+
+def cleanup_stale(current_slug):
+    """Delete leftover QUEUED artgen kernels.
+
+    Kaggle keeps a stuck kernel in QUEUED for hours and every later push then
+    waits behind it, so a dead smoke/3d kernel from an earlier run can block the
+    whole account. Only QUEUED siblings are removed: running work is untouched.
+    """
+    removed = 0
+    for row in kernel_rows():
+        ref = str(row.get("ref") or row.get("Ref") or "")
+        status = " ".join(str(v) for k, v in row.items() if k and "status" in k.lower())
+        if not ref or ref == current_slug or "artgen" not in ref:
             continue
-        ref = parts[0]
-        if "artgen" not in ref:
+        if "queued" not in status.lower():
             continue
-        state = " ".join(parts[1:])[:28]
-        if KG_USER:
-            ref = ref.replace(KG_USER + "/", "")
-        rows.append("%s=%s" % (ref[:46], state))
-        if len(rows) >= limit:
+        d = sh(["kaggle", "kernels", "delete", ref, "--yes"], timeout=45)
+        if d.returncode == 0:
+            removed += 1
+            name = ref.split("/")[-1]
+            log("KAGGLE_3D_STALE_DELETED %s" % name[:46])
+        if removed >= 6:
             break
-    return " ".join(rows)[:400]
+    return removed
+
+
+def recent_states(limit=6):
+    """Best-effort view of our recent kernels; explains long QUEUED waits.
+
+    Kaggle 1.x has no per-kernel status in the table output, so ask for CSV and
+    pick the interesting columns by name instead of by position.
+    """
+    import csv
+    import io
+
+    p = sh(["kaggle", "kernels", "list", "-m", "--page-size", "20", "-v"], timeout=60)
+    if p.returncode != 0 or not p.stdout.strip():
+        return ""
+    try:
+        reader = csv.DictReader(io.StringIO(p.stdout))
+        fields = {name.lower(): name for name in (reader.fieldnames or [])}
+        def col(*keys):
+            for key in keys:
+                for low, real in fields.items():
+                    if key in low:
+                        return real
+            return None
+        ref_col = col("ref")
+        status_col = col("status")
+        last_col = col("lastrun", "last_run")
+        if not ref_col:
+            return ""
+        rows, queued = [], 0
+        for row in reader:
+            ref = str(row.get(ref_col) or "")
+            if "artgen" not in ref:
+                continue
+            if KG_USER and ref.startswith(KG_USER + "/"):
+                ref = ref[len(KG_USER) + 1:]
+            status = str(row.get(status_col) or "").strip() if status_col else ""
+            if "queued" in status.lower():
+                queued += 1
+            stamp = str(row.get(last_col) or "").strip()[:16] if last_col else ""
+            rows.append("%s[%s%s]" % (ref[:38], status[:18], (" " + stamp) if stamp else ""))
+            if len(rows) >= limit:
+                break
+        return "queued=%d %s" % (queued, " ".join(rows))[:400]
+    except Exception as exc:
+        return "parse_warn=%s" % str(exc)[:80]
 
 
 def kaggle_setup():
@@ -422,6 +485,10 @@ def main():
 
     kaggle_setup()
     slug = write_kernel(theme, width, height)
+    try:
+        cleanup_stale(slug)
+    except Exception as exc:  # noqa: BLE001 - cleanup is best effort
+        log("KAGGLE_3D_CLEANUP_WARN %s" % str(exc)[:100])
 
     started = time.time()
     push = sh(["kaggle", "kernels", "push", "-p", KDIR, "--accelerator", ACCEL], timeout=120)
@@ -447,7 +514,7 @@ def main():
         low = text.lower()
         last = text.strip().replace("\n", " ")[:200]
         if KG_USER:
-            last = last.replace(KG_USER, "***")
+            last = last.replace(KG_USER + "/", "***/")
         if "complete" in low:
             state = "COMPLETE"
             break
