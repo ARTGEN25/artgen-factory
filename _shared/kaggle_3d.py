@@ -25,7 +25,7 @@ KG_KEY = os.environ.get("KAGGLE_KEY", "").strip()
 
 ACCEL = "NvidiaTeslaT4"
 QUEUE_WAIT = 240            # free T4 queue cap: never block the build on QUEUED
-RUN_WAIT = 600              # once RUNNING, Blender needs room to install+render
+RUN_WAIT = 780              # once RUNNING, Blender installs + renders 72 frames
 CALL_TIMEOUT = 45           # one hung CLI call may not eat the whole budget
 POLL_SECONDS = 15
 
@@ -121,7 +121,7 @@ def pick_scene():
 # Kaggle kernel payload. Blender is installed inside the kernel; nothing here
 # runs on the GitHub runner.
 # ---------------------------------------------------------------------------
-def kernel_script(theme, width, height, frames=96):
+def kernel_script(theme, width, height, frames=72):
     return r'''
 import json, os, re, subprocess, sys, tarfile, urllib.request
 
@@ -191,9 +191,13 @@ prefs.get_devices()
 for dev in prefs.devices:
     dev.use = dev.type == "CUDA"
 scene.cycles.device = "GPU"
-scene.cycles.samples = 20
+scene.cycles.samples = 12
 scene.cycles.use_denoising = True
-scene.cycles.max_bounces = 4
+scene.cycles.use_adaptive_sampling = True
+scene.cycles.adaptive_threshold = 0.05
+scene.cycles.max_bounces = 2
+# Reuse the BVH between frames: the scene is static, only the camera moves.
+scene.render.use_persistent_data = True
 scene.render.resolution_x = W
 scene.render.resolution_y = H
 scene.render.resolution_percentage = 100
@@ -317,7 +321,9 @@ for fobj in (rig, cam):
         for kp in fc.keyframe_points:
             kp.interpolation = "BEZIER"
 
+print("RENDER_START frames=%%d samples=%%d" %% (FRAMES, scene.cycles.samples), flush=True)
 bpy.ops.render.render(animation=True)
+print("RENDER_DONE", flush=True)
 """
 
 
@@ -417,6 +423,19 @@ def cleanup_stale(current_slug):
         if removed >= 6:
             break
     return removed
+
+
+def kernel_log_tail(slug, lines=6):
+    """Last interesting kernel log lines; tells us where a render got stuck."""
+    p = sh(["kaggle", "kernels", "logs", slug], timeout=60)
+    if p.returncode != 0:
+        return ""
+    picked = [ln.strip() for ln in ((p.stdout or "") + (p.stderr or "")).splitlines()
+              if ln.strip() and ("RENDER_" in ln or "Fra:" in ln or "Error" in ln
+                                 or "error" in ln or "Saved" in ln)]
+    if KG_USER:
+        picked = [ln.replace(KG_USER + "/", "***/") for ln in picked]
+    return " | ".join(picked[-lines:])[:300]
 
 
 def recent_states(limit=6):
@@ -537,6 +556,9 @@ def main():
         time.sleep(POLL_SECONDS)
 
     if state != "COMPLETE":
+        tail = kernel_log_tail(slug)
+        if tail:
+            log("KAGGLE_3D_LOGTAIL %s" % tail)
         queue_state = recent_states()
         if queue_state:
             log("KAGGLE_3D_QUEUE %s" % queue_state)
