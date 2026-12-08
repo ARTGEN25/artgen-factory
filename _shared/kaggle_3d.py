@@ -320,6 +320,28 @@ bpy.ops.render.render(animation=True)
 """
 
 
+def recent_states(limit=8):
+    """Best-effort view of our recent kernels; explains long QUEUED waits."""
+    p = sh(["kaggle", "kernels", "list", "-m", "--page-size", "20"], timeout=60)
+    if p.returncode != 0:
+        return ""
+    rows = []
+    for line in p.stdout.splitlines():
+        parts = line.split()
+        if not parts or len(parts) < 2:
+            continue
+        ref = parts[0]
+        if "artgen" not in ref:
+            continue
+        state = " ".join(parts[1:])[:28]
+        if KG_USER:
+            ref = ref.replace(KG_USER + "/", "")
+        rows.append("%s=%s" % (ref[:46], state))
+        if len(rows) >= limit:
+            break
+    return " ".join(rows)[:400]
+
+
 def main():
     blender = install_blender()
     if not blender:
@@ -435,6 +457,9 @@ def main():
         time.sleep(POLL_SECONDS)
 
     if state != "COMPLETE":
+        queue_state = recent_states()
+        if queue_state:
+            log("KAGGLE_3D_QUEUE %s" % queue_state)
         sh(["kaggle", "kernels", "delete", slug, "--yes"], timeout=45)
         return skip("%s:%s" % (state.lower(), last[:120]))
 
