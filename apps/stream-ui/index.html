@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Chrome Stream</title>
+<style>
+  :root {
+    --bg: #0b0d12;
+    --panel: #141924;
+    --line: #232b3a;
+    --text: #e8edf7;
+    --dim: #8b97ad;
+    --accent: #4da3ff;
+    --ok: #3ddc84;
+    --warn: #ffb020;
+    --bad: #ff5c5c;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 14px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    overflow: hidden;
+  }
+  #app { display: flex; flex-direction: column; height: 100%; }
+
+  /* ---- top bar ---- */
+  header {
+    display: flex; align-items: center; gap: 10px;
+    padding: 8px 12px; background: var(--panel);
+    border-bottom: 1px solid var(--line); flex: 0 0 auto;
+  }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--bad); flex: 0 0 auto; }
+  .dot.on { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+  #meta { min-width: 0; flex: 1 1 auto; }
+  #title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #url { color: var(--dim); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #badge {
+    font-size: 11px; font-weight: 700; letter-spacing: .06em;
+    padding: 5px 10px; border-radius: 999px; background: #1d2534; color: var(--dim);
+    flex: 0 0 auto;
+  }
+  #badge.AI_RUNNING { background: rgba(77,163,255,.16); color: var(--accent); }
+  #badge.COUNTDOWN { background: rgba(255,176,32,.16); color: var(--warn); }
+  #badge.DONE { background: rgba(61,220,132,.16); color: var(--ok); }
+  #badge.TAKEOVER { background: rgba(255,92,92,.16); color: var(--bad); }
+
+  /* ---- stage ---- */
+  #stage {
+    position: relative; flex: 1 1 auto; display: flex;
+    align-items: center; justify-content: center; background: #05070b;
+    overflow: hidden;
+  }
+  #screen {
+    max-width: 100%; max-height: 100%; width: auto; height: auto;
+    display: block; cursor: crosshair; outline: none;
+    image-rendering: -webkit-optimize-contrast;
+  }
+  #hint {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    color: var(--dim); font-size: 15px; text-align: center; padding: 24px;
+    pointer-events: none; transition: opacity .3s;
+  }
+  #hint.gone { opacity: 0; }
+
+  /* ---- bottom bar ---- */
+  footer {
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+    padding: 8px 12px; background: var(--panel); border-top: 1px solid var(--line);
+    flex: 0 0 auto;
+  }
+  button {
+    font: inherit; font-size: 13px; color: var(--text); background: #1d2534;
+    border: 1px solid var(--line); border-radius: 8px; padding: 7px 11px;
+    cursor: pointer; white-space: nowrap;
+  }
+  button:hover { background: #263042; }
+  button:active { transform: translateY(1px); }
+  button.primary { background: rgba(77,163,255,.18); border-color: rgba(77,163,255,.5); color: #cfe6ff; }
+  button.danger { background: rgba(255,92,92,.14); border-color: rgba(255,92,92,.4); color: #ffc9c9; }
+  #nav {
+    flex: 1 1 220px; min-width: 140px; font: inherit; color: var(--text);
+    background: #0f1420; border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px;
+  }
+  #nav:focus { outline: none; border-color: var(--accent); }
+  .spacer { flex: 1 1 auto; }
+  @media (max-width: 640px) {
+    #title { font-size: 13px; }
+    footer { gap: 6px; }
+    button { padding: 7px 9px; font-size: 12px; }
+  }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <span id="dot" class="dot"></span>
+    <div id="meta">
+      <div id="title">Chrome stream</div>
+      <div id="url">connecting…</div>
+    </div>
+    <span id="badge">IDLE</span>
+  </header>
+
+  <div id="stage">
+    <img id="screen" alt="live browser" tabindex="0">
+    <div id="hint">Waiting for the first frame…</div>
+  </div>
+
+  <footer>
+    <button id="back" title="Back">←</button>
+    <button id="fwd" title="Forward">→</button>
+    <button id="reload" title="Reload">⟳</button>
+    <input id="nav" placeholder="Open URL…" autocomplete="off" spellcheck="false">
+    <button id="go">Go</button>
+    <span class="spacer"></span>
+    <button id="kb" title="Toggle keyboard input">⌨</button>
+    <button id="mobile" title="Toggle mobile viewport">📱</button>
+    <button id="ai" class="primary" title="Hand control to the agent">Let AI take over</button>
+    <button id="resume" title="Take control back from the agent">Resume me</button>
+    <button id="save" title="Save cookies/profile now">Save</button>
+    <button id="stop" class="danger" title="End the live session">Stop</button>
+  </footer>
+</div>
+<script src="./stream.js"></script>
+</body>
+</html>
