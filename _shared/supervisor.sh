@@ -31,6 +31,7 @@ MAX_RETRIES=5
 DIAG="/tmp/artgen_diag.json"
 STOP="/tmp/artgen_stop_requested"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+START_URL="${BROWSER_START_URL:-https://www.google.com/}"
 
 case "$MODE" in
   dev|browser) ;;
@@ -311,7 +312,7 @@ restart_chrome() {
     --no-first-run --no-default-browser-check \
     --password-store=basic \
     --window-size=1280,800 --window-position=0,0 \
-    about:blank >>/tmp/chrome.log 2>&1 &
+    "$START_URL" >>/tmp/chrome.log 2>&1 &
   local ok=0
   for _ in $(seq 1 40); do
     if curl -fsS --max-time 2 "http://127.0.0.1:9222/json/version" >/dev/null 2>&1; then ok=1; break; fi

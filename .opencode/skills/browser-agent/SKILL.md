@@ -16,6 +16,8 @@ link) and can act in it. The UI badge mirrors `/tmp/ai_state.txt`
   `http://127.0.0.1:9222`. **Never** launch another browser, download browsers,
   or start a second Playwright instance.
 - Display is `:99`, window is 1280x800. What you do is visible to the human.
+- The session starts on `https://www.google.com/` (override with
+  `BROWSER_START_URL`), so the first snapshot may show the Google home page.
 - Start by taking a snapshot so you know what is on screen.
 - Prefer `browser_snapshot` (accessible text) over screenshots.
 - After each action, verify with a snapshot before moving on.

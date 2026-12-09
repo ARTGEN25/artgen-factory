@@ -41,6 +41,7 @@ jobs:
       TASK_ID: ${{ inputs.task_id }}
       PROMPT: ${{ inputs.prompt }}
       PROFILE_INPUT: ${{ inputs.profile_name }}
+      BROWSER_START_URL: ${{ vars.BROWSER_START_URL || 'https://www.google.com/' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7

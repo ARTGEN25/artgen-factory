@@ -18,6 +18,9 @@ DISPLAY_NUM=":99"
 CDP_PORT=9222
 STREAM_PORT=6080
 STREAM_TOKEN_FILE=/tmp/stream.token
+# First page the human sees when the one-tap UI opens. Override with
+# BROWSER_START_URL if a task needs a different starting point.
+START_URL="${BROWSER_START_URL:-https://www.google.com/}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -124,6 +127,7 @@ fi
 # 4. Chrome with CDP, on the visible display
 # --------------------------------------------------------------------------
 say "BOOT_STAGE: chrome"
+say "START_URL: ${START_URL}"
 "$CHROME" \
   --user-data-dir=/tmp/chrome-profile \
   --remote-debugging-port="$CDP_PORT" \
@@ -136,7 +140,7 @@ say "BOOT_STAGE: chrome"
   --password-store=basic \
   --window-size=1280,800 \
   --window-position=0,0 \
-  about:blank \
+  "$START_URL" \
   >/tmp/chrome.log 2>&1 &
 
 CDP_OK=0
