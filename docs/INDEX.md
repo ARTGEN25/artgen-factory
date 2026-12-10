@@ -15,3 +15,10 @@ Read this file first, then open only the matching file.
 - `../_shared/video_template/src/MainVideo.tsx` — Remotion composition; scenes accept `media: {type, src}` for real footage/stills behind the text.
 - `../.opencode/skills/video-studio/SKILL.md` — editor rules: script, voice, storyboard, real footage, render and QA.
 - `../.github/workflows/video-studio.yml` — topic → narrated MP4; prefetches `video_assets/<raw_folder>` into `public/assets/` before the agent runs.
+- `../.opencode/skills/frontend-3d-design/SKILL.md` — realistic Three.js/R3F craft: PBR, 3-light setup, OrbitControls, anti-slop layout, WebGL fallback.
+- `../.opencode/skills/fullstack-backend/SKILL.md` — Node/Express/FastAPI/Next + SQLite: layout, `/health`, validation, migrations, tests.
+- `../.opencode/skills/bots-automation/SKILL.md` — CLI/scraper/bot craft: retry+backoff, structured logs, idempotent side effects, checkpoints.
+- `../.opencode/skills/qa-verifier/SKILL.md` — mandatory gate: build/typecheck, unit tests, live server, Playwright desktop+mobile, bounded fix loop.
+- `../_shared/senior_agent.sh` — 3-stage agent (`web_3d|fullstack|bot`): SPEC.md → implement → install/build/serve/Playwright with 2 repairs; packs `/tmp/<project>.tar.gz`.
+- `../_shared/qa_verify.py` — Playwright gate: HTTP<400, 0 console.error, 0 pageerror, text>40, optional WebGL canvas; writes `qa_{desktop,mobile}.png` + `qa_report.json`.
+- `../.github/workflows/product-build.yml` — `PRODUCT_BUILD`: 30 min, Node 22 + Python + Chromium, uploads archive to `web_builds` and QA to `qa_reports`, then `REGISTER_PROJECT` + `TASK_RESULT`.

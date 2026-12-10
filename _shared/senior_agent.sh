@@ -1,0 +1,485 @@
+#!/usr/bin/env bash
+# _shared/senior_agent.sh — three-stage senior engineering agent.
+#
+#   Stage 1 Architect : writes SPEC.md (stack, tree, start command, port, plan)
+#   Stage 2 Builder   : implements every file inside WORK_DIR
+#   Stage 3 QA        : build -> serve -> Playwright (desktop + mobile) -> repair
+#
+# Inputs (env):
+#   PROJECT_NAME  required, [A-Za-z0-9_-]
+#   TASK_TYPE     web_3d | fullstack | bot   (default web_3d)
+#   PROMPT        required, the product brief
+#   WORK_DIR      default /tmp/product_work/$PROJECT_NAME
+#   MODEL         default opencode/deepseek-v4.1-flash-free
+#   PORT          default 3000
+#
+# Outputs:
+#   $WORK_DIR/SPEC.md, source tree, qa artifacts, STATUS (VERIFIED|FAILED)
+#   /tmp/${PROJECT_NAME}.tar.gz  (clean source archive, no node_modules/.env/dist)
+#
+# Exit: 0 only when Stage 3 passed.
+
+set -uo pipefail
+
+PROJECT_NAME="${PROJECT_NAME:-}"
+TASK_TYPE="${TASK_TYPE:-web_3d}"
+PROMPT="${PROMPT:-}"
+PORT="${PORT:-3000}"
+MODEL="${MODEL:-opencode/deepseek-v4.1-flash-free}"
+STAGE_TIMEOUT="${STAGE_TIMEOUT:-900}"
+
+if [ -z "$PROJECT_NAME" ] || [ -z "$PROMPT" ]; then
+  echo "SENIOR_AGENT_ERROR: PROJECT_NAME and PROMPT are required" >&2
+  exit 2
+fi
+if ! printf '%s' "$PROJECT_NAME" | grep -Eq '^[A-Za-z0-9_-]{1,64}$'; then
+  echo "SENIOR_AGENT_ERROR: PROJECT_NAME must be 1-64 chars [A-Za-z0-9_-]" >&2
+  exit 2
+fi
+
+WORK_DIR="${WORK_DIR:-/tmp/product_work/$PROJECT_NAME}"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SKILLS_DIR="$REPO_ROOT/.opencode/skills"
+OPENCODE_BIN="${HOME}/.opencode/bin/opencode"
+BUILD_LOG="$WORK_DIR/build.log"
+SERVER_LOG="$WORK_DIR/server.log"
+
+mkdir -p "$WORK_DIR"
+: > "$BUILD_LOG"
+: > "$SERVER_LOG"
+
+log() { printf '[senior] %s\n' "$*" | tee -a "$BUILD_LOG"; }
+hr()  { log "------------------------------------------------------------"; }
+
+# ---------------------------------------------------------------- skill load
+case "$TASK_TYPE" in
+  web_3d)    SKILL_NAME="frontend-3d-design"; EXPECT_CANVAS=1 ;;
+  fullstack) SKILL_NAME="fullstack-backend";  EXPECT_CANVAS=0 ;;
+  bot)       SKILL_NAME="bots-automation";    EXPECT_CANVAS=0 ;;
+  *) echo "SENIOR_AGENT_ERROR: task_type must be web_3d | fullstack | bot" >&2; exit 2 ;;
+esac
+
+SKILL_FILE="$SKILLS_DIR/$SKILL_NAME/SKILL.md"
+QA_FILE="$SKILLS_DIR/qa-verifier/SKILL.md"
+for f in "$SKILL_FILE" "$QA_FILE"; do
+  [ -f "$f" ] || { echo "SENIOR_AGENT_ERROR: missing skill $f" >&2; exit 2; }
+done
+
+SKILL_TEXT="$(cat "$SKILL_FILE")"
+QA_TEXT="$(cat "$QA_FILE")"
+
+# --------------------------------------------------------------- opencode
+ensure_opencode() {
+  [ -x "$OPENCODE_BIN" ] && return 0
+  local attempt
+  for attempt in 1 2 3; do
+    log "installing opencode (attempt $attempt/3)"
+    if curl -fsSL https://opencode.ai/v2/install | bash; then
+      [ -x "$OPENCODE_BIN" ] && return 0
+    fi
+    sleep $((attempt * 5))
+  done
+  return 1
+}
+
+if ! ensure_opencode; then
+  echo "SENIOR_AGENT_ERROR: opencode install failed" >&2
+  echo "FAILED" > "$WORK_DIR/STATUS"
+  exit 1
+fi
+
+[ -d "$WORK_DIR/.git" ] || (cd "$WORK_DIR" && git init -q 2>/dev/null || true)
+
+# run_agent <prompt-file> <stage-label>
+run_agent() {
+  local prompt_file="$1" label="$2" rc
+  hr
+  log "STAGE: $label (model=$MODEL, timeout=${STAGE_TIMEOUT}s)"
+  ( cd "$WORK_DIR" && timeout "$STAGE_TIMEOUT" "$OPENCODE_BIN" run --auto \
+      --model "$MODEL" "$(cat "$prompt_file")" ) 2>&1 | tee -a "$BUILD_LOG"
+  rc=${PIPESTATUS[0]}
+  log "stage '$label' exit=$rc"
+  return "$rc"
+}
+
+# --------------------------------------------------------------- Stage 1
+write_stage1_prompt() {
+  cat > "$WORK_DIR/.prompt_stage1.txt" <<EOF
+You are the ARCHITECT in a three-stage senior engineering pipeline.
+
+PRODUCT BRIEF:
+$PROMPT
+
+TASK TYPE: $TASK_TYPE
+
+=== SKILL: $SKILL_NAME ===
+$SKILL_TEXT
+
+=== SKILL: qa-verifier ===
+$QA_TEXT
+
+YOUR ONLY JOB RIGHT NOW: write a short, concrete SPEC.md in the current
+directory (the project root). Do not create source files yet.
+
+SPEC.md must contain exactly these sections:
+1. Overview — one paragraph, what the product is and who uses it.
+2. Stack — exact packages/versions strategy (must install offline from
+   npm/pip registries; no CDN <script> tags).
+3. File tree — every file you will create, with one-line purpose.
+4. Start command — the exact command that serves the app, and the port
+   ($PORT), bound to 127.0.0.1.
+5. Verification plan — build command, test command, and what the Playwright
+   desktop+mobile checks must prove.
+6. Risks — the two most likely failure modes and how the plan avoids them.
+
+Keep SPEC.md under 120 lines. Write it, then stop.
+EOF
+}
+
+write_stage2_prompt() {
+  cat > "$WORK_DIR/.prompt_stage2.txt" <<EOF
+You are the BUILDER in a three-stage senior engineering pipeline. The
+ARCHITECT has written SPEC.md in this directory; read it first.
+
+PRODUCT BRIEF:
+$PROMPT
+
+TASK TYPE: $TASK_TYPE
+
+=== SKILL: $SKILL_NAME ===
+$SKILL_TEXT
+
+=== SKILL: qa-verifier ===
+$QA_TEXT
+
+YOUR JOB: implement the complete product in the current directory, matching
+SPEC.md. Requirements:
+
+- Create every file listed in SPEC.md. Real, working code — no placeholders,
+  no TODOs, no "coming soon" panels.
+- Dependencies must come from package.json / requirements.txt only. Never use
+  a CDN <script> or a remote font stylesheet; the runner may be offline for
+  third-party hosts.
+- The app must serve on 127.0.0.1:$PORT with the start command from SPEC.md.
+- Do NOT run a long-lived server yourself; do not run "npm run dev" and wait.
+  You may run installs and one-off build/typecheck commands.
+- Do not delete or edit SPEC.md.
+
+When finished, stop. Stage 3 will install, build, serve and verify your work.
+EOF
+}
+
+write_repair_prompt() {
+  local failures="$1"
+  cat > "$WORK_DIR/.prompt_repair.txt" <<EOF
+You are the BUILDER in repair mode. Stage 3 QA failed on this project.
+
+TASK TYPE: $TASK_TYPE
+
+=== SKILL: $SKILL_NAME ===
+$SKILL_TEXT
+
+=== SKILL: qa-verifier ===
+$QA_TEXT
+
+EXACT FAILURE OUTPUT (build / server / Playwright):
+$failures
+
+YOUR JOB: fix the root cause in the current directory, then stop.
+Rules:
+- Change the minimum necessary. Do not rewrite the app from scratch.
+- Never satisfy a check by hiding errors, deleting the canvas, removing text,
+  or replacing the app with a placeholder page.
+- Keep the start command and port from SPEC.md working.
+- You may run installs, builds and one-off checks. Do not leave a server
+  running.
+EOF
+}
+
+hr
+log "PROJECT=$PROJECT_NAME TYPE=$TASK_TYPE WORK_DIR=$WORK_DIR SKILL=$SKILL_NAME"
+
+# --------------------------------------------------------------- Stage 1
+SPEC_OK=0
+for attempt in 1 2; do
+  write_stage1_prompt
+  run_agent "$WORK_DIR/.prompt_stage1.txt" "architect (attempt $attempt)"
+  if [ -s "$WORK_DIR/SPEC.md" ] && [ "$(wc -c < "$WORK_DIR/SPEC.md")" -gt 200 ]; then
+    SPEC_OK=1
+    break
+  fi
+  log "SPEC.md missing or too short; retrying architect"
+done
+if [ "$SPEC_OK" -ne 1 ]; then
+  log "ARCHITECT FAILED: no usable SPEC.md"
+  echo "FAILED" > "$WORK_DIR/STATUS"
+  exit 1
+fi
+log "SPEC.md ok ($(wc -c < "$WORK_DIR/SPEC.md") bytes)"
+
+# --------------------------------------------------------------- Stage 2
+write_stage2_prompt
+run_agent "$WORK_DIR/.prompt_stage2.txt" "builder"
+
+# --------------------------------------------------------- Stage 3 helpers
+server_pid=""
+
+stop_server() {
+  [ -n "$server_pid" ] || return 0
+  kill -TERM "-$server_pid" 2>/dev/null || kill -TERM "$server_pid" 2>/dev/null || true
+  sleep 2
+  kill -KILL "-$server_pid" 2>/dev/null || kill -KILL "$server_pid" 2>/dev/null || true
+  # Vite/esbuild children can outlive the group on some runners.
+  pkill -f "vite.*--port $PORT" 2>/dev/null || true
+  server_pid=""
+}
+trap 'stop_server' EXIT
+
+http_code() {
+  curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://127.0.0.1:$PORT$1" 2>/dev/null || true
+}
+
+wait_http() {
+  local i code
+  for i in $(seq 1 45); do
+    code="$(http_code /)"
+    [ "$code" = "200" ] && return 0
+    code="$(http_code /health)"
+    [ "$code" = "200" ] && return 0
+    sleep 1
+  done
+  return 1
+}
+
+start_candidate() {
+  local cmd="$1"
+  stop_server
+  (
+    cd "$WORK_DIR" || exit 1
+    setsid bash -c "$cmd" >"$SERVER_LOG" 2>&1 &
+    echo $! > "$WORK_DIR/.server.pid"
+  )
+  server_pid="$(cat "$WORK_DIR/.server.pid" 2>/dev/null || true)"
+  [ -n "$server_pid" ] || return 1
+  wait_http
+}
+
+install_and_build() {
+  local rc=0
+  hr
+  if [ -f "$WORK_DIR/package.json" ]; then
+    log "npm install"
+    ( cd "$WORK_DIR" && npm install --no-audit --no-fund ) 2>&1 | tee -a "$BUILD_LOG"
+    rc=${PIPESTATUS[0]}
+    [ "$rc" -eq 0 ] || { log "npm install failed ($rc)"; return 1; }
+
+    if node -e "const p=require('$WORK_DIR/package.json');process.exit(p.scripts&&p.scripts.build?0:1)" 2>/dev/null; then
+      log "npm run build"
+      ( cd "$WORK_DIR" && npm run build ) 2>&1 | tee -a "$BUILD_LOG"
+      rc=${PIPESTATUS[0]}
+      [ "$rc" -eq 0 ] || { log "npm run build failed ($rc)"; return 1; }
+    else
+      log "no build script; skipping npm run build"
+    fi
+
+    if [ -f "$WORK_DIR/tsconfig.json" ]; then
+      log "tsc --noEmit"
+      ( cd "$WORK_DIR" && npx --no-install tsc --noEmit ) 2>&1 | tee -a "$BUILD_LOG"
+      rc=${PIPESTATUS[0]}
+      [ "$rc" -eq 0 ] || { log "tsc failed ($rc)"; return 1; }
+    fi
+  elif [ -f "$WORK_DIR/requirements.txt" ]; then
+    log "pip install -r requirements.txt"
+    ( cd "$WORK_DIR" && python3 -m pip install --quiet -r requirements.txt ) 2>&1 | tee -a "$BUILD_LOG"
+    rc=${PIPESTATUS[0]}
+    [ "$rc" -eq 0 ] || { log "pip install failed ($rc)"; return 1; }
+  fi
+
+  if ls "$WORK_DIR"/*.py >/dev/null 2>&1 || [ -d "$WORK_DIR/app" ] || [ -d "$WORK_DIR/src" ]; then
+    log "python compileall"
+    ( cd "$WORK_DIR" && python3 -m compileall -q . ) 2>&1 | tee -a "$BUILD_LOG"
+    rc=${PIPESTATUS[0]}
+    [ "$rc" -eq 0 ] || { log "compileall failed ($rc)"; return 1; }
+  fi
+
+  if [ -d "$WORK_DIR/tests" ] && { [ -f "$WORK_DIR/requirements.txt" ] || [ -f "$WORK_DIR/pyproject.toml" ]; }; then
+    log "pytest"
+    ( cd "$WORK_DIR" && python3 -m pytest -q 2>&1 | tail -40 ) | tee -a "$BUILD_LOG"
+    rc=${PIPESTATUS[0]}
+    [ "$rc" -eq 0 ] || { log "pytest failed ($rc)"; return 1; }
+  fi
+  [ "$rc" -eq 0 ] || return 1
+  log "static gate ok"
+  return 0
+}
+
+serve_and_verify() {
+  local cmd
+
+  if [ "$TASK_TYPE" = "bot" ]; then
+    hr
+    log "bot: no server/Playwright; validating the CLI"
+    local entry=""
+    for cand in cli.py main.py bot.py tool/__main__.py; do
+      [ -f "$WORK_DIR/$cand" ] && { entry="$cand"; break; }
+    done
+    if [ -z "$entry" ]; then
+      log "no python entrypoint found for bot"
+      return 1
+    fi
+    ( cd "$WORK_DIR" && timeout 60 python3 "$entry" --help ) 2>&1 | tee -a "$BUILD_LOG"
+    [ "${PIPESTATUS[0]}" -eq 0 ] || { log "CLI --help failed"; return 1; }
+    cp "$BUILD_LOG" "$WORK_DIR/qa_report.json" 2>/dev/null || true
+    echo '{"ok":true,"mode":"bot","note":"CLI --help passed; Playwright not applicable"}' > "$WORK_DIR/qa_report.json"
+    return 0
+  fi
+
+  local candidates=()
+  if [ -f "$WORK_DIR/package.json" ]; then
+    candidates+=("npm run dev -- --host 127.0.0.1 --port $PORT")
+    candidates+=("PORT=$PORT npm start")
+    candidates+=("npx --no-install vite preview --host 127.0.0.1 --port $PORT")
+  fi
+  candidates+=("python3 -m uvicorn app.main:app --host 127.0.0.1 --port $PORT")
+  candidates+=("python3 -m uvicorn main:app --host 127.0.0.1 --port $PORT")
+  candidates+=("PORT=$PORT python3 app.py")
+  candidates+=("PORT=$PORT python3 main.py")
+  candidates+=("python3 -m http.server $PORT --bind 127.0.0.1")
+
+  local started=0
+  for cmd in "${candidates[@]}"; do
+    hr
+    log "trying start: $cmd"
+    if start_candidate "$cmd"; then
+      started=1
+      log "server up on 127.0.0.1:$PORT ($cmd)"
+      break
+    fi
+    log "no HTTP 200 from: $cmd"
+    if [ -s "$SERVER_LOG" ]; then
+      log "server.log tail:"; tail -20 "$SERVER_LOG" | tee -a "$BUILD_LOG"
+    fi
+  done
+
+  if [ "$started" -ne 1 ]; then
+    log "NO SERVER: every start command failed"
+    return 1
+  fi
+
+  local qa_args=(--url "http://127.0.0.1:$PORT" --out-dir "$WORK_DIR")
+  # QA is run from the repo so the shared script path is stable.
+  local qa_script="$REPO_ROOT/_shared/qa_verify.py"
+  [ "$EXPECT_CANVAS" = "1" ] && qa_args+=(--expect-canvas)
+
+  hr
+  log "Playwright QA: ${qa_args[*]}"
+  ( cd "$REPO_ROOT" && python3 "$qa_script" "${qa_args[@]}" ) 2>&1 | tee -a "$BUILD_LOG"
+  local qa_rc=${PIPESTATUS[0]}
+  stop_server
+  if [ "$qa_rc" -ne 0 ]; then
+    log "Playwright QA FAILED ($qa_rc)"
+    return 1
+  fi
+  log "Playwright QA passed (desktop + mobile)"
+  return 0
+}
+
+verify_once() {
+  install_and_build || return 1
+  serve_and_verify || return 1
+  return 0
+}
+
+collect_failures() {
+  # The exact errors handed back to the builder: build tail + server + QA report.
+  {
+    echo "--- build.log (tail) ---"
+    tail -80 "$BUILD_LOG" 2>/dev/null
+    echo "--- server.log (tail) ---"
+    tail -40 "$SERVER_LOG" 2>/dev/null
+    if [ -f "$WORK_DIR/qa_report.json" ]; then
+      echo "--- qa_report.json (trimmed) ---"
+      python3 - "$WORK_DIR/qa_report.json" <<'PY' 2>/dev/null || head -c 4000 "$WORK_DIR/qa_report.json"
+import json, sys
+d = json.load(open(sys.argv[1]))
+out = {"ok": d.get("ok"), "errors": d.get("errors", [])[:10]}
+for key in ("desktop", "mobile"):
+    v = d.get(key) or {}
+    out[key] = {
+        "ok": v.get("ok"),
+        "http_status": v.get("http_status"),
+        "console_errors": v.get("console_errors", [])[:5],
+        "page_errors": v.get("page_errors", [])[:5],
+        "text_length": v.get("text_length"),
+        "canvas": v.get("canvas"),
+        "errors": v.get("errors", [])[:5],
+    }
+print(json.dumps(out, indent=1)[:6000])
+PY
+    fi
+  } 2>/dev/null
+}
+
+# ------------------------------------------------- Stage 3: verify + repair
+VERIFIED=0
+for attempt in 0 1 2; do
+  if [ "$attempt" -gt 0 ]; then
+    hr
+    log "REPAIR ITERATION $attempt/2"
+    failures="$(collect_failures)"
+    write_repair_prompt "$failures"
+    run_agent "$WORK_DIR/.prompt_repair.txt" "repair $attempt"
+  fi
+
+  hr
+  log "VERIFY (attempt $((attempt + 1))/3)"
+  if verify_once; then
+    VERIFIED=1
+    break
+  fi
+  log "verification failed on attempt $((attempt + 1))"
+done
+
+# ------------------------------------------------------------------ outputs
+hr
+if [ "$VERIFIED" -eq 1 ]; then
+  echo "VERIFIED" > "$WORK_DIR/STATUS"
+else
+  echo "FAILED" > "$WORK_DIR/STATUS"
+  if [ ! -f "$WORK_DIR/qa_report.json" ]; then
+    python3 - "$WORK_DIR/qa_report.json" <<'PY' 2>/dev/null || true
+import json, sys
+json.dump({"ok": False, "errors": ["stage 3 failed after 2 repair iterations"]},
+          open(sys.argv[1], "w"), indent=2)
+PY
+  fi
+fi
+
+ARCHIVE="/tmp/${PROJECT_NAME}.tar.gz"
+rm -f "$ARCHIVE"
+tar \
+  --exclude='node_modules' \
+  --exclude='.venv' \
+  --exclude='.git' \
+  --exclude='.env' \
+  --exclude='.env.*' \
+  --exclude='dist' \
+  --exclude='*.log' \
+  --exclude='.server.pid' \
+  --exclude='.prompt_*' \
+  -czf "$ARCHIVE" -C "$(dirname "$WORK_DIR")" "$(basename "$WORK_DIR")" 2>>"$BUILD_LOG" || true
+
+if [ -s "$ARCHIVE" ]; then
+  log "archive: $ARCHIVE ($(wc -c < "$ARCHIVE") bytes)"
+else
+  log "archive failed"
+fi
+
+log "PRODUCT_STATUS=$(cat "$WORK_DIR/STATUS")"
+log "QA_REPORT=$WORK_DIR/qa_report.json"
+echo "PRODUCT_STATUS=$(cat "$WORK_DIR/STATUS")"
+echo "PRODUCT_DIR=$WORK_DIR"
+echo "PRODUCT_ARCHIVE=$ARCHIVE"
+
+[ "$VERIFIED" -eq 1 ] || exit 1
+exit 0

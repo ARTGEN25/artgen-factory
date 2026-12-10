@@ -1,7 +1,7 @@
 # ARTGEN Factory — State
 
-- **Status:** READY — v2 bridge: chunked Drive assets, media-aware video, real Calendar e2e
-- **Last completed:** v2 Phase B — `disk_clean.sh` fast path when >=40GB free; Apps Script `list_subfolder` / `download_asset_chunk` / `trash_asset` (@30) with gateway GET proxy; `_shared/callback.sh list_assets|download_chunked` (2.4MB SHA-256 round trip, 2 pages); `video_audio.py --bgm` ducked music bed; scene `media` (`<OffthreadVideo>`/`<Img>` + Ken Burns) in the template + skill; `test_calendar_e2e` real event -> queue -> SESSION_READY -> TASK_RESULT with 0 leftovers.
-- **Workflows:** `runner.yml` (heavy exec), `browser-live.yml`, `dev-bridge.yml`, `video-studio.yml`, `_shared-smoke.yml`
-- **Next step:** Video Studio run with a real `video_assets/<folder>` (footage + BGM)
-- **Last updated:** 2026-12-02
+- **Status:** READY — Phase 1 product pipeline: 3-stage senior agent (architect → builder → QA/repair) with a real Playwright WebGL gate.
+- **Last completed:** Phase 1 `PRODUCT_BUILD` — four focused skills (`frontend-3d-design`, `fullstack-backend`, `bots-automation`, `qa-verifier`), `_shared/qa_verify.py` (desktop 1280x800 + mobile 390x844, console/pageerror/text/WebGL canvas), `_shared/senior_agent.sh` (SPEC.md → build → install/build/serve/verify with up to 2 repair loops, clean `/tmp/<project>.tar.gz`), `.github/workflows/product-build.yml` (30 min, Node 22 + Playwright cache, archive → `web_builds`, QA → `qa_reports`, `REGISTER_PROJECT` → `Projects_Index`, `TASK_RESULT`), gateway `PRODUCT_BUILD` + `build16`.
+- **Workflows:** `runner.yml` (heavy exec), `browser-live.yml`, `dev-bridge.yml`, `video-studio.yml`, `product-build.yml`, `_shared-smoke.yml`
+- **Next step:** run `build16 <project> <web_3d|fullstack|bot> "<prompt>"` for the next product; extend the QA gate with visual diffing once two consecutive builds pass.
+- **Last updated:** 2026-12-10

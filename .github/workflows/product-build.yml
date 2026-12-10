@@ -1,0 +1,228 @@
+name: Product Build
+
+# Phase 1 — Senior Full-Stack Engineering Pipeline.
+# Three stages (architect -> builder -> QA/repair) driven by _shared/senior_agent.sh,
+# then: archive -> web_builds, QA artifacts -> qa_reports, REGISTER_PROJECT ->
+# Projects_Index, TASK_RESULT -> Runs_Log.
+#
+# runner.yml is never touched by this workflow.
+
+on:
+  workflow_dispatch:
+    inputs:
+      task_id:
+        description: 'Task ID'
+        required: false
+        default: 'product-build'
+        type: string
+      project_name:
+        description: 'Project name (A-Za-z0-9_-)'
+        required: true
+        type: string
+      task_type:
+        description: 'Build type'
+        required: true
+        default: 'web_3d'
+        type: choice
+        options:
+          - web_3d
+          - fullstack
+          - bot
+      prompt:
+        description: 'Product brief'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUNBUFFERED: '1'
+  PLAYWRIGHT_VERSION: '1.49.1'
+  MODEL: 'opencode/deepseek-v4.1-flash-free'
+  PORT: '3000'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: product-build-${{ inputs.project_name }}
+      cancel-in-progress: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Reclaim disk
+        run: bash _shared/disk_clean.sh
+
+      - name: Cache Playwright browsers
+        id: pw-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ env.PLAYWRIGHT_VERSION }}
+
+      - name: Install Playwright Chromium
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet "playwright==${PLAYWRIGHT_VERSION}"
+          python3 -m playwright install --with-deps chromium
+          python3 -c "from playwright.sync_api import sync_playwright; print('playwright ok')"
+
+      - name: Install opencode
+        run: |
+          set -uo pipefail
+          for attempt in 1 2 3; do
+            echo "opencode install attempt ${attempt}/3"
+            if curl -fsSL https://opencode.ai/v2/install | bash; then
+              if [ -x "$HOME/.opencode/bin/opencode" ]; then
+                "$HOME/.opencode/bin/opencode" --version || true
+                exit 0
+              fi
+            fi
+            sleep $((attempt * 5))
+          done
+          echo "opencode install failed after 3 attempts" >&2
+          exit 1
+
+      - name: Senior agent (architect -> builder -> QA)
+        id: agent
+        env:
+          PROJECT_NAME: ${{ inputs.project_name }}
+          TASK_TYPE: ${{ inputs.task_type }}
+          PROMPT: ${{ inputs.prompt }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          MODEL: ${{ env.MODEL }}
+          PORT: ${{ env.PORT }}
+        run: |
+          set -uo pipefail
+          mkdir -p /tmp/product_work
+          bash _shared/senior_agent.sh
+          rc=$?
+          if [ -f "/tmp/product_work/${PROJECT_NAME}/STATUS" ]; then
+            echo "PRODUCT_STATUS=$(cat "/tmp/product_work/${PROJECT_NAME}/STATUS")" >> "$GITHUB_ENV"
+          fi
+          exit $rc
+
+      - name: Upload source archive to web_builds
+        if: always()
+        env:
+          APPS_SCRIPT_URL: ${{ secrets.APPS_SCRIPT_URL }}
+          APPS_SCRIPT_TOKEN: ${{ secrets.APPS_SCRIPT_TOKEN }}
+          PROJECT_NAME: ${{ inputs.project_name }}
+          TASK_ID: ${{ inputs.task_id }}
+        run: |
+          set -uo pipefail
+          ARCHIVE="/tmp/${PROJECT_NAME}.tar.gz"
+          if [ ! -f "$ARCHIVE" ]; then
+            echo "No archive to upload"
+            exit 0
+          fi
+          OUT="$(bash _shared/callback.sh upload web_builds "$ARCHIVE" "${PROJECT_NAME}.tar.gz" application/gzip 2>&1 || true)"
+          echo "$OUT"
+          ID="$(printf '%s\n' "$OUT" | sed -n 's/^DRIVE_FILE_ID=//p' | head -1)"
+          if [ -n "$ID" ]; then
+            {
+              echo "ARCHIVE_ID=$ID"
+              echo "ARCHIVE_URL=https://drive.google.com/file/d/${ID}/view"
+            } >> "$GITHUB_ENV"
+          fi
+
+      - name: Upload QA artifacts to qa_reports
+        if: always()
+        env:
+          APPS_SCRIPT_URL: ${{ secrets.APPS_SCRIPT_URL }}
+          APPS_SCRIPT_TOKEN: ${{ secrets.APPS_SCRIPT_TOKEN }}
+          PROJECT_NAME: ${{ inputs.project_name }}
+          TASK_ID: ${{ inputs.task_id }}
+        run: |
+          set -uo pipefail
+          DIR="/tmp/product_work/${PROJECT_NAME}"
+          for name in qa_report.json qa_desktop.png qa_mobile.png; do
+            f="${DIR}/${name}"
+            [ -f "$f" ] || { echo "skip ${name} (missing)"; continue; }
+            case "$name" in
+              *.png) mime="image/png" ;;
+              *) mime="application/json" ;;
+            esac
+            bash _shared/callback.sh upload qa_reports "$f" "${PROJECT_NAME}_${name}" "$mime" 2>&1 || \
+              echo "WARN: upload failed for ${name}"
+          done
+
+      - name: Register project and report result
+        if: always()
+        env:
+          APPS_SCRIPT_URL: ${{ secrets.APPS_SCRIPT_URL }}
+          APPS_SCRIPT_TOKEN: ${{ secrets.APPS_SCRIPT_TOKEN }}
+          PROJECT_NAME: ${{ inputs.project_name }}
+          TASK_TYPE: ${{ inputs.task_type }}
+          TASK_ID: ${{ inputs.task_id }}
+          JOB_STATUS: ${{ job.status }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -uo pipefail
+          STATUS_FILE="/tmp/product_work/${PROJECT_NAME}/STATUS"
+          P_STATUS="$(cat "$STATUS_FILE" 2>/dev/null || echo FAILED)"
+          [ "$P_STATUS" = "VERIFIED" ] || P_STATUS="FAILED"
+
+          python3 - "$PROJECT_NAME" "$TASK_TYPE" "$TASK_ID" "$P_STATUS" "${ARCHIVE_URL:-}" "$RUN_URL" > /tmp/register_project.json <<'PY'
+          import json, os, sys
+          name, task_type, task_id, status, archive_url, run_url = sys.argv[1:7]
+          print(json.dumps({
+              "event_type": "REGISTER_PROJECT",
+              "project_id": name,
+              "name": name,
+              "repo": "Drive/web_builds",
+              "path": "web_builds/%s.tar.gz" % name,
+              "type": task_type,
+              "status": status,
+              "ref_url": archive_url,
+              "task_id": task_id,
+              "run_url": run_url,
+          }))
+          PY
+
+          echo "REGISTER_PROJECT payload: $(cat /tmp/register_project.json)"
+          bash _shared/callback.sh post "$(cat /tmp/register_project.json)" 2>&1 || echo "WARN: REGISTER_PROJECT failed"
+
+          python3 - "$TASK_ID" "$PROJECT_NAME" "$P_STATUS" "${ARCHIVE_URL:-}" "$RUN_URL" > /tmp/task_result.json <<'PY'
+          import json, sys
+          task_id, project, status, archive_url, run_url = sys.argv[1:6]
+          ok = status == "VERIFIED"
+          print(json.dumps({
+              "event_type": "TASK_RESULT",
+              "task_id": task_id,
+              "source": "product-build:%s" % project,
+              "mode": "PRODUCT_BUILD",
+              "status": "success" if ok else "failure",
+              "summary": "PRODUCT_BUILD %s %s%s" % (
+                  project, status,
+                  (" | " + archive_url) if archive_url else ""),
+              "run_url": run_url,
+          }))
+          PY
+
+          bash _shared/callback.sh post "$(cat /tmp/task_result.json)" 2>&1 || echo "WARN: TASK_RESULT failed"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### PRODUCT_BUILD: ${{ inputs.project_name }}"
+            echo ""
+            echo "- task_type: \`${{ inputs.task_type }}\`"
+            echo "- status: **$(cat "/tmp/product_work/${{ inputs.project_name }}/STATUS" 2>/dev/null || echo FAILED)**"
+            echo "- archive: ${ARCHIVE_URL:-none}"
+            echo "- qa: /tmp/product_work/${{ inputs.project_name }}/qa_report.json"
+          } >> "$GITHUB_STEP_SUMMARY"
