@@ -302,4 +302,96 @@ Phir `tunnel_mgr.sh start preview <port>`, URL `::add-mask::`, `SESSION_READY`
 
 ---
 
-_Last updated: 2026-12-10 · owner: ARTGEN factory · yeh doc `docs/INDEX.md` se linked hai._
+## 11. Android APK factory (`android_apk` / `web_to_apk`)
+
+Same `build16` command, two extra types. Output is an installable debug APK in
+Drive `04_DATA_OUTPUTS/apks/<project>.apk`, registered in `Projects_Index` with
+`type` = the task type and `ref_url` = the Drive link.
+
+```bash
+# wrap an existing web_builds project
+build16 solar-3d-lab-apk web_to_apk "solar-3d-lab"
+
+# native Kotlin app written by the agent
+build16 focus-timer-apk android_apk "Build a clean native Kotlin Material 3 Focus Timer \
+  Android app with 25-minute countdown, Start/Pause/Reset buttons, and session counter."
+```
+
+### Measured timings (2026-12-10)
+
+| Type | Run | Time | Breakdown |
+|---|---|---|---|
+| `web_to_apk` | 48509629814 | **2 m 50 s** job | archive 15 s → npm+vite build 4 s → `gradlew` 1 m 47 s → upload 6 s |
+| `android_apk` | 48510241079 | **9 m 27 s** job | architect 2 m 22 s → builder 4 m 46 s → verify `gradlew` 11 s → upload 8 s |
+
+`android_apk` may also run up to two repair iterations; each is roughly one
+builder pass plus a Gradle run, so budget ~15 min.
+
+### Pinned toolchain (`_shared/android_template/base/`)
+
+Gradle **8.9**, AGP **8.6.1**, Kotlin **1.9.25**, `compileSdk/targetSdk 34`,
+`minSdk 24`, Java **17**, Material 3 + AndroidX (`appcompat`, `material`,
+`webkit`, `constraintlayout`). The wrapper jar/scripts are vendored in the repo,
+so no Gradle install is needed — only the JDK (workflow uses
+`actions/setup-java@v4`, temurin 17) and the runner's Android SDK
+(`/usr/local/lib/android/sdk`, `platforms;android-34`, `build-tools;34.0.0`,
+installed on demand and only if missing).
+
+### `web_to_apk` pipeline
+
+1. `callback.sh download_chunked web_builds <source>.tar.gz` (source slug comes
+   from the prompt, `SOURCE_PROJECT`, or the project name minus `-apk`).
+2. Safe unpack (rejects `..`, absolute paths, links), `npm install`,
+   `npm run build` (Vite gets `--base=./`).
+3. `dist/` (or `build/`, `out/`, or a plain `index.html`) is copied into
+   `app/src/main/assets/www/`; root-absolute `/assets/...` URLs are rewritten to
+   `./assets/...`.
+4. `./gradlew testDebugUnitTest assembleDebug` → APK.
+
+The app serves content from `https://appassets.androidplatform.net/assets/www/`
+via `WebViewAssetLoader`, so ES modules, `fetch`, `localStorage` and WebGL work
+offline with no `file://` CORS errors. Hardware acceleration is on and the back
+button walks WebView history first.
+
+### `android_apk` pipeline
+
+1. Template copied to `/tmp/product_work/<project>`; `applicationId` becomes
+   `com.artgen.<slug>`, `app_name` becomes a tidy label.
+2. **Architect** writes `SPEC.md` (screens, state, layouts, testable logic,
+   verify plan).
+3. **Builder** implements Kotlin + XML + Material 3 with unit tests, keeping the
+   Gradle/AGP/Kotlin/SDK versions and `com.artgen.app` namespace pinned.
+4. **Verify** runs `testDebugUnitTest assembleDebug`; on failure the exact log
+   goes back to the builder, max 2 repairs.
+
+Focus Timer reference run: 13/13 unit tests pass; `aapt2` confirmed the exported
+launcher, `hardwareAccelerated=true`, minSdk 24 / targetSdk 34.
+
+### Validation gate (`_shared/android_build.sh`)
+
+APK must exist, be > 500 KB, pass `unzip -t`, contain `AndroidManifest.xml`,
+and — for `web_to_apk` — contain `assets/www/index.html`; `aapt2 dump badging`
+output is logged when available. Only then `STATUS=VERIFIED` and the upload step
+pushes it to `apks/`.
+
+### From Calendar / Tasks
+
+| Tag | Result |
+|---|---|
+| `[BUILD] [TYPE:web_to_apk] [NAME:solar-3d-lab-apk] solar-3d-lab` | APK of an existing project |
+| `[BUILD] [TYPE:android_apk] [NAME:focus-timer-apk] <brief>` | native Kotlin app |
+
+### Android troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `SDK location not found` | workflow exports `ANDROID_HOME`; don't set `local.properties` |
+| `platforms;android-34 missing` | `sdkmanager` installs it; check the step log |
+| `Unsupported class file major version` | JDK must be 17 (temurin) |
+| `Unresolved reference: R` | layout must live in `res/layout/`, package `com.artgen.app` |
+| Gradle download slow | first run only; `~/.gradle` is cached afterwards |
+| APK < 500 KB | debug APK without resources — check the build actually ran |
+
+---
+
+_Last updated: 2026-12-10 (phase 3: Android) · owner: ARTGEN factory · yeh doc `docs/INDEX.md` se linked hai._
