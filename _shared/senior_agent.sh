@@ -90,13 +90,105 @@ fi
 
 [ -d "$WORK_DIR/.git" ] || (cd "$WORK_DIR" && git init -q 2>/dev/null || true)
 
-# run_agent <prompt-file> <stage-label>
+# ------------------------------------------------------- incremental restore
+INCREMENTAL_MODE=0
+OC_CFG="/tmp/oc_builder_cfg.json"
+
+# Context7 is a docs MCP: the Architect and Builder can ask it for current
+# framework APIs. It is enabled only for those two stages; a rate limit or a
+# cold npx start must never fail the build (the prompts say so explicitly).
+write_oc_cfg() {
+  cat > "$OC_CFG" <<'JSON'
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "context7": {
+      "type": "local",
+      "command": ["npx", "-y", "@upstash/context7-mcp"],
+      "enabled": true,
+      "timeout": 10000
+    }
+  }
+}
+JSON
+  log "context7 MCP config: $OC_CFG"
+}
+
+# A previous release in Drive web_builds/<project>.tar.gz is restored in place
+# so an upgrade edits the real app instead of generating a new one. Any failure
+# (missing archive, network, unsafe tar) silently falls back to a fresh build.
+restore_previous_build() {
+  local listing
+  listing="$(bash "$REPO_ROOT/_shared/callback.sh" list_assets web_builds "${PROJECT_NAME}.tar.gz" 2>/dev/null || true)"
+  if [ -z "$listing" ]; then
+    log "INCREMENTAL_RESTORE=NONE project=${PROJECT_NAME} (no Drive listing)"
+    return 0
+  fi
+  if ! printf '%s' "$listing" | python3 -c 'import json, sys
+raw = sys.stdin.read().strip()
+try:
+    files = json.loads(raw)
+except Exception:
+    sys.exit(1)
+name = sys.argv[1]
+sys.exit(0 if isinstance(files, list) and any(str((f or {}).get("name")) == name for f in files) else 3)' "${PROJECT_NAME}.tar.gz"; then
+    log "INCREMENTAL_RESTORE=NONE project=${PROJECT_NAME}"
+    return 0
+  fi
+
+  log "incremental: found web_builds/${PROJECT_NAME}.tar.gz"
+  if ! bash "$REPO_ROOT/_shared/callback.sh" download_chunked web_builds "${PROJECT_NAME}.tar.gz" /tmp/prev_app.tar.gz >>"$BUILD_LOG" 2>&1; then
+    log "INCREMENTAL_RESTORE=FAILED_DOWNLOAD project=${PROJECT_NAME}"
+    return 0
+  fi
+  if ! python3 - /tmp/prev_app.tar.gz "$WORK_DIR" <<'PYEX'
+import os, sys, tarfile
+tar_path, dest = sys.argv[1], sys.argv[2]
+with tarfile.open(tar_path) as tf:
+    members = tf.getmembers()
+    if not members:
+        raise SystemExit("empty archive")
+    for m in members:
+        norm = os.path.normpath(m.name.replace("\\", "/"))
+        if os.path.isabs(norm) or norm == ".." or norm.startswith("../"):
+            raise SystemExit("unsafe path: %s" % m.name)
+        if m.issym() or m.islnk():
+            raise SystemExit("links not allowed: %s" % m.name)
+    tf.extractall(dest)
+entries = [e for e in os.listdir(dest)
+           if not e.startswith(".") and e not in ("build.log", "server.log")]
+if len(entries) == 1 and os.path.isdir(os.path.join(dest, entries[0])):
+    top = os.path.join(dest, entries[0])
+    for name in os.listdir(top):
+        os.replace(os.path.join(top, name), os.path.join(dest, name))
+    os.rmdir(top)
+print("restored entries:", len(entries))
+PYEX
+  then
+    log "INCREMENTAL_RESTORE=FAILED_EXTRACT project=${PROJECT_NAME}"
+    return 0
+  fi
+
+  INCREMENTAL_MODE=1
+  log "INCREMENTAL_RESTORE=OK project=${PROJECT_NAME} files=$(find "$WORK_DIR" -type f -not -name 'build.log' -not -name 'server.log' | wc -l | tr -d ' ')"
+}
+
+restore_previous_build
+
+# run_agent <prompt-file> <stage-label> [1 = load the Context7 docs MCP]
+# The MCP config is used for Architect/Builder only: QA and repairs stay
+# offline so a docs server can never make a verification run flaky.
 run_agent() {
-  local prompt_file="$1" label="$2" rc
+  local prompt_file="$1" label="$2" use_cfg="${3:-0}" rc
   hr
-  log "STAGE: $label (model=$MODEL, timeout=${STAGE_TIMEOUT}s)"
-  ( cd "$WORK_DIR" && timeout "$STAGE_TIMEOUT" "$OPENCODE_BIN" run --auto \
-      --model "$MODEL" "$(cat "$prompt_file")" ) 2>&1 | tee -a "$BUILD_LOG"
+  log "STAGE: $label (model=$MODEL, timeout=${STAGE_TIMEOUT}s, context7=$use_cfg)"
+  if [ "$use_cfg" = "1" ] && [ -s "$OC_CFG" ]; then
+    ( cd "$WORK_DIR" && OPENCODE_CONFIG="$OC_CFG" timeout "$STAGE_TIMEOUT" "$OPENCODE_BIN" run --auto \
+        --model "$MODEL" "$(cat "$prompt_file")" ) 2>&1 | tee -a "$BUILD_LOG"
+  else
+    ( cd "$WORK_DIR" && timeout "$STAGE_TIMEOUT" "$OPENCODE_BIN" run --auto \
+        --model "$MODEL" "$(cat "$prompt_file")" ) 2>&1 | tee -a "$BUILD_LOG"
+  fi
   rc=${PIPESTATUS[0]}
   log "stage '$label' exit=$rc"
   return "$rc"
@@ -131,6 +223,23 @@ SPEC.md must contain exactly these sections:
 
 Keep SPEC.md under 120 lines. Write it, then stop.
 STATIC
+    if [ "$INCREMENTAL_MODE" = "1" ]; then
+      cat <<'INCR'
+
+INCREMENTAL UPGRADE MODE: an earlier release of this project was restored into
+this directory. Read CONTEXT.md (if present) and inspect the existing files and
+artgen.run.json before deciding anything. Then write UPDATE_PLAN.md (under 80
+lines) with: (a) what already exists and must stay exactly as it is (name,
+visual identity, copy, layout, features), (b) the smallest targeted additions
+that satisfy the PRODUCT BRIEF, (c) the files each addition touches, (d) how the
+existing QA gate still proves the app works. Refresh SPEC.md in place so it
+describes the upgraded product. Never plan a from-scratch rewrite.
+
+Use the Context7 MCP server if you need current API docs for a dependency
+already in the project. If Context7 is unavailable or times out, proceed with
+your own knowledge and do not treat it as a failure.
+INCR
+    fi
   } > "$WORK_DIR/.prompt_stage1.txt"
 }
 
@@ -170,6 +279,26 @@ SPEC.md. Requirements:
 
 When finished, stop. Stage 3 will install, build, serve and verify your work.
 STATIC
+    if [ "$INCREMENTAL_MODE" = "1" ]; then
+      cat <<'INCR'
+
+INCREMENTAL UPGRADE MODE: this directory already contains a working app that
+was restored from Drive, and UPDATE_PLAN.md describes the delta. Implement ONLY
+that delta:
+- Do not rewrite, rename, restyle or reformat files that already work.
+- Preserve the app name, title, existing features, layout and copy unless the
+  brief explicitly changes them.
+- Add new files only for new features; edit existing files surgically.
+- Keep artgen.run.json valid and update it only if the start/build commands
+  actually change.
+- If a dependency is needed, add it to package.json rather than a CDN tag.
+- Delete nothing the user did not ask to remove.
+
+Use the Context7 MCP server for current API docs when the change depends on a
+library version. If it is rate-limited or unavailable, proceed without it and
+do not fail the build.
+INCR
+    fi
   } > "$WORK_DIR/.prompt_stage2.txt"
 }
 
@@ -200,10 +329,11 @@ hr
 log "PROJECT=$PROJECT_NAME TYPE=$TASK_TYPE WORK_DIR=$WORK_DIR SKILL=$SKILL_NAME"
 
 # --------------------------------------------------------------- Stage 1
+write_oc_cfg
 SPEC_OK=0
 for attempt in 1 2; do
   write_stage1_prompt
-  run_agent "$WORK_DIR/.prompt_stage1.txt" "architect (attempt $attempt)"
+  run_agent "$WORK_DIR/.prompt_stage1.txt" "architect (attempt $attempt)" 1
   if [ -s "$WORK_DIR/SPEC.md" ] && [ "$(wc -c < "$WORK_DIR/SPEC.md")" -gt 200 ]; then
     SPEC_OK=1
     break
@@ -273,7 +403,7 @@ PYGEN
 }
 
 write_stage2_prompt
-run_agent "$WORK_DIR/.prompt_stage2.txt" "builder"
+run_agent "$WORK_DIR/.prompt_stage2.txt" "builder" 1
 ensure_preview_contract
 log "preview contract: $(tr -d '\n' < "$WORK_DIR/artgen.run.json" 2>/dev/null | cut -c1-160)"
 
@@ -510,6 +640,14 @@ json.dump({"ok": False, "errors": ["stage 3 failed after 2 repair iterations"]},
           open(sys.argv[1], "w"), indent=2)
 PY
   fi
+fi
+
+# Project memory is written only for a verified build and always before the
+# archive is packed, so the next incremental run can read it from Drive.
+if [ "$VERIFIED" -eq 1 ]; then
+  python3 "$REPO_ROOT/_shared/context_md.py" "$WORK_DIR" "$PROJECT_NAME" "$TASK_TYPE" "$PROMPT" "$INCREMENTAL_MODE" >>"$BUILD_LOG" 2>&1 \
+    || log "WARN: CONTEXT.md writer failed"
+  log "CONTEXT.md: $(wc -c < "$WORK_DIR/CONTEXT.md" 2>/dev/null || echo 0) bytes"
 fi
 
 ARCHIVE="/tmp/${PROJECT_NAME}.tar.gz"

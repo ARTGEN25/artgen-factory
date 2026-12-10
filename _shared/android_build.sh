@@ -212,6 +212,10 @@ YOUR ONLY JOB: write SPEC.md (under 100 lines) covering
 
 Do not write source files yet. Keep build.gradle.kts and the Gradle wrapper
 pinned exactly as they are (you may add a dependency only if unavoidable).
+
+Use the Context7 MCP server for current AndroidX/Material API docs when the
+brief depends on them. If it is rate-limited or times out, proceed with your
+own knowledge and do not fail.
 STATIC
   } > "$WORK_DIR/.prompt_architect.txt"
 
@@ -239,6 +243,10 @@ Implement the complete app in this directory:
 - Do not delete SPEC.md.
 
 When finished, stop. The pipeline runs testDebugUnitTest assembleDebug.
+
+Use the Context7 MCP server for current AndroidX/Material API docs when the
+brief depends on them. If it is rate-limited or times out, proceed and do not
+fail the build.
 STATIC
   } > "$WORK_DIR/.prompt_builder.txt"
 }
@@ -264,11 +272,38 @@ STATIC
   } > "$WORK_DIR/.prompt_repair.txt"
 }
 
+OC_CFG="/tmp/oc_builder_cfg.json"
+
+# Context7 docs MCP, exactly like senior_agent.sh: Architect/Builder only, and a
+# cold npx start or a rate limit must never fail the build.
+write_oc_cfg() {
+  cat > "$OC_CFG" <<'JSON'
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "context7": {
+      "type": "local",
+      "command": ["npx", "-y", "@upstash/context7-mcp"],
+      "enabled": true,
+      "timeout": 10000
+    }
+  }
+}
+JSON
+  log "context7 MCP config: $OC_CFG"
+}
+
+# run_agent <prompt-file> <stage-label> [1 = load the Context7 docs MCP]
 run_agent() {
-  local prompt_file="$1" label="$2" rc
-  log "STAGE: $label (model=$MODEL, timeout=${STAGE_TIMEOUT}s)"
-  ( cd "$WORK_DIR" && timeout "$STAGE_TIMEOUT" "$OPENCODE_BIN" run --auto \
-      --model "$MODEL" "$(cat "$prompt_file")" ) 2>&1 | tee -a "$BUILD_LOG"
+  local prompt_file="$1" label="$2" use_cfg="${3:-0}" rc
+  log "STAGE: $label (model=$MODEL, timeout=${STAGE_TIMEOUT}s, context7=$use_cfg)"
+  if [ "$use_cfg" = "1" ] && [ -s "$OC_CFG" ]; then
+    ( cd "$WORK_DIR" && OPENCODE_CONFIG="$OC_CFG" timeout "$STAGE_TIMEOUT" "$OPENCODE_BIN" run --auto \
+        --model "$MODEL" "$(cat "$prompt_file")" ) 2>&1 | tee -a "$BUILD_LOG"
+  else
+    ( cd "$WORK_DIR" && timeout "$STAGE_TIMEOUT" "$OPENCODE_BIN" run --auto \
+        --model "$MODEL" "$(cat "$prompt_file")" ) 2>&1 | tee -a "$BUILD_LOG"
+  fi
   rc=${PIPESTATUS[0]}
   log "stage '$label' exit=$rc"
   return "$rc"
@@ -411,8 +446,9 @@ android_apk() {
 
   # Stage 1 — architect
   local attempt spec_ok=0
+  write_oc_cfg
   for attempt in 1 2; do
-    run_agent "$WORK_DIR/.prompt_architect.txt" "architect (attempt $attempt)"
+    run_agent "$WORK_DIR/.prompt_architect.txt" "architect (attempt $attempt)" 1
     if [ -s "$WORK_DIR/SPEC.md" ] && [ "$(wc -c < "$WORK_DIR/SPEC.md")" -gt 150 ]; then
       spec_ok=1
       break
@@ -423,7 +459,7 @@ android_apk() {
   log "SPEC.md ok ($(wc -c < "$WORK_DIR/SPEC.md") bytes)"
 
   # Stage 2 — builder
-  run_agent "$WORK_DIR/.prompt_builder.txt" "builder"
+  run_agent "$WORK_DIR/.prompt_builder.txt" "builder" 1
 
   # Stage 3 — build + repair loop (max 2)
   local try failures
@@ -452,8 +488,38 @@ fi
 
 validate_apk
 cp -f "$BUILD_LOG" "$WORK_DIR/android_build.log" 2>/dev/null || true
+
+# Project memory + clean source archive, so the next build of this same project
+# can be an incremental upgrade instead of a fresh start. The archive keeps the
+# <project>/ top directory, matching senior_agent.sh and preview-app.yml.
+python3 "$REPO_ROOT/_shared/context_md.py" "$WORK_DIR" "$PROJECT_NAME" "$TASK_TYPE" "$PROMPT" 0 >>"$BUILD_LOG" 2>&1 \
+  || log "WARN: CONTEXT.md writer failed"
+log "CONTEXT.md: $(wc -c < "$WORK_DIR/CONTEXT.md" 2>/dev/null || echo 0) bytes"
+
+ARCHIVE="/tmp/${PROJECT_NAME}.tar.gz"
+rm -f "$ARCHIVE"
+tar \
+  --exclude='.gradle' \
+  --exclude='build' \
+  --exclude='.git' \
+  --exclude='node_modules' \
+  --exclude='.env' \
+  --exclude='.env.*' \
+  --exclude='*.log' \
+  --exclude='.prompt_*' \
+  --exclude='local.properties' \
+  --exclude='.idea' \
+  --exclude='captures' \
+  -czf "$ARCHIVE" -C "$(dirname "$WORK_DIR")" "$(basename "$WORK_DIR")" 2>>"$BUILD_LOG" || true
+if [ -s "$ARCHIVE" ]; then
+  log "source archive: $ARCHIVE ($(wc -c < "$ARCHIVE") bytes)"
+else
+  log "WARN: source archive was not created"
+fi
+
 echo "VERIFIED" > "$WORK_DIR/STATUS"
 log "STATUS=VERIFIED apk=$APK_OUT"
 echo "APK_PATH=$APK_OUT"
 echo "APK_SIZE=$(wc -c < "$APK_OUT" | tr -d ' ')"
+echo "SOURCE_ARCHIVE=$ARCHIVE"
 exit 0

@@ -130,6 +130,35 @@ guessing commands, so write this file in the project root:
 - Keep a real `index.html` with visible text in the DOM: the preview checks the
   page, not just the canvas.
 
+## Latest API docs (Context7 MCP)
+
+The Architect and Builder stages run with a `context7` docs MCP available
+(`@upstash/context7-mcp` through npx). Use it when a change depends on a
+library version whose API you are not 100% sure of — Three.js loaders, Vite
+config keys, Express middleware, AndroidX/Material releases.
+
+- Ask for the exact package + version and read the signature before writing the
+  call; never guess an option name.
+- Do not paste docs into the app — write the code.
+- If Context7 is rate-limited, slow or fails to start, continue with your own
+  knowledge and the version pinned in the project. A docs server must never
+  fail a build.
+- QA and repair stages run without MCP on purpose, so verification never
+  depends on an external service.
+
+## Project memory (`CONTEXT.md`) and incremental upgrades
+
+Every verified build writes `CONTEXT.md` into the project root (stack, key
+files, entrypoints, `artgen.run.json`, last QA gate, changelog) and the source
+archive keeps it. When the same project name is built again, the pipeline
+restores the previous archive before Stage 1 and the Architect writes
+`UPDATE_PLAN.md`.
+
+- Read `CONTEXT.md` and `UPDATE_PLAN.md` first; they outrank your assumptions.
+- Preserve the app name, title, design and working features.
+- Touch only the files the plan lists; add new files for new features.
+- Append to the changelog through the build; never rewrite its history.
+
 ## 7. Definition of done
 
 - `npm install && npm run build` succeeds from a clean clone.

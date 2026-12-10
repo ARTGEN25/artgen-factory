@@ -28,4 +28,7 @@ Read this file first, then open only the matching file.
 - `../_shared/android_build.sh` — Android APK factory: `web_to_apk` (Drive archive -> npm build -> `assets/www`) and `android_apk` (agent architect/builder + Gradle repair loop), SDK bootstrap, APK validation.
 - `../_shared/android_template/base/` — pinned Gradle 8.9 / AGP 8.6.1 / Kotlin 1.9.25 / compileSdk 34 starter with a `WebViewAssetLoader` shell and unit-test slot.
 - `.opencode/skills/android-builder/SKILL.md` — Android rules: pinned toolchain, Material 3, pure-Kotlin testable logic, WebView asset origin.
+- `../_shared/context_md.py` — writes `CONTEXT.md` project memory (stack, files, entrypoints, preview contract, QA, changelog) before packing; keeps the changelog across rebuilds.
+- Incremental builds — `senior_agent.sh` restores `web_builds/<project>.tar.gz` into the work dir, Architect writes `UPDATE_PLAN.md`, Builder applies only the delta; `android_build.sh` packs clean Gradle source too.
+- Context7 docs MCP — `/tmp/oc_builder_cfg.json` (`@upstash/context7-mcp`) is loaded for Architect/Builder only; QA/repair stay offline.
 - `../artgen.run.json` contract — `{install,build,start,port}` (+ optional `serve:"static"|"dev"`); synthesised by `senior_agent.sh` when absent; documented in `frontend-3d-design`.

@@ -66,6 +66,12 @@ Artifacts (`qa_desktop.png`, `qa_mobile.png`, `qa_report.json`) are the proof.
 - Stop after 2 repairs. If still failing, write the failure report and exit
   non-zero so the pipeline records `FAILED` instead of shipping a broken app.
 
+## MCP policy
+
+Context7 and every other MCP server stay disabled during verification. The QA
+gate must be reproducible offline: if a page needs a remote API or a docs
+server to work, that is a real defect, not a missing tool.
+
 ## 5. Report
 
 Produce, in the project root:
