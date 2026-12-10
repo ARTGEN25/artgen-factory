@@ -530,27 +530,22 @@ log "audio bytes=$(wc -c < public/voice.mp3) words=$(python3 -c 'import json;pri
 
 
 # ---------------------------------------------------------------------------
-# 5. Visual assets: ZeroGPU artwork (+ I2V) and the optional Kaggle T4 Blender
-#    shot run in the background while the template typechecks. Neither worker
-#    may fail the build.
+# 5. Smart visual pipeline: HF first -> validate -> Kaggle T4 fill -> procedural.
+#    HF ZeroGPU answers in ~20-35s. Whatever it still leaves missing (quota,
+#    moderation, timeout) is offered to a single Kaggle T4 kernel, which can do
+#    SDXL-Turbo stills and the Blender shot in the same GPU slot. Only when both
+#    routes deliver nothing does the rich procedural fallback take over.
 # ---------------------------------------------------------------------------
-VIS_PIDS=()
+HF_PID=""
 if [ -f hf_visuals.py ]; then
   log "hf_visuals start"
   ( python3 hf_visuals.py > /tmp/hf_visuals.log 2>&1 ) &
-  VIS_PIDS+=($!)
+  HF_PID=$!
 else
   echo "HF_VISUALS_SKIP reason=module_missing" > /tmp/hf_visuals.log
 fi
 
-if [ -f kaggle_3d.py ]; then
-  log "kaggle_3d start"
-  ( python3 kaggle_3d.py > /tmp/kaggle_3d.log 2>&1 ) &
-  VIS_PIDS+=($!)
-else
-  echo "KAGGLE_3D_SKIP reason=module_missing" > /tmp/kaggle_3d.log
-fi
-
+# Typecheck runs while the ZeroGPU call is in flight (unchanged behaviour).
 if ! npx tsc --noEmit > /tmp/video_tsc.log 2>&1; then
   log "tsc failed; see /tmp/video_tsc.log"
   head -n 20 /tmp/video_tsc.log >&2 || true
@@ -570,25 +565,122 @@ else
   log "tsc ok"
 fi
 
-for pid in "${VIS_PIDS[@]:-}"; do
-  [ -n "$pid" ] || continue
-  wait "$pid" || log "visual worker failed (non-fatal)"
-done
-
-# A worker that dies before printing a verdict is a bug we must see, not guess at.
-if ! grep -qaE "^KAGGLE_3D=|^KAGGLE_3D_SKIP" /tmp/kaggle_3d.log 2>/dev/null; then
-  log "kaggle_3d gave no verdict; tail:"
-  tail -n 5 /tmp/kaggle_3d.log 2>/dev/null | sed 's/^/  kaggle_log: /' >&2 || true
-fi
-if ! grep -qaE "^HF_FLUX_IMAGES=|^HF_VISUALS_SKIP" /tmp/hf_visuals.log 2>/dev/null; then
-  log "hf_visuals gave no verdict; tail:"
-  tail -n 5 /tmp/hf_visuals.log 2>/dev/null | sed 's/^/  hf_log: /' >&2 || true
+if [ -n "$HF_PID" ]; then
+  wait "$HF_PID" || log "hf_visuals worker failed (non-fatal)"
 fi
 
-log "hf=$(grep -aE 'HF_FLUX_IMAGES=|HF_I2V_CLIPS=|HF_VISUALS_SKIP' /tmp/hf_visuals.log | tail -n 2 | tr '\n' ' ')"
-log "kaggle=$(grep -aE 'KAGGLE_3D=|KAGGLE_3D_SKIP' /tmp/kaggle_3d.log | tail -n 1)"
-grep -aE "HF_CLIENT|HF_FLUX_IMAGE |HF_I2V_CLIP |HF_IMAGE_FAIL|HF_I2V_SKIP|HF_PROMPT_FALLBACK|HF_WARN|HF_VISUALS_SKIP" /tmp/hf_visuals.log | tail -n 10 || true
-grep -aE "BLENDER_|KAGGLE_3D" /tmp/kaggle_3d.log | tail -n 4 || true
+# Gate every HF still. Black/white/HTML files are deleted here so the assembler
+# can never pick them up; Kaggle then sees those scenes as missing.
+if [ -f visual_check.py ] && [ -d public/assets ]; then
+  python3 visual_check.py sweep --kind image --dir public/assets --prefix hf_scene_ \
+    > /tmp/visual_check_hf.log 2>&1 || true
+  grep -aE "VISUAL_CHECK=REJECT|VISUAL_CHECK_SWEEP|VISUAL_REMOVED" \
+    /tmp/visual_check_hf.log | tail -n 8 || true
+fi
+
+vis_plan() {
+  python3 - <<'PY'
+import json, os
+try:
+    story = json.load(open("public/storyboard.json", encoding="utf-8"))
+except Exception:
+    story = {}
+scenes = story.get("scenes") or []
+prompts = [i for i, s in enumerate(scenes)
+           if isinstance(s, dict) and str(s.get("visual_prompt") or "").strip()]
+valid = sum(1 for i in prompts
+            if os.path.isfile("public/assets/hf_scene_%d.png" % i))
+blender = 1 if (story.get("blender_3d") is True or any(
+    isinstance(s, dict) and s.get("blender_3d") for s in scenes)) else 0
+print("SCENES_WITH_PROMPT=%d" % len(prompts))
+print("HF_VALID_IMAGES=%d" % valid)
+print("MISSING_VISUALS=%d" % max(0, len(prompts) - valid))
+print("BLENDER_WANTED=%d" % blender)
+PY
+}
+
+eval "$(vis_plan)"
+log "VIS_PLAN hf_valid=${HF_VALID_IMAGES} missing=${MISSING_VISUALS} blender=${BLENDER_WANTED}"
+
+KAGGLE_ROUTE="NONE"
+NEED_KAGGLE=0
+[ "${MISSING_VISUALS:-0}" -ge 2 ] && NEED_KAGGLE=1
+[ "${HF_VALID_IMAGES:-0}" -lt 2 ] && [ "${MISSING_VISUALS:-0}" -gt 0 ] && NEED_KAGGLE=1
+[ "${BLENDER_WANTED:-0}" -eq 1 ] && NEED_KAGGLE=1
+
+if [ "$NEED_KAGGLE" -eq 1 ] && [ -f kaggle_visuals.py ]; then
+  log "kaggle_visuals start (hf_valid=${HF_VALID_IMAGES} missing=${MISSING_VISUALS} blender=${BLENDER_WANTED})"
+  python3 kaggle_visuals.py > /tmp/kaggle_visuals.log 2>&1 \
+    || log "kaggle_visuals failed (non-fatal)"
+  grep -aE "KAGGLE_VISUALS|GPU_ROUTE|KAGGLE_3D_CLEANED|SDXL_|BLENDER_" \
+    /tmp/kaggle_visuals.log | tail -n 14 || true
+  KAGGLE_ROUTE="$(head -n 1 /tmp/gpu_route_kaggle.txt 2>/dev/null || echo NONE)"
+  [ -n "$KAGGLE_ROUTE" ] || KAGGLE_ROUTE="NONE"
+elif [ "$NEED_KAGGLE" -eq 1 ]; then
+  log "kaggle_visuals.py missing; skipping GPU fill"
+else
+  log "kaggle_visuals skip reason=enough_hf_images hf_valid=${HF_VALID_IMAGES}"
+fi
+
+# Re-gate everything (HF + Kaggle share the hf_scene_<i>.png naming).
+if [ -f visual_check.py ] && [ -d public/assets ]; then
+  python3 visual_check.py sweep --kind image --dir public/assets --prefix hf_scene_ \
+    > /tmp/visual_check_all.log 2>&1 || true
+  python3 visual_check.py sweep --kind video --dir public/assets --prefix kaggle_3d \
+    > /tmp/visual_check_video.log 2>&1 || true
+  grep -aE "VISUAL_CHECK_SWEEP|VISUAL_REMOVED" \
+    /tmp/visual_check_all.log /tmp/visual_check_video.log | tail -n 8 || true
+fi
+
+eval "$(vis_plan)"
+log "VIS_FINAL hf_valid=${HF_VALID_IMAGES} missing=${MISSING_VISUALS} kaggle=${KAGGLE_ROUTE}"
+
+KAGGLE_BLENDER=0
+case "$KAGGLE_ROUTE" in
+  *BLENDER*) KAGGLE_BLENDER=1 ;;
+esac
+
+# Last resort: both AI routes delivered nothing. Never ship a flat dark frame.
+if [ "${HF_VALID_IMAGES:-0}" -eq 0 ] && [ "$KAGGLE_BLENDER" -eq 0 ]; then
+  if [ -f procedural_fallback.py ]; then
+    log "visual fallback: procedural animated starfield"
+    python3 procedural_fallback.py --out public/assets/proc_fallback.mp4 \
+      > /tmp/procedural_fallback.log 2>&1 || true
+    grep -aE "PROCEDURAL_" /tmp/procedural_fallback.log | tail -n 3 || true
+  else
+    log "procedural_fallback.py missing; assembler keeps palette gradient"
+  fi
+fi
+
+GPU_ROUTE="PROCEDURAL"
+if [ "${HF_VALID_IMAGES:-0}" -gt 0 ]; then
+  case "$KAGGLE_ROUTE" in
+    KAGGLE_*) GPU_ROUTE="HF_FLUX+$KAGGLE_ROUTE" ;;
+    *) GPU_ROUTE="HF_FLUX" ;;
+  esac
+elif [ "$KAGGLE_ROUTE" != "NONE" ] && [ "$KAGGLE_ROUTE" != "GONE" ]; then
+  GPU_ROUTE="$KAGGLE_ROUTE"
+fi
+log "VISUAL_ROUTE=$GPU_ROUTE hf_valid=${HF_VALID_IMAGES} kaggle=$KAGGLE_ROUTE"
+
+# Persist the route next to the failure code without overwriting it.
+GPU_ROUTE="$GPU_ROUTE" python3 - <<'PY' || true
+import json, os, time
+path = os.environ.get("ARTGEN_DIAG_PATH", "/tmp/artgen_diag.json")
+try:
+    data = json.load(open(path, encoding="utf-8")) if os.path.isfile(path) else {}
+except Exception:
+    data = {}
+if not isinstance(data, dict):
+    data = {}
+data["gpu_route"] = os.environ.get("GPU_ROUTE", "UNKNOWN")
+data["gpu_route_final_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as fh:
+    json.dump(data, fh, indent=2, sort_keys=True)
+    fh.write("\n")
+os.replace(tmp, path)
+PY
 
 # ---------------------------------------------------------------------------
 # 6. Transparent Remotion HUD cards (max three stills, one per distinct card).

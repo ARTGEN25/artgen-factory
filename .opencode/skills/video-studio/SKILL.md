@@ -21,8 +21,8 @@ upload. Your job ends when those two files are valid.
 - **Do not edit** `.tsx`, `src/`, `package.json`, `tsconfig.json`,
   `remotion.config.ts`, or anything under `public/` except `storyboard.json`.
 - **Do not run** `npx remotion render`, `remotion still`, `ffmpeg`, `npx tsc`,
-  `video_audio.py`, `hf_visuals.py` or `kaggle_3d.py`. The build step runs them
-  with the right flags, quota and parallelism.
+  `video_audio.py`, `hf_visuals.py`, `kaggle_visuals.py` or `kaggle_3d.py`. The
+  build step runs them with the right flags, quota and parallelism.
 - **Do not** create a second composition, delete `voice.mp3`/`words.json`, or
   print tokens, keys, or upload URLs.
 - Read-only inspection is fine: `ls public/assets`, `cat public/assets/...`
@@ -150,6 +150,14 @@ These four optional fields upgrade the reel from motion graphics to real 3D art.
   still looks good without it, so never depend on it for meaning.
 - `hud` is a small pill in the upper third (badge + title + optional big stat).
   Keep `title` under 8 words; it is a card, not a paragraph.
+
+**Automatic routing (no extra fields needed).** The build validates every still
+with `visual_check.py` (a black, white or corrupt file is deleted). If fewer
+than two valid stills arrive, or `blender_3d` is set, one Kaggle T4 kernel fills
+the gaps with SDXL-Turbo in the same GPU slot as the Blender shot. If both GPU
+routes fail, a procedural animated starfield carries the reel - never a flat
+dark frame. You only need to describe good shots; the router decides where they
+are rendered.
 
 ### Stock B-roll (optional)
 

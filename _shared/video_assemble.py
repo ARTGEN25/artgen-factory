@@ -140,28 +140,46 @@ def pick_sources(scenes):
         if os.path.isfile(png):
             sources.append(("image", png, "hf_flux"))
             continue
-        sources.append(("gradient", "", "gradient"))
+        # No AI asset for this scene. Prefer the animated procedural clip over
+        # the flat gradient so a quota-out reel still moves.
+        if os.path.isfile("public/assets/proc_fallback.mp4"):
+            sources.append(("video", "public/assets/proc_fallback.mp4", "procedural"))
+        else:
+            sources.append(("gradient", "", "gradient"))
     return sources
 
 
-def build_segment(index, kind, src, duration, hud_png, w, h, c0, c1):
+def build_segment(index, kind, src, duration, hud_png, w, h, c0, c1,
+                  zoom_in=False):
     out = "out/seg/seg_%02d.mp4" % index
     cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+
+    # The hook cut opens slightly tighter: a faster zoom reads as energy on a
+    # phone screen without a hard whip-pan.
+    zoom = "min(1.0+0.0024*on,1.20)" if zoom_in else "min(1.0+0.0010*on,1.12)"
+    zoom_flt = (
+        "zoompan=z='%s':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+        "d=1:s=%dx%d:fps=%d,setsar=1" % (zoom, w, h, FPS)
+    )
 
     if kind == "image":
         cmd += ["-loop", "1", "-i", src]
         base = (
-            "scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,"
-            "zoompan=z='min(1.0+0.0010*on,1.12)':x='iw/2-(iw/zoom/2)':"
-            "y='ih/2-(ih/zoom/2)':d=1:s=%dx%d:fps=%d,setsar=1"
-            % (w * 2, h * 2, w, h, w, h, FPS)
+            "scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,%s"
+            % (w * 2, h * 2, w, h, zoom_flt)
         )
     elif kind == "video":
         cmd += ["-stream_loop", "-1", "-i", src]
-        base = (
-            "scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,"
-            "fps=%d,setsar=1" % (w, h, w, h, FPS)
-        )
+        if zoom_in:
+            base = (
+                "scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,"
+                "%s" % (w * 2, h * 2, w, h, zoom_flt)
+            )
+        else:
+            base = (
+                "scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,"
+                "fps=%d,setsar=1" % (w, h, w, h, FPS)
+            )
     else:
         cmd += ["-f", "lavfi", "-i",
                 "gradients=s=%dx%d:c0=0x%s:c1=0x%s:speed=0.02" % (w, h, c0, c1)]
@@ -228,7 +246,7 @@ def write_ass(words, accent, fmt, total_ms):
     accent_hex = ass_color(accent)
     white = "&H00FFFFFF"
     font_size = 66 if fmt != "16:9" else 54
-    margin_v = 360 if fmt != "16:9" else 96
+    margin_v = 420 if fmt != "16:9" else 96
     play_w, play_h = dims(fmt)
 
     # Group words into 1-4 word caption lines.
@@ -316,6 +334,19 @@ def assemble():
     weight_sum = sum(weights) or 1
     lengths = [round((duration + XFADE * (n - 1)) * wt / weight_sum, 3) for wt in weights]
 
+    # Creator pacing: the first cut lands at or before 2.5s. The time it gives
+    # up is redistributed to the rest so the audio and video stay in sync.
+    if n >= 2 and lengths[0] > 2.5:
+        hook = 2.5
+        moved = lengths[0] - hook
+        lengths[0] = hook
+        rest_weight = float(sum(weights[1:])) or 1.0
+        for i in range(1, n):
+            lengths[i] = round(lengths[i] + moved * weights[i] / rest_weight, 3)
+        target = round(duration + XFADE * (n - 1), 3)
+        lengths[-1] = round(target - sum(lengths[:-1]), 3)
+        print("HOOK_PACING first=%.2fs total=%.2fs" % (lengths[0], sum(lengths)))
+
     try:
         hud_map = json.load(open("/tmp/hud_map.json", "r", encoding="utf-8"))
     except Exception:
@@ -326,7 +357,8 @@ def assemble():
 
     for index, ((kind, src, origin), length) in enumerate(zip(sources, lengths)):
         hud_png = "out/hud/hud_%s.png" % hud_map.get(str(index), 0)
-        build_segment(index, kind, src, length, hud_png, w, h, c0, c1)
+        build_segment(index, kind, src, length, hud_png, w, h, c0, c1,
+                      zoom_in=(index == 0))
         print("SCENE_SRC=%d %s %s %.2fs" % (index, origin, os.path.basename(src) or "-", length))
 
     write_ass(words, accent, fmt, int(total * 1000))

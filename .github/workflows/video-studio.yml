@@ -363,13 +363,14 @@ jobs:
           echo "FONTS_N=$(fc-list 2>/dev/null | wc -l)"
 
           python3 -m pip install --quiet --disable-pip-version-check \
-            edge-tts gradio_client huggingface_hub six "kaggle<2"
+            edge-tts gradio_client huggingface_hub six "kaggle<2" pillow numpy
 
           CHROME="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser || true)"
           echo "CHROME_BIN=$CHROME" >> "$GITHUB_ENV"
 
           ffmpeg -version 2>&1 | head -n 1
           python3 -c "import edge_tts, importlib.metadata as m; print('edge_tts', m.version('edge-tts'))"
+          python3 -c "import PIL, numpy; print('PIL', PIL.__version__, 'numpy', numpy.__version__)"
           echo "TOOLS_OK chrome=${CHROME:-none}"
 
       - name: Prepare work dir
@@ -382,10 +383,15 @@ jobs:
           cp _shared/stock_media.py /tmp/video_work/stock_media.py
           cp _shared/hf_visuals.py /tmp/video_work/hf_visuals.py
           cp _shared/kaggle_3d.py /tmp/video_work/kaggle_3d.py
+          cp _shared/kaggle_visuals.py /tmp/video_work/kaggle_visuals.py
+          cp _shared/visual_check.py /tmp/video_work/visual_check.py
+          cp _shared/procedural_fallback.py /tmp/video_work/procedural_fallback.py
+          cp _shared/diag.py /tmp/video_work/diag.py
           cp _shared/video_assemble.py /tmp/video_work/video_assemble.py
           chmod +x /tmp/video_work/video_audio.py /tmp/video_work/stock_media.py \
             /tmp/video_work/hf_visuals.py /tmp/video_work/kaggle_3d.py \
-            /tmp/video_work/video_assemble.py
+            /tmp/video_work/kaggle_visuals.py /tmp/video_work/visual_check.py \
+            /tmp/video_work/procedural_fallback.py /tmp/video_work/video_assemble.py
 
           rm -rf /tmp/video_src_pristine
           cp -a /tmp/video_work/src /tmp/video_src_pristine
@@ -565,6 +571,14 @@ jobs:
             echo "VIDEO_OK"
           else
             echo "VIDEO_CHECK_FAIL: no valid video+audio pair"
+          fi
+
+          # Carry the visual route into the ledger summary (HF_FLUX,
+          # KAGGLE_SDXL_TURBO, KAGGLE_BLENDER, PROCEDURAL...).
+          ROUTE="$(python3 -c "import json;print(json.load(open('/tmp/artgen_diag.json')).get('gpu_route',''))" 2>/dev/null || true)"
+          if [ -n "${ROUTE:-}" ]; then
+            echo " gpu_route=${ROUTE}" >> /tmp/video_summary
+            echo "GPU_ROUTE=${ROUTE}"
           fi
 
       - name: Upload to Drive
