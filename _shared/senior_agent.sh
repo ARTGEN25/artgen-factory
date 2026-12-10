@@ -666,6 +666,9 @@ fi
 # Project memory is written only for a verified build and always before the
 # archive is packed, so the next incremental run can read it from Drive.
 if [ "$VERIFIED" -eq 1 ]; then
+  FAIL_CODE="OK"
+  python3 "$REPO_ROOT/_shared/diag.py" ok --stage "verify" --model "$MODEL" \
+    --attempts 0 --detail "Playwright QA passed" >>"$BUILD_LOG" 2>&1 || true
   python3 "$REPO_ROOT/_shared/context_md.py" "$WORK_DIR" "$PROJECT_NAME" "$TASK_TYPE" "$PROMPT" "$INCREMENTAL_MODE" >>"$BUILD_LOG" 2>&1 \
     || log "WARN: CONTEXT.md writer failed"
   log "CONTEXT.md: $(wc -c < "$WORK_DIR/CONTEXT.md" 2>/dev/null || echo 0) bytes"

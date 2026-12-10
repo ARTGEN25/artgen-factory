@@ -88,12 +88,23 @@ for m in "${FB_LIST[@]:-}"; do
   [ "$m" = "$MODEL" ] && continue
   MODELS+=("$m")
 done
-[ "${#MODELS[@]}" -eq 1 ] && MODELS+=("$MODEL")
+# A fallback that turns out to be unauthorised must not consume the last
+# attempt: close the chain with the primary so the final retry goes home.
+while [ "${#MODELS[@]}" -lt "$MAX_ATTEMPTS" ]; do
+  MODELS+=("$MODEL")
+done
 
 log_line() { printf '%s\n' "$*" | tee -a "$LOG"; }
 
 OUT_FILE="$(mktemp /tmp/retry_agent_out.XXXXXX)" || exit 2
-cleanup() { rm -f "$OUT_FILE"; }
+FAIL_SNAPSHOT="/tmp/artgen_agent_fail.log"
+cleanup() {
+  # Keep the last failing output on disk for a human; drop the scratch copy.
+  if [ "${CODE:-}" != "OK" ] && [ -s "$OUT_FILE" ]; then
+    cp -f "$OUT_FILE" "$FAIL_SNAPSHOT" 2>/dev/null || true
+  fi
+  rm -f "$OUT_FILE"
+}
 trap cleanup EXIT
 
 ATTEMPTS=0
@@ -188,7 +199,6 @@ python3 "$DIAG_PY" set --code "$CODE" --stage "$STAGE" \
   echo "DIAG_ATTEMPTS=$ATTEMPTS"
   echo "DIAG_MODEL=$MODEL_USED"
   echo "DIAG_RC=$RC"
-  echo "DIAG_OUT=$OUT_FILE"
   echo "DIAG_STAGE=$STAGE"
 } > "$SIDE" 2>/dev/null || true
 

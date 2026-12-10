@@ -257,7 +257,7 @@ jobs:
           # the fallback free model; the Playwright MCP config is passed through.
           OPENCODE_BIN="$HOME/.opencode/bin/opencode" bash _shared/retry_agent.sh \
             --stage browser_agent --prompt /tmp/browser_prompt.txt --dir /tmp/browser_work \
-            --timeout "${BROWSER_AGENT_TIMEOUT:-3600}" --model "$MODEL" \
+            --timeout "${BROWSER_AGENT_TIMEOUT:-}" --model "$MODEL" \
             --fallback "${FALLBACK_MODEL:-opencode/deepseek-v4.1-flash-free}" \
             --log /tmp/browser_agent.log --side /tmp/artgen_diag.stage \
             --config /tmp/browser_work/opencode.json || RC=$?
