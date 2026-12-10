@@ -568,6 +568,7 @@ fi
 if [ -n "$HF_PID" ]; then
   wait "$HF_PID" || log "hf_visuals worker failed (non-fatal)"
 fi
+log "hf=$(grep -aE 'HF_FLUX_IMAGES=|HF_I2V_CLIPS=|HF_VISUALS_SKIP' /tmp/hf_visuals.log | tail -n 2 | tr '\n' ' ')"
 
 # Gate every HF still. Black/white/HTML files are deleted here so the assembler
 # can never pick them up; Kaggle then sees those scenes as missing.
@@ -576,6 +577,13 @@ if [ -f visual_check.py ] && [ -d public/assets ]; then
     > /tmp/visual_check_hf.log 2>&1 || true
   grep -aE "VISUAL_CHECK=REJECT|VISUAL_CHECK_SWEEP|VISUAL_REMOVED" \
     /tmp/visual_check_hf.log | tail -n 8 || true
+
+  # I2V clips are media too: a black 3.5 s mp4 would outrank a good still in
+  # the assembler, so it must pass the same pixel-variance gate.
+  python3 visual_check.py sweep --kind video --dir public/assets --prefix hf_scene_ \
+    > /tmp/visual_check_i2v.log 2>&1 || true
+  grep -aE "VISUAL_CHECK=REJECT|VISUAL_CHECK_SWEEP|VISUAL_REMOVED" \
+    /tmp/visual_check_i2v.log | tail -n 4 || true
 fi
 
 vis_plan() {
