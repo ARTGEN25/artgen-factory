@@ -1,0 +1,236 @@
+name: Preview App
+
+# PREVIEW_APP — zero-manual-pull live preview.
+# Pulls web_builds/<project>.tar.gz from Drive, installs/builds it, serves it on
+# 127.0.0.1:<port>, exposes it through a Cloudflare quick tunnel and announces
+# the URL as SESSION_READY (mode PREVIEW_APP) so the brain can drop a clickable
+# link on the Calendar event / Task.
+#
+# Contract with artgen-gateway/api/dispatch.js: these exact four inputs.
+
+on:
+  workflow_dispatch:
+    inputs:
+      task_id:
+        description: Optional task id (enables TASK_RESULT reporting)
+        required: false
+        default: ''
+        type: string
+      project_name:
+        description: Project name under web_builds (A-Za-z0-9_-)
+        required: true
+        type: string
+      preview_port:
+        description: Port the preview server listens on
+        required: false
+        default: '3000'
+        type: string
+      ttl_sec:
+        description: Session lifetime guard (seconds)
+        required: false
+        default: '1800'
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUNBUFFERED: '1'
+  APPS_SCRIPT_URL: ${{ secrets.APPS_SCRIPT_URL }}
+  APPS_SCRIPT_TOKEN: ${{ secrets.APPS_SCRIPT_TOKEN }}
+  RUN_ID: ${{ github.run_id }}
+  TASK_ID: ${{ inputs.task_id }}
+  PROJECT_NAME: ${{ inputs.project_name }}
+  PREVIEW_PORT_IN: ${{ inputs.preview_port }}
+  TTL_SEC_IN: ${{ inputs.ttl_sec }}
+
+jobs:
+  preview:
+    name: PREVIEW_APP
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    concurrency:
+      group: preview-app
+      cancel-in-progress: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Reclaim disk
+        run: bash _shared/disk_clean.sh
+
+      - name: Fetch and unpack the build
+        run: |
+          set -euo pipefail
+
+          PROJ="$(printf '%s' "${PROJECT_NAME:-}" | tr -cd 'A-Za-z0-9_-' | cut -c1-64)"
+          [ -n "$PROJ" ] || { echo "PROJECT_NAME is required"; exit 2; }
+
+          case "${PREVIEW_PORT_IN:-3000}" in
+            ''|*[!0-9]*) PREVIEW_PORT=3000 ;;
+            *) PREVIEW_PORT="${PREVIEW_PORT_IN}" ;;
+          esac
+          if [ "$PREVIEW_PORT" -lt 1 ] || [ "$PREVIEW_PORT" -gt 65535 ]; then
+            PREVIEW_PORT=3000
+          fi
+          case "${TTL_SEC_IN:-1800}" in
+            ''|*[!0-9]*) TTL_SEC=1800 ;;
+            *) TTL_SEC="${TTL_SEC_IN}" ;;
+          esac
+
+          WORK="/tmp/preview_work/$PROJ"
+          rm -rf /tmp/preview_work
+          mkdir -p "$WORK"
+
+          bash _shared/callback.sh download_chunked web_builds "${PROJ}.tar.gz" /tmp/app.tar.gz
+
+          python3 - "$WORK" <<'PY'
+          import os, sys, tarfile
+
+          dest = sys.argv[1]
+          with tarfile.open('/tmp/app.tar.gz') as tf:
+              members = tf.getmembers()
+              if not members:
+                  raise SystemExit('archive is empty')
+              for m in members:
+                  name = m.name.replace('\\', '/')
+                  norm = os.path.normpath(name)
+                  if os.path.isabs(norm) or norm == '..' or norm.startswith('../'):
+                      raise SystemExit('unsafe path in archive: %s' % m.name)
+                  if m.issym() or m.islnk():
+                      raise SystemExit('links are not allowed in the archive: %s' % m.name)
+              tf.extractall(dest)
+
+          # senior_agent packs "<project>/..."; flatten a single top directory.
+          entries = [e for e in os.listdir(dest) if not e.startswith('.')]
+          if len(entries) == 1 and os.path.isdir(os.path.join(dest, entries[0])):
+              top = os.path.join(dest, entries[0])
+              for name in os.listdir(top):
+                  os.replace(os.path.join(top, name), os.path.join(dest, name))
+              os.rmdir(top)
+          if not os.listdir(dest):
+              raise SystemExit('archive unpacked to nothing')
+          print('UNPACKED %d entries' % len(os.listdir(dest)))
+          PY
+
+          {
+            echo "PROJECT_DIR=$WORK"
+            echo "PREVIEW_PORT=$PREVIEW_PORT"
+            echo "TTL_SEC=$TTL_SEC"
+          } >> "$GITHUB_ENV"
+          echo "ARTIFACT_READY project=$PROJ port=$PREVIEW_PORT ttl=$TTL_SEC"
+
+      - name: Boot the preview server
+        run: |
+          set -uo pipefail
+          bash _shared/preview_boot.sh "$PROJECT_DIR" "$PREVIEW_PORT"
+          echo "PREVIEW_UP mode=$(python3 -c "import json;print(json.load(open('/tmp/preview_meta.json'))['mode'])")"
+
+      - name: Tunnels
+        run: |
+          set -euo pipefail
+          bash _shared/tunnel_mgr.sh start preview "$PREVIEW_PORT"
+
+          PREVIEW_URL="$(cat /tmp/cf_preview.url)"
+          echo "::add-mask::$PREVIEW_URL"
+          echo "PREVIEW_URL=$PREVIEW_URL" >> "$GITHUB_ENV"
+          echo "TUNNEL_READY"
+
+      - name: Announce session
+        run: |
+          set -euo pipefail
+          PREVIEW_URL="$(cat /tmp/cf_preview.url)"
+
+          SESSION_JSON="$(PREVIEW_URL="$PREVIEW_URL" python3 - <<'PY'
+          import json, os
+          print(json.dumps({
+              "event_type": "SESSION_READY",
+              "mode": "PREVIEW_APP",
+              "run_id": os.environ["RUN_ID"],
+              "task_id": os.environ.get("TASK_ID", ""),
+              "project_name": os.environ.get("PROJECT_NAME", ""),
+              "preview_url": os.environ["PREVIEW_URL"],
+              "tunnel_url": os.environ["PREVIEW_URL"],
+              "ttl_sec": int(os.environ.get("TTL_SEC") or 1800),
+          }))
+          PY
+          )"
+
+          bash _shared/callback.sh post "$SESSION_JSON"
+          echo "SESSION_ANNOUNCED mode=PREVIEW_APP"
+
+      - name: Keepalive
+        run: |
+          set -uo pipefail
+          rm -f /tmp/artgen_stop_requested
+          bash _shared/watchdog.sh "$TTL_SEC" "$RUN_ID" >/tmp/watchdog.log 2>&1 &
+          echo "WATCHDOG_STARTED ttl=${TTL_SEC}s"
+
+          while [ ! -f /tmp/artgen_stop_requested ]; do
+            sleep 5
+            if [ -f /tmp/preview_app.log ] && ! kill -0 "$(cat /tmp/preview_app.pid 2>/dev/null)" 2>/dev/null; then
+              echo "PREVIEW_PROCESS_DIED"
+              echo "--- preview_app.log (tail 20) ---"
+              tail -20 /tmp/preview_app.log || true
+              exit 1
+            fi
+          done
+          echo "STOP_REQUESTED"
+          echo "KEEPALIVE_EXIT"
+
+      - name: Session cleanup
+        if: always()
+        run: |
+          set -uo pipefail
+          bash _shared/tunnel_mgr.sh stop preview || true
+
+          if [ -f /tmp/preview_app.pid ]; then
+            PID="$(cat /tmp/preview_app.pid)"
+            kill -TERM "-$PID" 2>/dev/null || kill -TERM "$PID" 2>/dev/null || true
+            sleep 1
+            kill -KILL "-$PID" 2>/dev/null || kill -KILL "$PID" 2>/dev/null || true
+          fi
+          rm -f /tmp/preview_app.pid
+
+          SESSION_JSON="$(python3 - <<'PY'
+          import json, os
+          print(json.dumps({
+              "event_type": "SESSION_CLOSED",
+              "run_id": os.environ.get("RUN_ID", ""),
+              "force": True,
+              "status": "DONE",
+          }))
+          PY
+          )"
+          bash _shared/callback.sh post "$SESSION_JSON" || true
+
+          if [ -n "${TASK_ID:-}" ]; then
+            RESULT_JSON="$(python3 - <<'PY'
+          import json, os
+          print(json.dumps({
+              "event_type": "TASK_RESULT",
+              "task_id": os.environ.get("TASK_ID", ""),
+              "source": "preview-app",
+              "mode": "PREVIEW_APP",
+              "status": "success",
+              "summary": "PREVIEW_APP %s closed" % os.environ.get("PROJECT_NAME", ""),
+              "run_url": "%s/%s/actions/runs/%s" % (
+                  os.environ.get("GITHUB_SERVER_URL", ""),
+                  os.environ.get("GITHUB_REPOSITORY", ""),
+                  os.environ.get("RUN_ID", "")),
+          }))
+          PY
+            )"
+            bash _shared/callback.sh post "$RESULT_JSON" || true
+          fi
+          echo "CLEANUP_DONE"

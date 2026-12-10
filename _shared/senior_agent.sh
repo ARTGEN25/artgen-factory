@@ -157,6 +157,16 @@ SPEC.md. Requirements:
 - Do NOT run a long-lived server yourself; do not run "npm run dev" and wait.
   You may run installs and one-off build/typecheck commands.
 - Do not delete or edit SPEC.md.
+- Write `artgen.run.json` in the project root so Auto-Preview can boot the
+  project without guessing:
+    {"install":"npm install --no-audit --no-fund",
+     "build":"npm run build",
+     "start":"npm run dev -- --host 0.0.0.0 --port 3000",
+     "port":3000,"serve":"static"}
+  `build` may be "" when there is nothing to build, and `serve` is "static"
+  when the build output (dist/) is what a preview should serve.
+- If you use Vite, also set `server: { allowedHosts: true }` and
+  `preview: { allowedHosts: true }` in vite.config.js so a tunnel host works.
 
 When finished, stop. Stage 3 will install, build, serve and verify your work.
 STATIC
@@ -208,8 +218,64 @@ fi
 log "SPEC.md ok ($(wc -c < "$WORK_DIR/SPEC.md") bytes)"
 
 # --------------------------------------------------------------- Stage 2
+# ---------------------------------------------------- preview contract
+# A project without artgen.run.json cannot be previewed deterministically, so
+# one is synthesised from the detected stack. The file is never overwritten.
+ensure_preview_contract() {
+  [ -s "$WORK_DIR/artgen.run.json" ] && return 0
+  PORT="$PORT" python3 - "$WORK_DIR" <<'PYGEN' || return 0
+import json, os, sys
+
+root = sys.argv[1]
+port = int(os.environ.get("PORT") or 3000)
+spec = {"install": "", "build": "", "start": "", "port": port}
+
+pkg = os.path.join(root, "package.json")
+if os.path.isfile(pkg):
+    try:
+        data = json.load(open(pkg))
+    except Exception:
+        data = {}
+    scripts = data.get("scripts") or {}
+    spec["install"] = "npm install --no-audit --no-fund"
+    if scripts.get("build"):
+        spec["build"] = "npm run build"
+        spec["serve"] = "static"
+    if scripts.get("start"):
+        spec["start"] = "npm start"
+    elif scripts.get("dev"):
+        spec["start"] = "npm run dev -- --host 0.0.0.0 --port %d" % port
+    else:
+        for cand in ("dist", "build", "out"):
+            if os.path.isfile(os.path.join(root, cand, "index.html")):
+                spec["start"] = "python3 -m http.server %d --bind 0.0.0.0 --directory %s" % (port, cand)
+                break
+elif os.path.isfile(os.path.join(root, "requirements.txt")) or any(
+        os.path.isfile(os.path.join(root, n)) for n in ("app.py", "main.py", "server.py")):
+    if os.path.isfile(os.path.join(root, "requirements.txt")):
+        spec["install"] = "python3 -m pip install -r requirements.txt"
+    for name in ("app.py", "main.py", "server.py"):
+        if os.path.isfile(os.path.join(root, name)):
+            spec["start"] = "python3 %s" % name
+            break
+elif os.path.isfile(os.path.join(root, "index.html")):
+    spec["start"] = "python3 -m http.server %d --bind 0.0.0.0" % port
+
+if not spec["start"]:
+    spec["start"] = "python3 -m http.server %d --bind 0.0.0.0" % port
+
+with open(os.path.join(root, "artgen.run.json"), "w") as fh:
+    json.dump(spec, fh, indent=2)
+    fh.write("\n")
+print("artgen.run.json synthesised")
+PYGEN
+  return 0
+}
+
 write_stage2_prompt
 run_agent "$WORK_DIR/.prompt_stage2.txt" "builder"
+ensure_preview_contract
+log "preview contract: $(tr -d '\n' < "$WORK_DIR/artgen.run.json" 2>/dev/null | cut -c1-160)"
 
 # --------------------------------------------------------- Stage 3 helpers
 server_pid=""
@@ -419,6 +485,7 @@ for attempt in 0 1 2; do
     failures="$(collect_failures)"
     write_repair_prompt "$failures"
     run_agent "$WORK_DIR/.prompt_repair.txt" "repair $attempt"
+    ensure_preview_contract
   fi
 
   hr

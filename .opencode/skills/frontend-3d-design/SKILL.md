@@ -103,7 +103,34 @@ it has to look deliberate.
 - Keep the canvas at `width >= 100` and `height >= 100` at every breakpoint —
   QA asserts this.
 
-## 6. Definition of done
+## 6. Preview contract (`artgen.run.json`)
+
+Every project must be bootable by `_shared/preview_boot.sh` without a human
+guessing commands, so write this file in the project root:
+
+```json
+{
+  "install": "npm install --no-audit --no-fund",
+  "build": "npm run build",
+  "start": "npm run dev -- --host 0.0.0.0 --port 3000",
+  "port": 3000,
+  "serve": "static"
+}
+```
+
+- `build` may be `""` when there is nothing to compile; `serve` is `"static"`
+  when the preview should serve the build output (`dist/`), `"dev"` when the
+  dev server is the only correct surface.
+- Vite: add `server: { allowedHosts: true }` and `preview: { allowedHosts: true }`.
+  A tunnel host (`*.trycloudflare.com`) is rejected by Vite's default host
+  check, so either allow it or let Auto-Preview serve `dist/` statically.
+- The app must work when served from a plain static server at `/`: no absolute
+  filesystem paths, no `file://`, and assets referenced with relative or
+  root-absolute URLs only.
+- Keep a real `index.html` with visible text in the DOM: the preview checks the
+  page, not just the canvas.
+
+## 7. Definition of done
 
 - `npm install && npm run build` succeeds from a clean clone.
 - Dev server serves HTTP 200 on `127.0.0.1:3000` within ~20s.

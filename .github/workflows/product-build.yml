@@ -139,6 +139,66 @@ jobs:
             } >> "$GITHUB_ENV"
           fi
 
+      - name: Mirror clean source to artgen-private (optional)
+        if: always()
+        env:
+          VAULT_PAT: ${{ secrets.VAULT_PAT }}
+          PROJECT_NAME: ${{ inputs.project_name }}
+          TASK_ID: ${{ inputs.task_id }}
+        run: |
+          set -uo pipefail
+          SRC="/tmp/product_work/${PROJECT_NAME}"
+          if [ ! -d "$SRC" ]; then
+            echo "No source tree to mirror"
+            exit 0
+          fi
+          if [ -z "${VAULT_PAT:-}" ]; then
+            echo "VAULT_PAT not configured - skipping artgen-private mirror (Drive web_builds is primary)"
+            exit 0
+          fi
+
+          echo "::add-mask::$VAULT_PAT"
+          export GIT_TERMINAL_PROMPT=0
+          export GIT_ASKPASS=/bin/true
+
+          STAGE="$(mktemp -d /tmp/vault_push.XXXXXX)"
+          git clone --quiet --depth 1             "https://x-access-token:${VAULT_PAT}@github.com/ARTGEN25/artgen-private.git"             "$STAGE/repo" 2>&1 | sed "s/${VAULT_PAT}/***/g" || exit 0
+          cd "$STAGE/repo" || exit 0
+
+          rm -rf "${PROJECT_NAME:?}"
+          mkdir -p "$PROJECT_NAME"
+          tar -C "$SRC" \
+            --exclude='node_modules' \
+            --exclude='.venv' \
+            --exclude='.git' \
+            --exclude='.env' \
+            --exclude='.env.*' \
+            --exclude='dist' \
+            --exclude='__pycache__' \
+            --exclude='*.log' \
+            --exclude='.server.pid' \
+            --exclude='.prompt_*' \
+            -cf - . | tar -C "$PROJECT_NAME" -xf -
+
+          git config user.name "Verma"
+          git config user.email "vermathesv9229@gmail.com"
+          git add -A -- "$PROJECT_NAME"
+          if git diff --cached --quiet; then
+            echo "artgen-private already up to date for ${PROJECT_NAME}"
+            exit 0
+          fi
+          git commit -q -m "build(${PROJECT_NAME}): ${TASK_ID:-product-build}"
+          for attempt in 1 2 3; do
+            if git push --quiet origin HEAD:main 2>&1 | sed "s/${VAULT_PAT}/***/g"; then
+              echo "VAULT_MIRROR_OK ${PROJECT_NAME}"
+              exit 0
+            fi
+            sleep $((attempt * 3))
+            git pull --rebase --quiet origin main 2>&1 | sed "s/${VAULT_PAT}/***/g" || true
+          done
+          echo "WARN: artgen-private mirror failed (Drive archive kept)"
+          exit 0
+
       - name: Upload QA artifacts to qa_reports
         if: always()
         env:

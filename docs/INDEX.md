@@ -22,3 +22,6 @@ Read this file first, then open only the matching file.
 - `../_shared/senior_agent.sh` — 3-stage agent (`web_3d|fullstack|bot`): SPEC.md → implement → install/build/serve/Playwright with 2 repairs; packs `/tmp/<project>.tar.gz`.
 - `../_shared/qa_verify.py` — Playwright gate: HTTP<400, 0 console.error, 0 pageerror, text>40, optional WebGL canvas; writes `qa_{desktop,mobile}.png` + `qa_report.json`.
 - `../.github/workflows/product-build.yml` — `PRODUCT_BUILD`: 30 min, Node 22 + Python + Chromium, uploads archive to `web_builds` and QA to `qa_reports`, then `REGISTER_PROJECT` + `TASK_RESULT`.
+- `../_shared/preview_boot.sh` — Auto-Preview boot: `artgen.run.json` or stack auto-detect (static `dist/` preferred), background server, 60s HTTP wait.
+- `../.github/workflows/preview-app.yml` — `PREVIEW_APP`: pull `web_builds/<project>.tar.gz`, unpack safely, boot, tunnel, `SESSION_READY`/`SESSION_CLOSED` (+ `TASK_RESULT`).
+- `../artgen.run.json` contract — `{install,build,start,port}` (+ optional `serve:"static"|"dev"`); synthesised by `senior_agent.sh` when absent; documented in `frontend-3d-design`.
