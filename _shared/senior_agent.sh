@@ -103,88 +103,77 @@ run_agent() {
 }
 
 # --------------------------------------------------------------- Stage 1
+# Prompt files are built with printf (never an unquoted heredoc): skill text
+# contains backticks and $ that a heredoc would execute as shell.
 write_stage1_prompt() {
-  cat > "$WORK_DIR/.prompt_stage1.txt" <<EOF
-You are the ARCHITECT in a three-stage senior engineering pipeline.
-
-PRODUCT BRIEF:
-$PROMPT
-
-TASK TYPE: $TASK_TYPE
-
-=== SKILL: $SKILL_NAME ===
-$SKILL_TEXT
-
-=== SKILL: qa-verifier ===
-$QA_TEXT
-
+  {
+    echo "You are the ARCHITECT in a three-stage senior engineering pipeline."
+    echo
+    echo "PRODUCT BRIEF:"
+    printf '%s\n\n' "$PROMPT"
+    printf 'TASK TYPE: %s\n\n' "$TASK_TYPE"
+    printf '=== SKILL: %s ===\n%s\n\n' "$SKILL_NAME" "$SKILL_TEXT"
+    printf '=== SKILL: qa-verifier ===\n%s\n\n' "$QA_TEXT"
+    cat <<'STATIC'
 YOUR ONLY JOB RIGHT NOW: write a short, concrete SPEC.md in the current
 directory (the project root). Do not create source files yet.
 
 SPEC.md must contain exactly these sections:
-1. Overview — one paragraph, what the product is and who uses it.
-2. Stack — exact packages/versions strategy (must install offline from
+1. Overview - one paragraph, what the product is and who uses it.
+2. Stack - exact packages/versions strategy (must install offline from
    npm/pip registries; no CDN <script> tags).
-3. File tree — every file you will create, with one-line purpose.
-4. Start command — the exact command that serves the app, and the port
-   ($PORT), bound to 127.0.0.1.
-5. Verification plan — build command, test command, and what the Playwright
+3. File tree - every file you will create, with one-line purpose.
+4. Start command - the exact command that serves the app, and the port
+   (see TASK TYPE/PORT in the brief), bound to 127.0.0.1.
+5. Verification plan - build command, test command, and what the Playwright
    desktop+mobile checks must prove.
-6. Risks — the two most likely failure modes and how the plan avoids them.
+6. Risks - the two most likely failure modes and how the plan avoids them.
 
 Keep SPEC.md under 120 lines. Write it, then stop.
-EOF
+STATIC
+  } > "$WORK_DIR/.prompt_stage1.txt"
 }
 
 write_stage2_prompt() {
-  cat > "$WORK_DIR/.prompt_stage2.txt" <<EOF
-You are the BUILDER in a three-stage senior engineering pipeline. The
-ARCHITECT has written SPEC.md in this directory; read it first.
-
-PRODUCT BRIEF:
-$PROMPT
-
-TASK TYPE: $TASK_TYPE
-
-=== SKILL: $SKILL_NAME ===
-$SKILL_TEXT
-
-=== SKILL: qa-verifier ===
-$QA_TEXT
-
+  {
+    echo "You are the BUILDER in a three-stage senior engineering pipeline."
+    echo "The ARCHITECT has written SPEC.md in this directory; read it first."
+    echo
+    echo "PRODUCT BRIEF:"
+    printf '%s\n\n' "$PROMPT"
+    printf 'TASK TYPE: %s\n\n' "$TASK_TYPE"
+    printf '=== SKILL: %s ===\n%s\n\n' "$SKILL_NAME" "$SKILL_TEXT"
+    printf '=== SKILL: qa-verifier ===\n%s\n\n' "$QA_TEXT"
+    cat <<'STATIC'
 YOUR JOB: implement the complete product in the current directory, matching
 SPEC.md. Requirements:
 
-- Create every file listed in SPEC.md. Real, working code — no placeholders,
+- Create every file listed in SPEC.md. Real, working code - no placeholders,
   no TODOs, no "coming soon" panels.
 - Dependencies must come from package.json / requirements.txt only. Never use
   a CDN <script> or a remote font stylesheet; the runner may be offline for
   third-party hosts.
-- The app must serve on 127.0.0.1:$PORT with the start command from SPEC.md.
+- The app must serve on 127.0.0.1:3000 with the start command from SPEC.md.
 - Do NOT run a long-lived server yourself; do not run "npm run dev" and wait.
   You may run installs and one-off build/typecheck commands.
 - Do not delete or edit SPEC.md.
 
 When finished, stop. Stage 3 will install, build, serve and verify your work.
-EOF
+STATIC
+  } > "$WORK_DIR/.prompt_stage2.txt"
 }
 
 write_repair_prompt() {
   local failures="$1"
-  cat > "$WORK_DIR/.prompt_repair.txt" <<EOF
-You are the BUILDER in repair mode. Stage 3 QA failed on this project.
-
-TASK TYPE: $TASK_TYPE
-
-=== SKILL: $SKILL_NAME ===
-$SKILL_TEXT
-
-=== SKILL: qa-verifier ===
-$QA_TEXT
-
-EXACT FAILURE OUTPUT (build / server / Playwright):
-$failures
-
+  {
+    echo "You are the BUILDER in repair mode. Stage 3 QA failed on this project."
+    echo
+    printf 'TASK TYPE: %s\n\n' "$TASK_TYPE"
+    printf '=== SKILL: %s ===\n%s\n\n' "$SKILL_NAME" "$SKILL_TEXT"
+    printf '=== SKILL: qa-verifier ===\n%s\n\n' "$QA_TEXT"
+    echo "EXACT FAILURE OUTPUT (build / server / Playwright):"
+    printf '%s\n\n' "$failures"
+    cat <<'STATIC'
 YOUR JOB: fix the root cause in the current directory, then stop.
 Rules:
 - Change the minimum necessary. Do not rewrite the app from scratch.
@@ -193,7 +182,8 @@ Rules:
 - Keep the start command and port from SPEC.md working.
 - You may run installs, builds and one-off checks. Do not leave a server
   running.
-EOF
+STATIC
+  } > "$WORK_DIR/.prompt_repair.txt"
 }
 
 hr
