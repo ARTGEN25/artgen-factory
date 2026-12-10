@@ -394,4 +394,35 @@ pushes it to `apks/`.
 
 ---
 
-_Last updated: 2026-12-10 (phase 3: Android) · owner: ARTGEN factory · yeh doc `docs/INDEX.md` se linked hai._
+## 12. Incremental upgrade (same project name)
+
+Ek hi naam se dobara build karo to pipeline pehle purana release restore karta hai, phir sirf delta lagata hai:
+
+```
+build16 "solar-3d-lab" web_3d "<new features only>"
+```
+
+| Step | Behaviour |
+|---|---|
+| Restore | `_shared/callback.sh list_assets web_builds "<project>.tar.gz"` → `download_chunked` → `/tmp/prev_app.tar.gz` → safe extract (symlinks/`..` reject) into `WORK_DIR`. Log line: `INCREMENTAL_RESTORE=OK project=<name>` |
+| No archive | Normal first build; log says `INCREMENTAL_RESTORE=NONE` |
+| Architect | `UPDATE_PLAN.md` — (a) what must stay, (b) smallest additions, (c) files touched, (d) QA gate |
+| Builder | Only the delta; identity/design/working features preserved |
+| Memory | `_shared/context_md.py` writes `CONTEXT.md` (stack, entrypoints, `artgen.run.json`, last QA gate, changelog) before packing |
+| Android | `android_apk` also restores (when the archive really is a Gradle app) and packs clean source (`no .gradle/ build/ .git`) to `web_builds/<project>.tar.gz` |
+
+Docs MCP: `/tmp/oc_builder_cfg.json` (`@upstash/context7-mcp`) loads for Architect + Builder only. QA/repair always run without MCP, so verification never depends on an external service.
+
+Troubleshooting:
+
+| Symptom | Fix |
+|---|---|
+| `INCREMENTAL_RESTORE=NONE (APPS_SCRIPT_URL/TOKEN not set)` | the agent step must export both secrets (already in `product-build.yml`) |
+| `FAILED_EXTRACT` | archive has absolute paths/links — it is rejected on purpose |
+| `DISCARD (not a Gradle app)` | archive was a web project; template wins, build still proceeds |
+| Two `web_builds/<project>.tar.gz` | delete the older duplicate: `trash_asset` by `file_id` |
+| Context7 timeout / rate limit | ignore — prompts tell the agent to continue offline |
+
+---
+
+_Last updated: 2026-12-10 (phase 4: incremental memory) · owner: ARTGEN factory · yeh doc `docs/INDEX.md` se linked hai._
