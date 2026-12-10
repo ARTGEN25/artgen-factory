@@ -105,7 +105,7 @@ jobs:
 
             adb logcat -d > /tmp/logcat.txt
             echo "---- crash scan"
-            if grep -qE "FATAL EXCEPTION|Process: $PKG" /tmp/logcat.txt; then
+            if grep -qE "FATAL EXCEPTION|am_crash|Process: $PKG .*has died" /tmp/logcat.txt; then
               echo "EMULATOR_CRASH_DETECTED"
               grep -nE -A 12 "FATAL EXCEPTION" /tmp/logcat.txt | head -60
               exit 1
