@@ -1,0 +1,165 @@
+name: Android Emulator Test
+
+# Phase 3 safety net: instead of installing an untrusted APK on a real phone,
+# boot a headless Android 34 emulator on the 16 GB runner, install the APK from
+# Drive 04_DATA_OUTPUTS/apks/, launch it, watch logcat for crashes, and keep a
+# screenshot as proof. runner.yml is never touched by this workflow.
+
+on:
+  workflow_dispatch:
+    inputs:
+      project_name:
+        description: 'Project name (APK in Drive apks/<name>.apk)'
+        required: true
+        type: string
+      task_id:
+        description: 'Task ID (optional, for the ledger link)'
+        required: false
+        default: 'android-emulator'
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUNBUFFERED: '1'
+  API_LEVEL: '34'
+  SCREENSHOT_TIMEOUT: '60'
+
+concurrency:
+  group: android-emulator
+  cancel-in-progress: false
+
+jobs:
+  emulator:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: KVM availability
+        run: |
+          set -euo pipefail
+          echo "kvm: $(ls -l /dev/kvm 2>/dev/null || echo missing)"
+          sudo udevadm control --reload-rules || true
+          sudo udevadm trigger || true
+          grep -c -E 'vmx|svm' /proc/cpuinfo || true
+
+      - name: Download APK from Drive
+        env:
+          APPS_SCRIPT_URL: ${{ secrets.APPS_SCRIPT_URL }}
+          APPS_SCRIPT_TOKEN: ${{ secrets.APPS_SCRIPT_TOKEN }}
+          PROJECT_NAME: ${{ inputs.project_name }}
+        run: |
+          set -uo pipefail
+          bash _shared/callback.sh download_chunked apks "${PROJECT_NAME}.apk" /tmp/app.apk
+          ls -l /tmp/app.apk
+          unzip -t /tmp/app.apk >/dev/null
+          echo "---- badging"
+          AAPT="$(ls "$ANDROID_HOME"/build-tools/*/aapt2 2>/dev/null | sort -V | tail -1)"
+          [ -n "$AAPT" ] || AAPT="$(ls /usr/local/lib/android/sdk/build-tools/*/aapt2 | sort -V | tail -1)"
+          "$AAPT" dump badging /tmp/app.apk > /tmp/badging.txt
+          head -4 /tmp/badging.txt
+          PKG="$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" /tmp/badging.txt | head -1)"
+          ACT="$(sed -n "s/^launchable-activity: name='\([^']*\)'.*/\1/p" /tmp/badging.txt | head -1)"
+          [ -n "$PKG" ] || { echo "could not read package name"; exit 1; }
+          [ -n "$ACT" ] || { echo "could not read launcher activity"; exit 1; }
+          echo "PKG=$PKG" >> "$GITHUB_ENV"
+          echo "ACT=$ACT" >> "$GITHUB_ENV"
+          echo "package=$PKG activity=$ACT"
+
+      - name: Boot emulator, install and launch
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ env.API_LEVEL }}
+          target: google_apis
+          arch: x86_64
+          profile: pixel_5
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: |
+            set -uo pipefail
+            adb wait-for-device
+            adb shell input keyevent 82 || true
+
+            echo "---- install"
+            adb install -r -t /tmp/app.apk
+
+            echo "---- launch"
+            adb logcat -c
+            adb shell am start -W -n "$PKG/$ACT" | tee /tmp/am_start.txt
+            grep -q "Status: ok" /tmp/am_start.txt || { echo "EMULATOR_LAUNCH_FAILED"; exit 1; }
+
+            echo "---- settle ${SCREENSHOT_TIMEOUT}s"
+            sleep "${SCREENSHOT_TIMEOUT}"
+
+            PID="$(adb shell pidof "$PKG" 2>/dev/null | tr -d '\r')"
+            echo "pid=$PID"
+            [ -n "$PID" ] || { echo "EMULATOR_PROCESS_DIED"; adb logcat -d | tail -80; exit 1; }
+
+            adb logcat -d > /tmp/logcat.txt
+            echo "---- crash scan"
+            if grep -qE "FATAL EXCEPTION|Process: $PKG" /tmp/logcat.txt; then
+              echo "EMULATOR_CRASH_DETECTED"
+              grep -nE -A 12 "FATAL EXCEPTION" /tmp/logcat.txt | head -60
+              exit 1
+            fi
+            echo "NO_FATAL_EXCEPTION"
+
+            echo "---- webview/network errors"
+            if grep -qiE "net::ERR_FILE_NOT_FOUND|ERR_ACCESS_DENIED|ERR_CONNECTION_REFUSED" /tmp/logcat.txt; then
+              echo "EMULATOR_ASSET_ERROR"
+              grep -inE "net::ERR_FILE_NOT_FOUND|ERR_ACCESS_DENIED|ERR_CONNECTION_REFUSED" /tmp/logcat.txt | head -20
+              exit 1
+            fi
+            echo "NO_WEBVIEW_ASSET_ERROR"
+
+            echo "---- screenshot"
+            adb exec-out screencap -p > /tmp/emulator.png
+            ls -l /tmp/emulator.png
+            [ "$(wc -c < /tmp/emulator.png)" -gt 20000 ] || { echo "EMULATOR_SCREENSHOT_TOO_SMALL"; exit 1; }
+            echo "EMULATOR_SCREENSHOT_OK"
+
+            echo "---- foreground activity"
+            adb shell dumpsys activity activities | grep -m2 -E "mResumedActivity|topResumedActivity" || true
+
+            echo "---- package is installed"
+            adb shell pm list packages | grep -q "$PKG" && echo "PACKAGE_INSTALLED"
+
+      - name: Upload screenshot to qa_reports
+        if: always()
+        env:
+          APPS_SCRIPT_URL: ${{ secrets.APPS_SCRIPT_URL }}
+          APPS_SCRIPT_TOKEN: ${{ secrets.APPS_SCRIPT_TOKEN }}
+          PROJECT_NAME: ${{ inputs.project_name }}
+        run: |
+          set -uo pipefail
+          if [ -f /tmp/emulator.png ] && [ "$(wc -c < /tmp/emulator.png)" -gt 20000 ]; then
+            bash _shared/callback.sh upload qa_reports /tmp/emulator.png \
+              "${PROJECT_NAME}_emulator.png" image/png | tee /tmp/emu_upload.txt
+          else
+            echo "no emulator screenshot to upload"
+          fi
+          if [ -f /tmp/logcat.txt ]; then
+            tail -400 /tmp/logcat.txt > /tmp/emulator_logcat.txt
+            bash _shared/callback.sh upload qa_reports /tmp/emulator_logcat.txt \
+              "${PROJECT_NAME}_emulator_logcat.txt" text/plain || echo "WARN: logcat upload failed"
+          fi
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Android emulator: ${{ inputs.project_name }}"
+            echo ""
+            echo "- package: \`${{ env.PKG }}\`"
+            echo "- launcher: \`${{ env.ACT }}\`"
+            echo "- job: ${{ job.status }}"
+            echo "- screenshot: \`qa_reports/${{ inputs.project_name }}_emulator.png\`"
+          } >> "$GITHUB_STEP_SUMMARY"
