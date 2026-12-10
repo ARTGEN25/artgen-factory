@@ -25,7 +25,9 @@ TASK_TYPE="${TASK_TYPE:-android_apk}"
 PROMPT="${PROMPT:-}"
 SOURCE_PROJECT="${SOURCE_PROJECT:-}"
 MODEL="${MODEL:-opencode/deepseek-v4.1-flash-free}"
+FALLBACK_MODEL="${FALLBACK_MODEL:-opencode/deepseek-v4.1-flash-free},google/gemini-3.5-flash-lite"
 STAGE_TIMEOUT="${STAGE_TIMEOUT:-900}"
+FAIL_CODE="OK"
 WORK_DIR="${WORK_DIR:-/tmp/product_work/$PROJECT_NAME}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TEMPLATE="$REPO_ROOT/_shared/android_template/base"
@@ -39,6 +41,12 @@ log() { printf '[android] %s\n' "$*" | tee -a "$BUILD_LOG"; }
 fail() {
   printf '[android] ERROR: %s\n' "$*" | tee -a "$BUILD_LOG" >&2
   echo "FAILED" > "$WORK_DIR/STATUS" 2>/dev/null || true
+  # One machine-readable code for the ledger: the agent stage that failed if we
+  # know it, otherwise the Gradle/QA gate.
+  if [ "$FAIL_CODE" = "OK" ]; then FAIL_CODE="ERR_BUILD"; fi
+  python3 "$REPO_ROOT/_shared/diag.py" set --code "$FAIL_CODE" --stage "gradle" \
+    --model "$MODEL" --attempts 0 --detail "$*" >>"$BUILD_LOG" 2>&1 || true
+  echo "ANDROID_DIAG_CODE=$FAIL_CODE" | tee -a "$BUILD_LOG" >&2
   if [ -s "$BUILD_LOG" ]; then
     echo "--- android_build.log (tail 60) ---" >&2
     tail -60 "$BUILD_LOG" >&2
@@ -294,18 +302,28 @@ JSON
 }
 
 # run_agent <prompt-file> <stage-label> [1 = load the Context7 docs MCP]
+# Delegates to _shared/retry_agent.sh: bounded retries on 429/502/503/timeout,
+# automatic model fallback, and /tmp/artgen_diag.json updated every call.
 run_agent() {
   local prompt_file="$1" label="$2" use_cfg="${3:-0}" rc
-  log "STAGE: $label (model=$MODEL, timeout=${STAGE_TIMEOUT}s, context7=$use_cfg)"
-  if [ "$use_cfg" = "1" ] && [ -s "$OC_CFG" ]; then
-    ( cd "$WORK_DIR" && OPENCODE_CONFIG="$OC_CFG" timeout "$STAGE_TIMEOUT" "$OPENCODE_BIN" run --auto \
-        --model "$MODEL" "$(cat "$prompt_file")" ) 2>&1 | tee -a "$BUILD_LOG"
+  local side="/tmp/artgen_diag.stage" cfg_args=()
+  log "STAGE: $label (model=$MODEL fallback=$FALLBACK_MODEL timeout=${STAGE_TIMEOUT}s, context7=$use_cfg)"
+  [ "$use_cfg" = "1" ] && [ -s "$OC_CFG" ] && cfg_args=(--config "$OC_CFG")
+  rm -f "$side"
+  OPENCODE_BIN="$OPENCODE_BIN" bash "$REPO_ROOT/_shared/retry_agent.sh" \
+    --stage "$label" --prompt "$prompt_file" --dir "$WORK_DIR" \
+    --timeout "$STAGE_TIMEOUT" --model "$MODEL" --fallback "$FALLBACK_MODEL" \
+    --log "$BUILD_LOG" --side "$side" "${cfg_args[@]}"
+  rc=$?
+  if [ -s "$side" ]; then
+    # shellcheck disable=SC1090
+    . "$side"
+    log "stage '$label' exit=$rc code=${DIAG_CODE:-ERR_UNKNOWN} attempts=${DIAG_ATTEMPTS:-1} model=${DIAG_MODEL:-$MODEL}"
+    [ "$rc" -ne 0 ] && [ "${DIAG_CODE:-}" != "OK" ] && FAIL_CODE="${DIAG_CODE:-ERR_UNKNOWN}"
   else
-    ( cd "$WORK_DIR" && timeout "$STAGE_TIMEOUT" "$OPENCODE_BIN" run --auto \
-        --model "$MODEL" "$(cat "$prompt_file")" ) 2>&1 | tee -a "$BUILD_LOG"
+    log "stage '$label' exit=$rc (no diag side file)"
+    [ "$rc" -ne 0 ] && FAIL_CODE="ERR_UNKNOWN"
   fi
-  rc=${PIPESTATUS[0]}
-  log "stage '$label' exit=$rc"
   return "$rc"
 }
 
@@ -518,7 +536,10 @@ else
 fi
 
 echo "VERIFIED" > "$WORK_DIR/STATUS"
-log "STATUS=VERIFIED apk=$APK_OUT"
+python3 "$REPO_ROOT/_shared/diag.py" ok --stage "gradle" --model "$MODEL" \
+  --attempts 0 --detail "testDebugUnitTest assembleDebug passed" >>"$BUILD_LOG" 2>&1 || true
+log "STATUS=VERIFIED apk=$APK_OUT diag=OK"
+echo "ANDROID_DIAG_CODE=OK"
 echo "APK_PATH=$APK_OUT"
 echo "APK_SIZE=$(wc -c < "$APK_OUT" | tr -d ' ')"
 echo "SOURCE_ARCHIVE=$ARCHIVE"

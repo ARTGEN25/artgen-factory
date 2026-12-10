@@ -343,6 +343,19 @@ jobs:
           summary = "PRODUCT_BUILD %s %s" % (project, status)
           if link:
               summary += " | DRIVE_LINK: " + link
+
+          # Structured failure code from _shared/diag.py (agent retry, QA gate,
+          # Drive, ...). Only tagged on failure so a green run stays quiet.
+          diag_code = ""
+          try:
+              with open("/tmp/artgen_diag.json", encoding="utf-8") as fh:
+                  diag = json.load(fh)
+              if isinstance(diag, dict) and not diag.get("ok", True):
+                  diag_code = str(diag.get("code") or "").strip()
+          except Exception:
+              diag_code = ""
+          if not ok and diag_code and diag_code != "OK":
+              summary += " [CODE=%s]" % diag_code
           payload = {
               "event_type": "TASK_RESULT",
               "task_id": task_id,

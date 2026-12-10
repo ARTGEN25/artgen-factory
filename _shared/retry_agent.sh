@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+# _shared/retry_agent.sh — one agent call, bounded retries, model fallback.
+#
+#   retry_agent.sh --stage architect --prompt /tmp/p.txt --dir /tmp/work \
+#                  --model google/gemini-3.5-flash-lite \
+#                  --fallback opencode/deepseek-v4.1-flash-free \
+#                  --timeout 900 --log /tmp/build.log [--config /tmp/oc.json]
+#
+# Why
+# ---
+# `opencode run` fails in three shapes that used to kill a whole build:
+#   * provider rate limit (429 / RESOURCE_EXHAUSTED) — retry on another model,
+#   * upstream 502/503 or an empty response — retry with backoff,
+#   * a hard failure (bad code, missing dep, auth) — do not burn time.
+# This wrapper retries ONLY the transient shapes (max 3 attempts, 5s -> 12s
+# backoff), switches to the fallback model when the primary is rate-limited or
+# times out, and records the outcome in /tmp/artgen_diag.json through
+# _shared/diag.py so the workflow can tag TASK_RESULT with [CODE=...].
+#
+# Output contract
+#   * agent output is streamed to stdout and appended to --log (same as before)
+#   * a side file (--side, default /tmp/artgen_diag.stage) holds shell vars:
+#       DIAG_CODE=... DIAG_ATTEMPTS=N DIAG_MODEL=... DIAG_RC=N DIAG_OUT=...
+#     so a caller can `source` it without parsing stdout
+#   * exit status = last attempt's exit status (0 only on success)
+#
+# Never prints tokens or URLs: diag.py sanitizes every detail string.
+
+set -uo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DIAG_PY="$HERE/diag.py"
+
+STAGE="agent"
+PROMPT_FILE=""
+WORK_DIR="."
+TIMEOUT=""
+MODEL="${MODEL:-opencode/deepseek-v4.1-flash-free}"
+FALLBACK="${FALLBACK_MODEL:-opencode/deepseek-v4.1-flash-free}"
+LOG=""
+CONFIG=""
+SIDE="/tmp/artgen_diag.stage"
+MAX_ATTEMPTS=3
+EXTRA_ARGS=()
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --stage) STAGE="${2:-}"; shift 2 ;;
+    --prompt) PROMPT_FILE="${2:-}"; shift 2 ;;
+    --dir) WORK_DIR="${2:-}"; shift 2 ;;
+    --timeout) TIMEOUT="${2:-}"; shift 2 ;;
+    --model) MODEL="${2:-}"; shift 2 ;;
+    --fallback) FALLBACK="${2:-}"; shift 2 ;;
+    --log) LOG="${2:-}"; shift 2 ;;
+    --config) CONFIG="${2:-}"; shift 2 ;;
+    --side) SIDE="${2:-}"; shift 2 ;;
+    --max-attempts) MAX_ATTEMPTS="${2:-3}"; shift 2 ;;
+    --) shift; EXTRA_ARGS=("$@"); break ;;
+    *) echo "retry_agent: unknown argument '$1'" >&2; exit 2 ;;
+  esac
+done
+
+[ -n "$PROMPT_FILE" ] && [ -f "$PROMPT_FILE" ] || {
+  echo "retry_agent: --prompt file missing" >&2; exit 2
+}
+[ -d "$WORK_DIR" ] || { echo "retry_agent: --dir '$WORK_DIR' not found" >&2; exit 2; }
+[ -n "$LOG" ] || LOG="/tmp/retry_agent.log"
+mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
+: >> "$LOG" 2>/dev/null || true
+case "$MAX_ATTEMPTS" in
+  ''|*[!0-9]*) MAX_ATTEMPTS=3 ;;
+  *)
+    if [ "$MAX_ATTEMPTS" -lt 1 ]; then MAX_ATTEMPTS=3; fi
+    if [ "$MAX_ATTEMPTS" -gt 3 ]; then MAX_ATTEMPTS=3; fi
+    ;;
+esac
+
+OPENCODE_BIN="${OPENCODE_BIN:-opencode}"
+PROMPT_TEXT="$(cat "$PROMPT_FILE")"
+
+# Model chain: primary first, then each fallback that differs, and the primary
+# again as the last resort so a two-model chain still gets a third attempt.
+IFS=',' read -r -a FB_LIST <<< "$FALLBACK"
+MODELS=("$MODEL")
+for m in "${FB_LIST[@]:-}"; do
+  m="$(printf '%s' "$m" | sed 's/^ *//; s/ *$//')"
+  [ -n "$m" ] || continue
+  [ "$m" = "$MODEL" ] && continue
+  MODELS+=("$m")
+done
+[ "${#MODELS[@]}" -eq 1 ] && MODELS+=("$MODEL")
+
+log_line() { printf '%s\n' "$*" | tee -a "$LOG"; }
+
+OUT_FILE="$(mktemp /tmp/retry_agent_out.XXXXXX)" || exit 2
+cleanup() { rm -f "$OUT_FILE"; }
+trap cleanup EXIT
+
+ATTEMPTS=0
+MODEL_USED="$MODEL"
+CODE="ERR_UNKNOWN"
+RC=1
+TRANSIENT_RE='\b(429|502|503)\b|resource[_ ]exhausted|rate[_ ]?limit|timed out|timeout|deadline exceeded|overloaded'
+
+while [ "$ATTEMPTS" -lt "$MAX_ATTEMPTS" ]; do
+  ATTEMPTS=$((ATTEMPTS + 1))
+  idx=$((ATTEMPTS - 1))
+  [ "$idx" -ge "${#MODELS[@]}" ] && idx=$((${#MODELS[@]} - 1))
+  MODEL_USED="${MODELS[$idx]}"
+
+  log_line "[retry_agent] stage=$STAGE attempt=$ATTEMPTS/$MAX_ATTEMPTS model=$MODEL_USED"
+
+  RUN=( "$OPENCODE_BIN" run --auto --model "$MODEL_USED" "$PROMPT_TEXT" )
+  [ "${#EXTRA_ARGS[@]}" -gt 0 ] && RUN+=( "${EXTRA_ARGS[@]}" )
+
+  : > "$OUT_FILE"
+  if [ -n "$TIMEOUT" ] && command -v timeout >/dev/null 2>&1; then
+    (
+      cd "$WORK_DIR" || exit 1
+      if [ -n "$CONFIG" ] && [ -s "$CONFIG" ]; then
+        export OPENCODE_CONFIG="$CONFIG"
+      fi
+      timeout "$TIMEOUT" "${RUN[@]}"
+    ) 2>&1 | tee -a "$LOG" > "$OUT_FILE"
+  else
+    (
+      cd "$WORK_DIR" || exit 1
+      if [ -n "$CONFIG" ] && [ -s "$CONFIG" ]; then
+        export OPENCODE_CONFIG="$CONFIG"
+      fi
+      "${RUN[@]}"
+    ) 2>&1 | tee -a "$LOG" > "$OUT_FILE"
+  fi
+  RC=${PIPESTATUS[0]}
+
+  if [ "$RC" -eq 0 ] && [ -s "$OUT_FILE" ]; then
+    CODE="OK"
+    break
+  fi
+
+  if [ "$RC" -eq 124 ]; then
+    CODE="ERR_TIMEOUT"
+  elif [ "$RC" -eq 0 ]; then
+    # Exit 0 but nothing came back: treat as a transient empty response.
+    CODE="ERR_UNKNOWN"
+  else
+    CODE="$(python3 "$DIAG_PY" classify "$OUT_FILE" 2>/dev/null || echo ERR_UNKNOWN)"
+  fi
+
+  if [ "$RC" -eq 0 ]; then
+    TRANSIENT=1
+  elif printf '%s' "$CODE" | grep -qE 'ERR_RATE_LIMIT|ERR_TIMEOUT'; then
+    TRANSIENT=1
+  elif grep -qEi "$TRANSIENT_RE" "$OUT_FILE" 2>/dev/null; then
+    TRANSIENT=1
+  else
+    TRANSIENT=0
+  fi
+
+  if [ "$TRANSIENT" -ne 1 ]; then
+    log_line "[retry_agent] non-transient failure code=$CODE rc=$RC — not retrying"
+    break
+  fi
+  if [ "$ATTEMPTS" -ge "$MAX_ATTEMPTS" ]; then
+    break
+  fi
+
+  if [ "$ATTEMPTS" -eq 1 ]; then
+    BACKOFF=5
+  else
+    BACKOFF=12
+  fi
+  log_line "[retry_agent] transient failure code=$CODE rc=$RC — retry in ${BACKOFF}s with next model"
+  sleep "$BACKOFF"
+done
+
+DETAIL="$(tail -c 4000 "$OUT_FILE" 2>/dev/null | DIAG_PY="$DIAG_PY" python3 -c '
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("diag", os.environ["DIAG_PY"])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+print(mod.sanitize(sys.stdin.read()))' 2>/dev/null || true)"
+python3 "$DIAG_PY" set --code "$CODE" --stage "$STAGE" \
+  --model "$MODEL_USED" --attempts "$ATTEMPTS" --detail "$DETAIL" >>"$LOG" 2>&1 || true
+
+{
+  echo "DIAG_CODE=$CODE"
+  echo "DIAG_ATTEMPTS=$ATTEMPTS"
+  echo "DIAG_MODEL=$MODEL_USED"
+  echo "DIAG_RC=$RC"
+  echo "DIAG_OUT=$OUT_FILE"
+  echo "DIAG_STAGE=$STAGE"
+} > "$SIDE" 2>/dev/null || true
+
+log_line "[retry_agent] stage=$STAGE code=$CODE attempts=$ATTEMPTS model=$MODEL_USED rc=$RC"
+[ "$CODE" = "OK" ] && exit 0
+exit "$RC"

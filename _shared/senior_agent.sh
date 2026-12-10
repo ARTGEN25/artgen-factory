@@ -26,7 +26,10 @@ TASK_TYPE="${TASK_TYPE:-web_3d}"
 PROMPT="${PROMPT:-}"
 PORT="${PORT:-3000}"
 MODEL="${MODEL:-opencode/deepseek-v4.1-flash-free}"
+# Free/secondary model used when the primary is rate-limited or times out.
+FALLBACK_MODEL="${FALLBACK_MODEL:-opencode/deepseek-v4.1-flash-free},google/gemini-3.5-flash-lite"
 STAGE_TIMEOUT="${STAGE_TIMEOUT:-900}"
+FAIL_CODE="OK"
 
 if [ -z "$PROJECT_NAME" ] || [ -z "$PROMPT" ]; then
   echo "SENIOR_AGENT_ERROR: PROJECT_NAME and PROMPT are required" >&2
@@ -184,17 +187,25 @@ restore_previous_build
 # offline so a docs server can never make a verification run flaky.
 run_agent() {
   local prompt_file="$1" label="$2" use_cfg="${3:-0}" rc
+  local side="/tmp/artgen_diag.stage" cfg_args=()
   hr
-  log "STAGE: $label (model=$MODEL, timeout=${STAGE_TIMEOUT}s, context7=$use_cfg)"
-  if [ "$use_cfg" = "1" ] && [ -s "$OC_CFG" ]; then
-    ( cd "$WORK_DIR" && OPENCODE_CONFIG="$OC_CFG" timeout "$STAGE_TIMEOUT" "$OPENCODE_BIN" run --auto \
-        --model "$MODEL" "$(cat "$prompt_file")" ) 2>&1 | tee -a "$BUILD_LOG"
+  log "STAGE: $label (model=$MODEL fallback=$FALLBACK_MODEL timeout=${STAGE_TIMEOUT}s, context7=$use_cfg)"
+  [ "$use_cfg" = "1" ] && [ -s "$OC_CFG" ] && cfg_args=(--config "$OC_CFG")
+  rm -f "$side"
+  OPENCODE_BIN="$OPENCODE_BIN" bash "$REPO_ROOT/_shared/retry_agent.sh" \
+    --stage "$label" --prompt "$prompt_file" --dir "$WORK_DIR" \
+    --timeout "$STAGE_TIMEOUT" --model "$MODEL" --fallback "$FALLBACK_MODEL" \
+    --log "$BUILD_LOG" --side "$side" "${cfg_args[@]}"
+  rc=$?
+  if [ -s "$side" ]; then
+    # shellcheck disable=SC1090
+    . "$side"
+    log "stage '$label' exit=$rc code=${DIAG_CODE:-ERR_UNKNOWN} attempts=${DIAG_ATTEMPTS:-1} model=${DIAG_MODEL:-$MODEL}"
+    [ "$rc" -ne 0 ] && [ "${DIAG_CODE:-}" != "OK" ] && FAIL_CODE="${DIAG_CODE:-ERR_UNKNOWN}"
   else
-    ( cd "$WORK_DIR" && timeout "$STAGE_TIMEOUT" "$OPENCODE_BIN" run --auto \
-        --model "$MODEL" "$(cat "$prompt_file")" ) 2>&1 | tee -a "$BUILD_LOG"
+    log "stage '$label' exit=$rc (no diag side file)"
+    [ "$rc" -ne 0 ] && FAIL_CODE="ERR_UNKNOWN"
   fi
-  rc=${PIPESTATUS[0]}
-  log "stage '$label' exit=$rc"
   return "$rc"
 }
 
@@ -637,6 +648,12 @@ if [ "$VERIFIED" -eq 1 ]; then
   echo "VERIFIED" > "$WORK_DIR/STATUS"
 else
   echo "FAILED" > "$WORK_DIR/STATUS"
+  # If the agent stages succeeded but verification never did, this is a QA
+  # failure, not an agent failure: tag it so the ledger says which.
+  if [ "$FAIL_CODE" = "OK" ]; then FAIL_CODE="ERR_QA"; fi
+  python3 "$REPO_ROOT/_shared/diag.py" set --code "$FAIL_CODE" --stage "verify" \
+    --model "$MODEL" --attempts 0 \
+    --detail "stage 3 did not pass after 2 repairs" >>"$BUILD_LOG" 2>&1 || true
   if [ ! -f "$WORK_DIR/qa_report.json" ]; then
     python3 - "$WORK_DIR/qa_report.json" <<'PY' 2>/dev/null || true
 import json, sys
@@ -674,9 +691,10 @@ else
   log "archive failed"
 fi
 
-log "PRODUCT_STATUS=$(cat "$WORK_DIR/STATUS")"
+log "PRODUCT_STATUS=$(cat "$WORK_DIR/STATUS") DIAG_CODE=$FAIL_CODE"
 log "QA_REPORT=$WORK_DIR/qa_report.json"
 echo "PRODUCT_STATUS=$(cat "$WORK_DIR/STATUS")"
+echo "PRODUCT_DIAG_CODE=$FAIL_CODE"
 echo "PRODUCT_DIR=$WORK_DIR"
 echo "PRODUCT_ARCHIVE=$ARCHIVE"
 

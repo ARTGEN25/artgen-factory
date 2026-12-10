@@ -221,16 +221,29 @@ jobs:
           fi
 
           RC=0
+          printf '%s' "$PROMPT_TEXT" > /tmp/video_prompt.txt
           # 5h50m: editing gets nearly the whole job budget, while leaving time
           # to checkpoint the script/storyboard/audio even on a timeout (124).
-          ( cd /tmp/video_work && timeout 21000 opencode run --auto --model "$MODEL" "$PROMPT_TEXT" ) \
-            >/tmp/video_studio.log 2>&1 || RC=$?
+          # retry_agent.sh retries 429/502/503/timeout and falls back to the
+          # secondary free model, so one provider hiccup cannot lose the edit.
+          OPENCODE_BIN="$HOME/.opencode/bin/opencode" bash _shared/retry_agent.sh \
+            --stage video_edit --prompt /tmp/video_prompt.txt --dir /tmp/video_work \
+            --timeout 21000 --model "$MODEL" \
+            --fallback "${FALLBACK_MODEL:-opencode/deepseek-v4.1-flash-free}" \
+            --log /tmp/video_studio.log --side /tmp/artgen_diag.stage || RC=$?
 
-          echo "AGENT_RUN_DONE exit=$RC log_lines=$(wc -l < /tmp/video_studio.log 2>/dev/null || echo 0)"
+          # shellcheck disable=SC1090
+          [ -s /tmp/artgen_diag.stage ] && . /tmp/artgen_diag.stage
+          echo "AGENT_RUN_DONE exit=$RC code=${DIAG_CODE:-ERR_UNKNOWN} attempts=${DIAG_ATTEMPTS:-1} model=${DIAG_MODEL:-$MODEL} log_lines=$(wc -l < /tmp/video_studio.log 2>/dev/null || echo 0)"
           tail -n 3 /tmp/video_studio.log 2>/dev/null | cut -c1-200 || true
           # Never fail the job here: video_build.sh validates the two authored
           # files and deterministically fills any gap (429, timeout, bad JSON).
           [ "$RC" -eq 0 ] || echo "WARN: opencode exited non-zero (exit=$RC); deterministic build still runs"
+
+          # The code travels to the build job inside the checkpoint, because
+          # TASK_RESULT is reported on a different runner.
+          mkdir -p /tmp/video_work
+          printf '%s\n' "${DIAG_CODE:-ERR_UNKNOWN}" > /tmp/video_work/agent_diag.txt
 
       - name: Checkpoint
         if: always()
@@ -246,6 +259,7 @@ jobs:
           [ -f public/voice.mp3 ] && FILES+=(public/voice.mp3)
           [ -f public/words.json ] && FILES+=(public/words.json)
           [ -d src ] && FILES+=(src)
+          [ -f agent_diag.txt ] && FILES+=(agent_diag.txt)
           if [ "${#FILES[@]}" -eq 0 ]; then
             echo "CHECKPOINT_SKIP: nothing to save"
             exit 0
@@ -595,6 +609,21 @@ jobs:
               summary = ""
           if not summary:
               summary = "video job finished without a validated render"
+          if os.environ.get("STATUS") != "OK":
+              code = ""
+              try:
+                  with open("/tmp/artgen_diag.json", encoding="utf-8") as fh:
+                      code = str(json.load(fh).get("code") or "").strip()
+              except Exception:
+                  code = ""
+              if not code or code == "OK":
+                  try:
+                      with open("/tmp/video_work/agent_diag.txt", encoding="utf-8") as fh:
+                          code = fh.read().strip()
+                  except Exception:
+                      code = ""
+              if code and code != "OK":
+                  summary += " [CODE=%s]" % code
           payload = {
               "event_type": "TASK_RESULT",
               "task_id": os.environ.get("TASK_ID", ""),

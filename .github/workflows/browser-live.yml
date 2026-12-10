@@ -252,10 +252,19 @@ jobs:
           PROMPT_TEXT="Use the browser-agent skill. The playwright MCP server is already attached to the visible Chrome over CDP; never launch another browser. Task: ${PROMPT}"
 
           RC=0
-          ( cd /tmp/browser_work && opencode run --auto --model "$MODEL" "$PROMPT_TEXT" ) \
-            >/tmp/browser_agent.log 2>&1 || RC=$?
+          printf '%s' "$PROMPT_TEXT" > /tmp/browser_prompt.txt
+          # retry_agent.sh retries transient 429/502/503/timeouts and switches to
+          # the fallback free model; the Playwright MCP config is passed through.
+          OPENCODE_BIN="$HOME/.opencode/bin/opencode" bash _shared/retry_agent.sh \
+            --stage browser_agent --prompt /tmp/browser_prompt.txt --dir /tmp/browser_work \
+            --timeout "${BROWSER_AGENT_TIMEOUT:-3600}" --model "$MODEL" \
+            --fallback "${FALLBACK_MODEL:-opencode/deepseek-v4.1-flash-free}" \
+            --log /tmp/browser_agent.log --side /tmp/artgen_diag.stage \
+            --config /tmp/browser_work/opencode.json || RC=$?
 
-          echo "AGENT_RUN_DONE exit=$RC log_lines=$(wc -l < /tmp/browser_agent.log 2>/dev/null || echo 0)"
+          # shellcheck disable=SC1090
+          [ -s /tmp/artgen_diag.stage ] && . /tmp/artgen_diag.stage
+          echo "AGENT_RUN_DONE exit=$RC code=${DIAG_CODE:-ERR_UNKNOWN} attempts=${DIAG_ATTEMPTS:-1} model=${DIAG_MODEL:-$MODEL} log_lines=$(wc -l < /tmp/browser_agent.log 2>/dev/null || echo 0)"
 
           # DONE badge + short hold so the human can see the final page and grab
           # the wheel for a follow-up before cleanup tears the session down.

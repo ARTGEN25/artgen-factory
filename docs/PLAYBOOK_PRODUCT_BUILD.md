@@ -414,6 +414,24 @@ build16 "solar-3d-lab" web_3d "<new features only>"
 
 Docs MCP: `/tmp/oc_builder_cfg.json` (`@upstash/context7-mcp`) loads for Architect + Builder only. QA/repair always run without MCP, so verification never depends on an external service.
 
+### Failure codes (`/tmp/artgen_diag.json`)
+
+Every agent call goes through `_shared/retry_agent.sh`, which retries only transient failures (3 attempts, 5s -> 12s) and switches to the fallback model on 429/502/503/timeout. `_shared/diag.py` writes the outcome and TASK_RESULT appends `[CODE=...]` on failure:
+
+| Code | Meaning |
+|---|---|
+| `ERR_RATE_LIMIT` | provider 429 / RESOURCE_EXHAUSTED after all attempts |
+| `ERR_AUTH` | 401/403, bad API key, permission denied |
+| `ERR_DEPS` | npm/pip install failure |
+| `ERR_BUILD` | tsc / Gradle `assembleDebug` / render failure |
+| `ERR_QA` | Playwright gate never passed |
+| `ERR_GPU_QUOTA` | no GPU / CUDA / T4 quota |
+| `ERR_TIMEOUT` | stage hit its timeout (exit 124) |
+| `ERR_DRIVE` | Drive upload/download/listing failed |
+| `ERR_UNKNOWN` | anything unclassified — read the sanitized `detail` |
+
+Inspect with `python3 _shared/diag.py show`; the detail is always < 200 chars and has URLs/tokens redacted.
+
 Troubleshooting:
 
 | Symptom | Fix |

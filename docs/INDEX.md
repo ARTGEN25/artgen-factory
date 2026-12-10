@@ -31,4 +31,6 @@ Read this file first, then open only the matching file.
 - `../_shared/context_md.py` — writes `CONTEXT.md` project memory (stack, files, entrypoints, preview contract, QA, changelog) before packing; keeps the changelog across rebuilds.
 - Incremental builds — `senior_agent.sh` restores `web_builds/<project>.tar.gz` into the work dir, Architect writes `UPDATE_PLAN.md`, Builder applies only the delta; `android_build.sh` packs clean Gradle source too.
 - Context7 docs MCP — `/tmp/oc_builder_cfg.json` (`@upstash/context7-mcp`) is loaded for Architect/Builder only; QA/repair stay offline.
+- `../_shared/diag.py` — error taxonomy (`OK|ERR_RATE_LIMIT|ERR_AUTH|ERR_DEPS|ERR_BUILD|ERR_QA|ERR_GPU_QUOTA|ERR_TIMEOUT|ERR_DRIVE|ERR_UNKNOWN`) + `/tmp/artgen_diag.json`; sanitized, token-free details.
+- `../_shared/retry_agent.sh` — one agent call with 3 attempts (5s→12s), model fallback on 429/502/503/timeout, diag side file (`DIAG_CODE`, `DIAG_ATTEMPTS`, `DIAG_MODEL`).
 - `../artgen.run.json` contract — `{install,build,start,port}` (+ optional `serve:"static"|"dev"`); synthesised by `senior_agent.sh` when absent; documented in `frontend-3d-design`.
