@@ -1,0 +1,305 @@
+# PLAYBOOK — Product Build (scratch se live web app)
+
+Yeh document batata hai ki `build16` / `preview16` pipeline kaise kaam karta hai,
+kitna time lagta hai, aur aap khud step-by-step kya karein. Sab commands
+Cloud Shell (`~/ARTGEN`) se chalte hain.
+
+---
+
+## 0. Ek nazar mein
+
+```
+brief (text)
+   │
+   ▼
+build16 ──► GitHub runner (16 GB, ubuntu-latest)
+   │            │
+   │            ├─ Stage 1 ARCHITECT  -> SPEC.md
+   │            ├─ Stage 2 BUILDER    -> poora source tree
+   │            └─ Stage 3 QA         -> install/build/serve + Playwright
+   │                                   (fail ho to repair loop, max 2)
+   ▼
+Drive  web_builds/<project>.tar.gz   +  qa_reports/<project>_qa_*.png
+       Projects_Index row VERIFIED
+       │
+       ▼
+preview16 ──► archive pull -> install/build -> static dist -> Cloudflare tunnel
+             SESSION_READY mode=PREVIEW_APP -> clickable Preview URL
+```
+
+Do alag workflows hain:
+
+| Workflow | Kaam | Typical time |
+|---|---|---|
+| `product-build.yml` | scratch se app likhna + QA | **~18 min** (30 min cap) |
+| `preview-app.yml` | bane hue app ko live serve karna | **~35 s** |
+
+---
+
+## 1. Measured timings (asli run se, 2026-12-10)
+
+### `build16 solar-3d-lab web_3d "…"` — run 48483663044
+
+| Step | Time |
+|---|---|
+| Job spin-up + checkout + Python/Node | ~4 s |
+| Playwright Chromium install (cached browsers) | 21 s |
+| opencode install | 2 s |
+| **Stage 1 — Architect** (`SPEC.md`, 5.2 KB) | **58 s** |
+| **Stage 2 — Builder** (7 source files, ~5.2k lines) | 15 min (stage cap) |
+| **Stage 3 — static gate** (`npm install` + `npm run build` + `compileall`) | 3 s |
+| Server boot (`npm run dev` on 127.0.0.1:3000) | 1 s |
+| Playwright QA (desktop 1280×800 + mobile 390×844) | 15 s |
+| Archive + Drive upload + QA upload + register | ~40 s |
+| **Total job** | **18 m 28 s** |
+
+Repair loop 0 baar chala (QA first attempt mein pass). Agar QA fail hota hai to
+har repair ~2–4 min leta hai, isliye 30-min job cap ke andar 1 repair aaram se
+aa jata hai.
+
+### `preview16 solar-3d-lab` — run 48501728512
+
+| Step | Time |
+|---|---|
+| Job spin-up + checkout | ~5 s |
+| Archive download (3,677,138 B, chunked) + unpack | 14 s |
+| `npm install` + `npm run build` + static serve | 6 s |
+| Cloudflare tunnel | 4 s |
+| `SESSION_READY` (URL announce) | 3 s |
+| **Total: command se live URL tak** | **~32 s** |
+
+Pehla preview run 1 m 30 s laga (tunnel retry + thanda npm cache) — normal.
+
+### `vaultsync solar-3d-lab` — ~10 s
+3.6 MB / 3 chunks, 23 files extracted.
+
+---
+
+## 2. One-time setup (agar naya machine)
+
+```bash
+# 1) secrets (kabhi repo mein commit na karein)
+#    ~/.artgen_secrets: APPS_SCRIPT_URL, APPS_SCRIPT_TOKEN, VERCEL_URL
+source ~/.artgen_secrets
+
+# 2) thin client + aliases
+ls ~/.local/bin/artbridge.py                 # preview16, build16, vaultsync
+grep -A30 'ARTGEN SIDE-B' ~/.bashrc          # build16/preview16/vaultsync wrappers
+
+# 3) health
+artheal          # 0 failures chahiye
+artcheck.py --all
+```
+
+GitHub repo secrets (`ARTGEN25/artgen-factory`): `APPS_SCRIPT_URL`,
+`APPS_SCRIPT_TOKEN`, `GEMINI_API_KEY`. Optional: `VAULT_PAT` (artgen-private
+mirror ke liye; na ho to step cleanly skip hota hai).
+
+---
+
+## 3. Step-by-step: naya app banao
+
+### Step 1 — brief likho
+Ek paragraph mein: kya banana hai, kaunsa stack, kaunse interactions, mobile
+behaviour. Jitna concrete, utna accha.
+
+```bash
+build16 "gravity-lab" web_3d "Build a sleek 3D gravity simulator with Three.js \
+  (Vite + vanilla JS): procedural planets, orbit rings, clickable info drawer, \
+  responsive mobile HUD."
+```
+
+`build16 <project_name> <web_3d|fullstack|bot> "<prompt>"`
+- `project_name`: `A-Z a-z 0-9 _ -`, 1–64 chars (yahi Drive filename + index key hai).
+- `web_3d` → 3D/visual web, `fullstack` → server+DB, `bot` → CLI/scraper.
+
+### Step 2 — run dekho (optional)
+```bash
+gh run list -R ARTGEN25/artgen-factory --workflow=product-build.yml -L 3
+gh run watch <run_id> -R ARTGEN25/artgen-factory --exit-status
+```
+Job ~18 min chalta hai. Beech mein `[senior]` lines log mein aati hain:
+`STAGE: architect`, `SPEC.md ok`, `STAGE: builder`, `npm install`,
+`Playwright QA: …`, `PRODUCT_STATUS=VERIFIED`.
+
+### Step 3 — result verify karo
+```bash
+artstatus                     # live session
+curl -s -H "x-artgen-token: $APPS_SCRIPT_TOKEN" \
+  "$VERCEL_URL/api/status?action=ledger_summary&tree=0" | python3 -c "
+import json,sys
+d=json.load(sys.stdin)
+for r in d['projects_index']['rows']:
+    if r['project_id']=='gravity-lab': print(r)"
+```
+Expected: `status: VERIFIED`, `ref_url` = Drive archive link.
+
+### Step 4 — preview
+```bash
+preview16 gravity-lab          # ~35 s
+# output:
+#   OK preview is live
+#   preview : https://xxxx.trycloudflare.com
+#   run id  : 48.........
+```
+Kholo, check karo, phir band karo:
+```bash
+stop16                         # session active: false
+```
+
+### Step 5 — source local lao
+```bash
+vaultsync gravity-lab          # -> ~/ARTGEN/vault/gravity-lab/
+```
+
+---
+
+## 4. Calendar / Tasks se (bina terminal)
+
+Google Tasks (`@default`) ya Calendar event ke title mein tag likho — sync
+automatically Task_Queue mein daal deta hai:
+
+| Tag | Matlab |
+|---|---|
+| `[BUILD] <brief>` | naya product build (`PRODUCT_BUILD`) |
+| `[BUILD] [TYPE:fullstack] [NAME:api-lab] <brief>` | type + explicit slug |
+| `[PREVIEW] solar-3d-lab` | us project ka live preview (`PREVIEW_APP`) |
+| `[AGENT]`, `[CMD]`, `[BROWSER]`, `[VIDEO]` | purane modes, waise hi |
+
+Defaults: `TYPE` = `web_3d`, `NAME` = payload se slugified.
+Dry-run (kuch dispatch nahi hota):
+```bash
+curl -sL -G "https://script.google.com/macros/s/<PINNED_DEPLOYMENT_ID>/exec" \
+  --data-urlencode "token=$APPS_SCRIPT_TOKEN" \
+  --data-urlencode "action=parse_tags" \
+  --data-urlencode "text=[BUILD] [TYPE:web_3d] [NAME:test-app] hello"
+```
+
+---
+
+## 5. Andar kya hota hai (3 stages)
+
+### Stage 1 — Architect
+Input: brief + matching skill + `qa-verifier` skill.
+Output: **`SPEC.md`** — overview, stack (offline-installable only), file tree,
+start command + port, verification plan, top-2 risks. 120 lines se kam.
+
+### Stage 2 — Builder
+Wahi skills + SPEC. Poora tree likhta hai: real code, koi TODO/placeholder
+nahi, **koi CDN `<script>` nahi** (sirf `package.json` deps), aur
+`artgen.run.json` (preview contract) + Vite ke liye `allowedHosts: true`.
+
+`artgen.run.json`:
+```json
+{"install":"npm install --no-audit --no-fund","build":"npm run build",
+ "start":"npm run dev -- --host 0.0.0.0 --port 3000","port":3000,"serve":"static"}
+```
+Agar builder yeh file na banaye, `senior_agent.sh` stack dekh kar khud
+synthesise kar deta hai (kabhi overwrite nahi karta).
+
+### Stage 3 — QA + repair
+1. Static gate: `npm install` (lockfile ho to `npm ci`), `npm run build`,
+   `tsc --noEmit` (agar tsconfig), `python3 -m compileall`, `pytest` (agar hai).
+2. Server: `npm run dev` / `npm start` / `uvicorn` / `http.server` — jo pehle
+   200 de, 127.0.0.1:`$PORT` pe. 45 s tak wait.
+3. `_shared/qa_verify.py`:
+   - HTTP < 400
+   - **0** `console.error`
+   - **0** uncaught `pageerror`
+   - visible text > 40 chars
+   - `--expect-canvas`: canvas ≥ 100×100 **aur live WebGL context**
+   - screenshots: `qa_desktop.png`, `qa_mobile.png`; report: `qa_report.json`
+4. Fail → exact errors builder ko wapas, max 2 repairs, phir `FAILED` (jhooth
+   nahi bolta: status `FAILED` hi jaata hai).
+
+### Stage 3 ke baad
+- Source `/tmp/<project>.tar.gz` (node_modules/dist/.env/.git excluded)
+- → Drive `web_builds/`, QA files → `qa_reports/`
+- `REGISTER_PROJECT` → `Projects_Index` (VERIFIED + Drive link)
+- `TASK_RESULT` → `Runs_Log`
+
+---
+
+## 6. Preview kaise serve hota hai
+
+`_shared/preview_boot.sh` ka order:
+
+1. `artgen.run.json` mila → usi ke `install`/`build`/`start` chalao.
+2. Warna auto-detect:
+   - `package.json` + build script → `npm install` → `npm run build` →
+     **static `dist/`** (ya `build/`, `out/`) `python3 -m http.server` se.
+     Yeh Vite ke host-check ko bypass karta hai — tunnel host block nahi hota.
+   - `package.json` + start/dev → `npm start` / `npm run dev -- --host 0.0.0.0`
+   - `requirements.txt` / `app.py` / `main.py` → pip + uvicorn/python
+   - `index.html` → plain static
+3. 60 s tak HTTP < 400 ka wait; fail par log tail + non-zero exit.
+
+Phir `tunnel_mgr.sh start preview <port>`, URL `::add-mask::`, `SESSION_READY`
+(mode `PREVIEW_APP`), watchdog TTL 1800 s + keepalive, aur `always()` cleanup
+(`SESSION_CLOSED force` + `TASK_RESULT`).
+
+---
+
+## 7. Sab kuch kahan milta hai
+
+| Cheez | Location |
+|---|---|
+| Source archive | Drive `04_DATA_OUTPUTS/web_builds/<project>.tar.gz` |
+| QA report + screenshots | Drive `04_DATA_OUTPUTS/qa_reports/<project>_qa_*` |
+| Project index | `ARTGEN_Master_Ledger` → `Projects_Index` |
+| Run history | `Runs_Log` sheet + `Activity_Ledger` |
+| Live session | `GET /api/status?action=session` (`artstatus`) |
+| Workflow logs | `gh run view <id> --log` |
+| Skills | `.opencode/skills/{frontend-3d-design,fullstack-backend,bots-automation,qa-verifier}/SKILL.md` |
+| Orchestrator | `_shared/senior_agent.sh` |
+| QA gate | `_shared/qa_verify.py` |
+| Preview boot | `_shared/preview_boot.sh` |
+
+---
+
+## 8. Troubleshooting
+
+| Lakshan | Wajah | Fix |
+|---|---|---|
+| `PRODUCT_STATUS=FAILED`, log mein `npm install failed` | registry/network ya galat package | `gh run view --log` se exact line dekho; brief mein dependency pin karo |
+| `no canvas with width>=100` | scene 0×0 (CSS height missing) | builder repair prompt style: container ko `100dvh` / explicit height |
+| `N console.error entr(ies)` | asset 404 / shader error | report ke `console_errors` padho, phir repair |
+| Builder `exit=124` | 15-min stage cap | tree usually complete hota hai; QA phir bhi pass kar sakta hai. Time kam karne ke liye prompt chhota karo |
+| Preview: `static server did not answer` | build ne `dist/` nahi banaya | `artgen.run.json` ka `build` check karo; `npm run build` local chalao |
+| Tunnel 429 / no URL | Cloudflare quick-tunnel rate limit | `tunnel_mgr.sh` khud 4 baar retry karta hai; dobara `preview16` |
+| `VAULT_PAT not configured` | optional secret missing | ignore karo (Drive primary hai) ya secret add karo |
+| `project_name must be 1-64 chars` | slug invalid | sirf `A-Z a-z 0-9 _ -` |
+| Session stale / stuck | purana run | `stop16` (force close) |
+
+---
+
+## 9. Customise karna
+
+- **Naya task type**: `.opencode/skills/<name>/SKILL.md` banao, phir
+  `senior_agent.sh` ke `case "$TASK_TYPE"` aur `product-build.yml` ke
+  `task_type` options mein add karo.
+- **Model badalna**: `product-build.yml` ka `env.MODEL` (default
+  `opencode/deepseek-v4.1-flash-free`) ya `runner.yml` ka `model` input.
+- **Port**: `preview16 <project> 8080` (ya `PORT` env); `artgen.run.json` ka
+  `port` sirf human start ke liye hai, preview requested port use karta hai.
+- **QA sakht karna**: `_shared/qa_verify.py` mein `MIN_TEXT`, viewport sizes ya
+  naye assertions add karo — dono stages automatically follow karenge.
+
+---
+
+## 10. Pre-flight / post-flight checklist
+
+**Build se pehle**
+- [ ] `artheal` → 0 failures
+- [ ] `project_name` unique hai (`ledger_summary` → `projects_index`)
+- [ ] brief mein stack + interactions + mobile likha hai
+
+**Build ke baad**
+- [ ] `Projects_Index` row `VERIFIED` + `ref_url`
+- [ ] `web_builds/<project>.tar.gz` hai
+- [ ] `qa_report.json` mein `ok: true`, `errors: []`
+- [ ] `preview16` → HTTP 200 → `stop16` → `active: false`
+
+---
+
+_Last updated: 2026-12-10 · owner: ARTGEN factory · yeh doc `docs/INDEX.md` se linked hai._
