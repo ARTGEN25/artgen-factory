@@ -267,7 +267,6 @@ jobs:
               echo "APK_ID=$ID"
               echo "APK_URL=https://drive.google.com/file/d/${ID}/view"
             } >> "$GITHUB_ENV"
-            echo "APK_URL=$APK_URL" >> "$GITHUB_ENV"
           else
             echo "WARN: APK upload produced no Drive id"
           fi
