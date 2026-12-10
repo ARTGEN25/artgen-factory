@@ -4,6 +4,12 @@ name: Android Emulator Test
 # boot a headless Android 34 emulator on the 16 GB runner, install the APK from
 # Drive 04_DATA_OUTPUTS/apks/, launch it, watch logcat for crashes, and keep a
 # screenshot as proof. runner.yml is never touched by this workflow.
+#
+# STATUS: experimental, manual only. GitHub's Ubuntu runner exposes /dev/kvm
+# but no nested virtualisation, so the action falls back to -accel off and the
+# emulator never boots (adb: device 'emulator-5554' not found). Keep this file
+# workflow_dispatch-only: no push/schedule triggers, and no retry until the
+# runner really has KVM. APKs stay in Drive apks/ untouched meanwhile.
 
 on:
   workflow_dispatch:

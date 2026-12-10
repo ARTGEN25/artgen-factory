@@ -391,6 +391,7 @@ pushes it to `apks/`.
 | `Unresolved reference: R` | layout must live in `res/layout/`, package `com.artgen.app` |
 | Gradle download slow | first run only; `~/.gradle` is cached afterwards |
 | APK < 500 KB | debug APK without resources — check the build actually ran |
+| `android-emulator.yml`: `adb: device 'emulator-5554' not found` | runner has no nested KVM (`-accel off`); workflow is manual/experimental — do not retry, do not add push triggers |
 
 ---
 
