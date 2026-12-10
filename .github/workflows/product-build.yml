@@ -334,6 +334,8 @@ jobs:
           import json, sys
           task_id, project, status, archive_url, run_url, apk_url, task_type = sys.argv[1:8]
           ok = status == "VERIFIED"
+          if task_type in ("android_apk", "web_to_apk"):
+              ok = ok and bool(apk_url)
           link = apk_url or archive_url
           summary = "PRODUCT_BUILD %s %s" % (project, status)
           if link:
