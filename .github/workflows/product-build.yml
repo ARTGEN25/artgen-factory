@@ -129,6 +129,9 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           MODEL: ${{ env.MODEL }}
           PORT: ${{ env.PORT }}
+          # Needed by the incremental restore (Drive listing + chunked download).
+          APPS_SCRIPT_URL: ${{ secrets.APPS_SCRIPT_URL }}
+          APPS_SCRIPT_TOKEN: ${{ secrets.APPS_SCRIPT_TOKEN }}
         run: |
           set -uo pipefail
           mkdir -p /tmp/product_work

@@ -119,6 +119,10 @@ JSON
 # (missing archive, network, unsafe tar) silently falls back to a fresh build.
 restore_previous_build() {
   local listing
+  if [ -z "${APPS_SCRIPT_URL:-}" ] || [ -z "${APPS_SCRIPT_TOKEN:-}" ]; then
+    log "INCREMENTAL_RESTORE=NONE project=${PROJECT_NAME} (APPS_SCRIPT_URL/TOKEN not set)"
+    return 0
+  fi
   listing="$(bash "$REPO_ROOT/_shared/callback.sh" list_assets web_builds "${PROJECT_NAME}.tar.gz" 2>/dev/null || true)"
   if [ -z "$listing" ]; then
     log "INCREMENTAL_RESTORE=NONE project=${PROJECT_NAME} (no Drive listing)"
