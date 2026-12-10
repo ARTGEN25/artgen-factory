@@ -1,0 +1,459 @@
+#!/usr/bin/env bash
+# _shared/android_build.sh — Android APK factory (two modes).
+#
+#   TASK_TYPE=web_to_apk  PROMPT=<source project slug>
+#     Pull web_builds/<source>.tar.gz from Drive, build the web app, copy the
+#     built assets into app/src/main/assets/www, then assembleDebug. The APK
+#     runs the site offline inside a WebViewAssetLoader origin.
+#
+#   TASK_TYPE=android_apk PROMPT=<native app brief>
+#     Copy _shared/android_template/base into WORK_DIR and let the three-stage
+#     agent (architect -> builder -> QA/repair x2) implement the native Kotlin
+#     app, then run testDebugUnitTest assembleDebug.
+#
+# Outputs
+#   /tmp/${PROJECT_NAME}.apk        (installable debug APK, validated)
+#   $WORK_DIR/STATUS                VERIFIED | FAILED
+#   $WORK_DIR/android_build.log     full log
+#
+# Exit: 0 only when the APK was built and validated.
+
+set -uo pipefail
+
+PROJECT_NAME="${PROJECT_NAME:-}"
+TASK_TYPE="${TASK_TYPE:-android_apk}"
+PROMPT="${PROMPT:-}"
+SOURCE_PROJECT="${SOURCE_PROJECT:-}"
+MODEL="${MODEL:-opencode/deepseek-v4.1-flash-free}"
+STAGE_TIMEOUT="${STAGE_TIMEOUT:-900}"
+WORK_DIR="${WORK_DIR:-/tmp/product_work/$PROJECT_NAME}"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TEMPLATE="$REPO_ROOT/_shared/android_template/base"
+SKILLS_DIR="$REPO_ROOT/.opencode/skills"
+OPENCODE_BIN="${HOME}/.opencode/bin/opencode"
+BUILD_LOG="/tmp/${PROJECT_NAME}_android_build.log"
+APK_OUT="/tmp/${PROJECT_NAME}.apk"
+
+log() { printf '[android] %s\n' "$*" | tee -a "$BUILD_LOG"; }
+
+fail() {
+  printf '[android] ERROR: %s\n' "$*" | tee -a "$BUILD_LOG" >&2
+  echo "FAILED" > "$WORK_DIR/STATUS" 2>/dev/null || true
+  if [ -s "$BUILD_LOG" ]; then
+    echo "--- android_build.log (tail 60) ---" >&2
+    tail -60 "$BUILD_LOG" >&2
+  fi
+  exit 1
+}
+
+case "$TASK_TYPE" in
+  android_apk|web_to_apk) ;;
+  *) echo "android_build: TASK_TYPE must be android_apk or web_to_apk" >&2; exit 2 ;;
+esac
+[ -n "$PROJECT_NAME" ] || { echo "android_build: PROJECT_NAME is required" >&2; exit 2; }
+printf '%s' "$PROJECT_NAME" | grep -Eq '^[A-Za-z0-9_-]{1,64}$' \
+  || { echo "android_build: PROJECT_NAME must be [A-Za-z0-9_-]{1,64}" >&2; exit 2; }
+[ -d "$TEMPLATE" ] || { echo "android_build: template missing at $TEMPLATE" >&2; exit 2; }
+
+mkdir -p "$WORK_DIR"
+: > "$BUILD_LOG"
+echo "RUNNING" > "$WORK_DIR/STATUS"
+
+# --------------------------------------------------------------- android sdk
+SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+
+ensure_android_sdk() {
+  [ -d "$SDK" ] || fail "Android SDK not found (ANDROID_HOME=$SDK)"
+  export ANDROID_HOME="$SDK"
+  export ANDROID_SDK_ROOT="$SDK"
+
+  local sm="$SDK/cmdline-tools/latest/bin/sdkmanager"
+  if [ -x "$sm" ]; then
+    yes | "$sm" --licenses >/dev/null 2>&1 || true
+    local need=()
+    [ -d "$SDK/platforms/android-34" ] || need+=("platforms;android-34")
+    [ -d "$SDK/build-tools/34.0.0" ] || need+=("build-tools;34.0.0")
+    if [ "${#need[@]}" -gt 0 ]; then
+      log "installing SDK packages: ${need[*]}"
+      yes | "$sm" "${need[@]}" >/dev/null 2>&1 || log "WARN: sdkmanager install failed; continuing"
+    fi
+  else
+    log "WARN: sdkmanager not found at $sm"
+  fi
+
+  [ -d "$SDK/platforms/android-34" ] || fail "platforms;android-34 missing in $SDK"
+  [ -d "$SDK/build-tools/34.0.0" ] || fail "build-tools;34.0.0 missing in $SDK"
+  export PATH="$SDK/platform-tools:$SDK/build-tools/34.0.0:$PATH"
+  log "SDK ok: $SDK"
+}
+
+# ---------------------------------------------------------------- opencode
+ensure_opencode() {
+  [ -x "$OPENCODE_BIN" ] && return 0
+  local attempt
+  for attempt in 1 2 3; do
+    log "installing opencode (attempt $attempt/3)"
+    if curl -fsSL https://opencode.ai/v2/install | bash; then
+      [ -x "$OPENCODE_BIN" ] && return 0
+    fi
+    sleep $((attempt * 5))
+  done
+  return 1
+}
+
+# ------------------------------------------------------------------ helpers
+gradle_run() {
+  chmod +x gradlew 2>/dev/null || true
+  log "gradlew $*"
+  ( cd "$WORK_DIR" && \
+    ANDROID_HOME="$SDK" ANDROID_SDK_ROOT="$SDK" \
+    ./gradlew --no-daemon --console=plain --stacktrace "$@" ) 2>&1 | tee -a "$BUILD_LOG"
+  return "${PIPESTATUS[0]}"
+}
+
+set_identity() {
+  APP_NAME="$PROJECT_NAME" python3 - "$WORK_DIR" <<'PY' || return 1
+import json, os, re, sys
+
+work = sys.argv[1]
+raw = os.environ.get("APP_NAME", "app")
+
+slug = re.sub(r"[^a-z0-9_]+", "_", raw.lower()).strip("_")[:40] or "app"
+if slug[0].isdigit():
+    slug = "a" + slug
+pkg = "com.artgen." + slug
+
+parts = []
+for token in re.split(r"[-_\s]+", raw):
+    if not token:
+        continue
+    if token.lower() in ("3d", "2d", "ui", "ux", "ar", "vr", "ai"):
+        parts.append(token.upper())
+    else:
+        parts.append(token[:1].upper() + token[1:].lower())
+label = " ".join(parts) or "Artgen App"
+
+gradle = os.path.join(work, "app", "build.gradle.kts")
+text = open(gradle).read()
+text = text.replace('applicationId = "com.artgen.app"',
+                    'applicationId = "%s"' % pkg)
+open(gradle, "w").write(text)
+
+strings = os.path.join(work, "app", "src", "main", "res", "values", "strings.xml")
+xml = open(strings).read()
+xml = re.sub(r"<string name=\"app_name\">.*?</string>",
+             '<string name="app_name">%s</string>' % label, xml)
+open(strings, "w").write(xml)
+
+print(json.dumps({"application_id": pkg, "app_name": label}))
+PY
+  log "identity: $(grep -m1 'applicationId' "$WORK_DIR/app/build.gradle.kts" | tr -d ' ')"
+  log "label: $(grep -m1 'app_name' "$WORK_DIR/app/src/main/res/values/strings.xml")"
+}
+
+validate_apk() {
+  local apk
+  apk="$(find "$WORK_DIR/app/build/outputs/apk/debug" -name '*.apk' 2>/dev/null | head -1)"
+  [ -n "$apk" ] || fail "no debug APK produced"
+  [ -f "$apk" ] || fail "APK path vanished: $apk"
+
+  local size
+  size="$(wc -c < "$apk" | tr -d ' ')"
+  log "APK: $apk ($size bytes)"
+  [ "$size" -gt 512000 ] || fail "APK too small (${size} bytes <= 500 KB)"
+
+  unzip -t "$apk" >/dev/null 2>&1 || fail "APK is not a valid zip"
+  unzip -Z1 "$apk" > /tmp/apk_entries.txt 2>/dev/null || fail "could not list APK entries"
+  grep -qx 'AndroidManifest.xml' /tmp/apk_entries.txt || fail "APK has no AndroidManifest.xml"
+
+  if [ "$TASK_TYPE" = "web_to_apk" ]; then
+    grep -qx 'assets/www/index.html' /tmp/apk_entries.txt \
+      || fail "APK is missing assets/www/index.html"
+    log "assets/www bundled ok"
+  fi
+
+  local aapt=""
+  aapt="$(ls "$SDK"/build-tools/*/aapt2 2>/dev/null | sort -V | tail -1)"
+  if [ -n "$aapt" ]; then
+    "$aapt" dump badging "$apk" 2>/dev/null | head -4 | tee -a "$BUILD_LOG" || true
+  else
+    aapt="$(ls "$SDK"/build-tools/*/aapt 2>/dev/null | sort -V | tail -1)"
+    [ -n "$aapt" ] && "$aapt" dump badging "$apk" 2>/dev/null | head -4 | tee -a "$BUILD_LOG" || true
+  fi
+
+  cp -f "$apk" "$APK_OUT" || fail "could not copy APK to $APK_OUT"
+  [ -s "$APK_OUT" ] || fail "copied APK is empty"
+  log "APK ready: $APK_OUT"
+}
+
+# --------------------------------------------------------------- agent bits
+write_android_prompts() {
+  local skill_text qa_text
+  skill_text="$(cat "$SKILLS_DIR/android-builder/SKILL.md")"
+  qa_text="$(cat "$SKILLS_DIR/qa-verifier/SKILL.md")"
+
+  {
+    echo "You are the ARCHITECT for a native Android app (Kotlin + AndroidX)."
+    echo
+    echo "PRODUCT BRIEF:"
+    printf '%s\n\n' "$PROMPT"
+    printf '=== SKILL: android-builder ===\n%s\n\n' "$skill_text"
+    printf '=== SKILL: qa-verifier ===\n%s\n\n' "$qa_text"
+    cat <<'STATIC'
+The starter project is already in this directory: Gradle 8.9 wrapper, AGP
+8.6.1, Kotlin 1.9.25, compileSdk 34, minSdk 24, JDK 17, Material 3.
+
+YOUR ONLY JOB: write SPEC.md (under 100 lines) covering
+1. Screens (activities/fragments) and navigation.
+2. State model and where it lives (ViewModel? saved instance state?).
+3. View layout (XML files you will create/change).
+4. Pure Kotlin logic that unit tests can cover.
+5. Build/verify plan (testDebugUnitTest assembleDebug).
+
+Do not write source files yet. Keep build.gradle.kts and the Gradle wrapper
+pinned exactly as they are (you may add a dependency only if unavoidable).
+STATIC
+  } > "$WORK_DIR/.prompt_architect.txt"
+
+  {
+    echo "You are the BUILDER for a native Android app (Kotlin + AndroidX)."
+    echo "Read SPEC.md first."
+    echo
+    echo "PRODUCT BRIEF:"
+    printf '%s\n\n' "$PROMPT"
+    printf '=== SKILL: android-builder ===\n%s\n\n' "$skill_text"
+    printf '=== SKILL: qa-verifier ===\n%s\n\n' "$qa_text"
+    cat <<'STATIC'
+Implement the complete app in this directory:
+
+- Kotlin + XML views + Material 3 components. Real working code, no TODOs.
+- MainActivity.kt is currently a WebView shell: replace it (and the layout)
+  with the requested native UI. Keep AppConfig.kt only if it still helps.
+- Put pure logic in plain Kotlin classes so app/src/test unit tests can cover
+  it. Add tests under app/src/test/java/com/artgen/app/.
+- Do NOT change the Gradle wrapper, AGP/Kotlin versions, compileSdk/minSdk, or
+  the package `com.artgen.app` namespace. applicationId may stay as is; the
+  build script rewrites it.
+- Do NOT run long-lived emulators. You may run `./gradlew --no-daemon
+  testDebugUnitTest` once if you need a quick signal.
+- Do not delete SPEC.md.
+
+When finished, stop. The pipeline runs testDebugUnitTest assembleDebug.
+STATIC
+  } > "$WORK_DIR/.prompt_builder.txt"
+}
+
+write_repair_prompt() {
+  local failures="$1" skill_text qa_text
+  skill_text="$(cat "$SKILLS_DIR/android-builder/SKILL.md")"
+  qa_text="$(cat "$SKILLS_DIR/qa-verifier/SKILL.md")"
+  {
+    echo "You are the BUILDER in repair mode. The Gradle build failed."
+    echo
+    printf '=== SKILL: android-builder ===\n%s\n\n' "$skill_text"
+    printf '=== SKILL: qa-verifier ===\n%s\n\n' "$qa_text"
+    echo "EXACT FAILURE OUTPUT:"
+    printf '%s\n\n' "$failures"
+    cat <<'STATIC'
+Fix the root cause in this directory, then stop.
+- Change the minimum necessary. Do not rewrite the app from scratch.
+- Never hide failures (@Suppress, deleting tests, empty catches).
+- Keep the pinned Gradle/AGP/Kotlin/SDK versions and the com.artgen.app
+  namespace. Do not leave a Gradle daemon running.
+STATIC
+  } > "$WORK_DIR/.prompt_repair.txt"
+}
+
+run_agent() {
+  local prompt_file="$1" label="$2" rc
+  log "STAGE: $label (model=$MODEL, timeout=${STAGE_TIMEOUT}s)"
+  ( cd "$WORK_DIR" && timeout "$STAGE_TIMEOUT" "$OPENCODE_BIN" run --auto \
+      --model "$MODEL" "$(cat "$prompt_file")" ) 2>&1 | tee -a "$BUILD_LOG"
+  rc=${PIPESTATUS[0]}
+  log "stage '$label' exit=$rc"
+  return "$rc"
+}
+
+collect_failures() {
+  {
+    echo "--- android_build.log (tail 120) ---"
+    tail -120 "$BUILD_LOG" 2>/dev/null
+    if [ -d "$WORK_DIR/app/build/reports/tests" ]; then
+      echo "--- unit test failures ---"
+      grep -rhoE "([A-Za-z0-9_]+Test\.[A-Za-z0-9_]+)[^\n]{0,120}" \
+        "$WORK_DIR/app/build/reports/tests" 2>/dev/null | head -20
+    fi
+  } 2>/dev/null
+}
+
+# ------------------------------------------------------------------- setup
+log "PROJECT=$PROJECT_NAME TYPE=$TASK_TYPE WORK_DIR=$WORK_DIR"
+ensure_android_sdk
+java -version 2>&1 | head -2 | tee -a "$BUILD_LOG"
+
+rm -rf "$WORK_DIR"
+mkdir -p "$WORK_DIR"
+cp -a "$TEMPLATE"/. "$WORK_DIR"/
+chmod +x "$WORK_DIR/gradlew"
+set_identity || fail "could not apply app identity"
+
+# ---------------------------------------------------------------- web_to_apk
+source_project() {
+  if [ -n "$SOURCE_PROJECT" ]; then printf '%s' "$SOURCE_PROJECT"; return 0; fi
+  # The prompt is normally just the project slug; take the first slug-looking token.
+  local token
+  token="$(printf '%s' "$PROMPT" | tr ' ' '\n' | grep -E '^[A-Za-z0-9_-]{2,64}$' | head -1 || true)"
+  if [ -n "$token" ]; then printf '%s' "$token"; return 0; fi
+  printf '%s' "$PROJECT_NAME" | sed 's/-apk$//'
+}
+
+web_to_apk() {
+  local src tar src_dir dist
+  src="$(source_project)"
+  printf '%s' "$src" | grep -Eq '^[A-Za-z0-9_-]{1,64}$' \
+    || fail "web_to_apk needs a source project slug (got '$src')"
+  log "source project: $src"
+
+  tar="/tmp/${src}.tar.gz"
+  src_dir="/tmp/android_web/${src}"
+  rm -rf /tmp/android_web
+  mkdir -p "$src_dir"
+
+  bash "$REPO_ROOT/_shared/callback.sh" download_chunked web_builds "${src}.tar.gz" "$tar" \
+    2>&1 | tee -a "$BUILD_LOG" || fail "could not download web_builds/${src}.tar.gz"
+
+  python3 - "$tar" "$src_dir" <<'PY' || fail "archive unpack failed or unsafe"
+import os, sys, tarfile
+tar_path, dest = sys.argv[1], sys.argv[2]
+with tarfile.open(tar_path) as tf:
+    members = tf.getmembers()
+    if not members:
+        raise SystemExit("empty archive")
+    for m in members:
+        norm = os.path.normpath(m.name.replace("\\", "/"))
+        if os.path.isabs(norm) or norm == ".." or norm.startswith("../"):
+            raise SystemExit("unsafe path: %s" % m.name)
+        if m.issym() or m.islnk():
+            raise SystemExit("links not allowed: %s" % m.name)
+    tf.extractall(dest)
+entries = [e for e in os.listdir(dest) if not e.startswith(".")]
+if len(entries) == 1 and os.path.isdir(os.path.join(dest, entries[0])):
+    top = os.path.join(dest, entries[0])
+    for name in os.listdir(top):
+        os.replace(os.path.join(top, name), os.path.join(dest, name))
+    os.rmdir(top)
+print("unpacked", len(os.listdir(dest)), "entries")
+PY
+
+  if [ -f "$src_dir/package.json" ]; then
+    log "npm install"
+    ( cd "$src_dir" && npm install --no-audit --no-fund ) 2>&1 | tee -a "$BUILD_LOG" \
+      || fail "npm install failed"
+
+    if node -e "const p=require('$src_dir/package.json');process.exit((p.scripts||{}).build?0:1)" 2>/dev/null; then
+      local build_script
+      build_script="$(node -e "const p=require('$src_dir/package.json');console.log((p.scripts||{}).build||'')")"
+      log "npm run build ($build_script)"
+      if printf '%s' "$build_script" | grep -q 'vite'; then
+        ( cd "$src_dir" && npm run build -- --base=./ ) 2>&1 | tee -a "$BUILD_LOG" \
+          || fail "npm run build failed"
+      else
+        ( cd "$src_dir" && npm run build ) 2>&1 | tee -a "$BUILD_LOG" \
+          || fail "npm run build failed"
+      fi
+    else
+      log "no build script; treating the tree as static"
+    fi
+  fi
+
+  dist=""
+  for cand in dist build out; do
+    [ -f "$src_dir/$cand/index.html" ] && { dist="$src_dir/$cand"; break; }
+  done
+  if [ -z "$dist" ] && [ -f "$src_dir/index.html" ]; then dist="$src_dir"; fi
+  [ -n "$dist" ] || fail "no built web output (dist/ or index.html) in $src"
+
+  rm -rf "$WORK_DIR/app/src/main/assets/www"
+  mkdir -p "$WORK_DIR/app/src/main/assets/www"
+  cp -a "$dist"/. "$WORK_DIR/app/src/main/assets/www"/
+  log "copied $(find "$WORK_DIR/app/src/main/assets/www" -type f | wc -l | tr -d ' ') web files into assets/www"
+
+  # Absolute /assets/... references would resolve outside assets/www inside the
+  # appassets origin, so make every root-absolute URL relative.
+  python3 - "$WORK_DIR/app/src/main/assets/www" <<'PY'
+import os, re, sys
+root = sys.argv[1]
+changed = 0
+for dirpath, _dirs, names in os.walk(root):
+    for name in names:
+        if not name.endswith((".html", ".js", ".css")):
+            continue
+        path = os.path.join(dirpath, name)
+        try:
+            text = open(path, encoding="utf-8").read()
+        except (UnicodeDecodeError, OSError):
+            continue
+        new = re.sub(r'(src|href)="/(?!/)', r'\1="./', text)
+        new = new.replace("url(/", "url(./")
+        if new != text:
+            open(path, "w", encoding="utf-8").write(new)
+            changed += 1
+print("root-absolute URL rewrites:", changed)
+PY
+
+  gradle_run testDebugUnitTest assembleDebug || fail "gradle build failed (web_to_apk)"
+}
+
+# --------------------------------------------------------------- android_apk
+android_apk() {
+  ensure_opencode || fail "opencode install failed"
+  write_android_prompts
+
+  # Stage 1 — architect
+  local attempt spec_ok=0
+  for attempt in 1 2; do
+    run_agent "$WORK_DIR/.prompt_architect.txt" "architect (attempt $attempt)"
+    if [ -s "$WORK_DIR/SPEC.md" ] && [ "$(wc -c < "$WORK_DIR/SPEC.md")" -gt 150 ]; then
+      spec_ok=1
+      break
+    fi
+    log "SPEC.md missing or too short; retrying architect"
+  done
+  [ "$spec_ok" -eq 1 ] || fail "architect produced no usable SPEC.md"
+  log "SPEC.md ok ($(wc -c < "$WORK_DIR/SPEC.md") bytes)"
+
+  # Stage 2 — builder
+  run_agent "$WORK_DIR/.prompt_builder.txt" "builder"
+
+  # Stage 3 — build + repair loop (max 2)
+  local try failures
+  for try in 0 1 2; do
+    if [ "$try" -gt 0 ]; then
+      log "REPAIR ITERATION $try/2"
+      failures="$(collect_failures)"
+      write_repair_prompt "$failures"
+      run_agent "$WORK_DIR/.prompt_repair.txt" "repair $try"
+    fi
+    log "VERIFY (attempt $((try + 1))/3)"
+    if gradle_run testDebugUnitTest assembleDebug; then
+      return 0
+    fi
+    log "gradle failed on attempt $((try + 1))"
+  done
+  return 1
+}
+
+# ------------------------------------------------------------------ execute
+if [ "$TASK_TYPE" = "web_to_apk" ]; then
+  web_to_apk
+else
+  android_apk || fail "android_apk failed after 2 repair iterations"
+fi
+
+validate_apk
+cp -f "$BUILD_LOG" "$WORK_DIR/android_build.log" 2>/dev/null || true
+echo "VERIFIED" > "$WORK_DIR/STATUS"
+log "STATUS=VERIFIED apk=$APK_OUT"
+echo "APK_PATH=$APK_OUT"
+echo "APK_SIZE=$(wc -c < "$APK_OUT" | tr -d ' ')"
+exit 0

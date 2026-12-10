@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="artgen_bg">#0B0E14</color>
+    <color name="artgen_accent">#6EE7F9</color>
+    <color name="artgen_text">#E6EDF3</color>
+</resources>

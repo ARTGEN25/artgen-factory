@@ -23,7 +23,11 @@ fi
 
 # Big, rebuildable toolchains that ARTGEN jobs do not need.
 rm -rf /usr/share/dotnet 2>/dev/null || true
-rm -rf /usr/local/lib/android 2>/dev/null || true
+# The Android SDK is ~10 GB but APK builds need it; only drop it when the disk is
+# genuinely critical, otherwise android_apk/web_to_apk jobs would start SDK-less.
+if [ "${BEFORE:-0}" -lt 15 ]; then
+  rm -rf /usr/local/lib/android 2>/dev/null || true
+fi
 rm -rf /opt/ghc 2>/dev/null || true
 rm -rf /usr/local/.ghcup 2>/dev/null || true
 rm -rf /usr/share/swift 2>/dev/null || true

@@ -28,6 +28,8 @@ on:
           - web_3d
           - fullstack
           - bot
+          - android_apk
+          - web_to_apk
       prompt:
         description: 'Product brief'
         required: true
@@ -66,7 +68,27 @@ jobs:
       - name: Reclaim disk
         run: bash _shared/disk_clean.sh
 
+      # Android only: JDK 17 + a warm Gradle cache keep an APK build near 3-6 min.
+      - name: Set up Java 17
+        if: inputs.task_type == 'android_apk' || inputs.task_type == 'web_to_apk'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Cache Gradle home
+        if: inputs.task_type == 'android_apk' || inputs.task_type == 'web_to_apk'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-8.9-${{ hashFiles('_shared/android_template/base/**/*.gradle.kts', '_shared/android_template/base/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-8.9-
+
       - name: Cache Playwright browsers
+        if: inputs.task_type != 'android_apk' && inputs.task_type != 'web_to_apk'
         id: pw-cache
         uses: actions/cache@v4
         with:
@@ -74,6 +96,7 @@ jobs:
           key: playwright-${{ runner.os }}-${{ env.PLAYWRIGHT_VERSION }}
 
       - name: Install Playwright Chromium
+        if: inputs.task_type != 'android_apk' && inputs.task_type != 'web_to_apk'
         run: |
           set -euo pipefail
           python3 -m pip install --quiet "playwright==${PLAYWRIGHT_VERSION}"
@@ -98,6 +121,7 @@ jobs:
 
       - name: Senior agent (architect -> builder -> QA)
         id: agent
+        if: inputs.task_type == 'web_3d' || inputs.task_type == 'fullstack' || inputs.task_type == 'bot'
         env:
           PROJECT_NAME: ${{ inputs.project_name }}
           TASK_TYPE: ${{ inputs.task_type }}
@@ -109,6 +133,27 @@ jobs:
           set -uo pipefail
           mkdir -p /tmp/product_work
           bash _shared/senior_agent.sh
+          rc=$?
+          if [ -f "/tmp/product_work/${PROJECT_NAME}/STATUS" ]; then
+            echo "PRODUCT_STATUS=$(cat "/tmp/product_work/${PROJECT_NAME}/STATUS")" >> "$GITHUB_ENV"
+          fi
+          exit $rc
+
+      - name: Android APK build (native Kotlin or web_to_apk)
+        id: android
+        if: inputs.task_type == 'android_apk' || inputs.task_type == 'web_to_apk'
+        env:
+          PROJECT_NAME: ${{ inputs.project_name }}
+          TASK_TYPE: ${{ inputs.task_type }}
+          PROMPT: ${{ inputs.prompt }}
+          MODEL: ${{ env.MODEL }}
+          APPS_SCRIPT_URL: ${{ secrets.APPS_SCRIPT_URL }}
+          APPS_SCRIPT_TOKEN: ${{ secrets.APPS_SCRIPT_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          set -uo pipefail
+          mkdir -p /tmp/product_work
+          bash _shared/android_build.sh
           rc=$?
           if [ -f "/tmp/product_work/${PROJECT_NAME}/STATUS" ]; then
             echo "PRODUCT_STATUS=$(cat "/tmp/product_work/${PROJECT_NAME}/STATUS")" >> "$GITHUB_ENV"
@@ -199,6 +244,34 @@ jobs:
           echo "WARN: artgen-private mirror failed (Drive archive kept)"
           exit 0
 
+      - name: Upload APK to apks
+        if: always() && (inputs.task_type == 'android_apk' || inputs.task_type == 'web_to_apk')
+        env:
+          APPS_SCRIPT_URL: ${{ secrets.APPS_SCRIPT_URL }}
+          APPS_SCRIPT_TOKEN: ${{ secrets.APPS_SCRIPT_TOKEN }}
+          PROJECT_NAME: ${{ inputs.project_name }}
+          TASK_ID: ${{ inputs.task_id }}
+        run: |
+          set -uo pipefail
+          APK="/tmp/${PROJECT_NAME}.apk"
+          STATUS_FILE="/tmp/product_work/${PROJECT_NAME}/STATUS"
+          if [ ! -f "$APK" ] || [ "$(cat "$STATUS_FILE" 2>/dev/null || echo FAILED)" != "VERIFIED" ]; then
+            echo "No verified APK to upload (status=$(cat "$STATUS_FILE" 2>/dev/null || echo missing))"
+            exit 0
+          fi
+          OUT="$(bash _shared/callback.sh upload apks "$APK" "${PROJECT_NAME}.apk" application/vnd.android.package-archive 2>&1 || true)"
+          echo "$OUT"
+          ID="$(printf '%s\n' "$OUT" | sed -n 's/^DRIVE_FILE_ID=//p' | head -1)"
+          if [ -n "$ID" ] && [ "$ID" != "unknown" ]; then
+            {
+              echo "APK_ID=$ID"
+              echo "APK_URL=https://drive.google.com/file/d/${ID}/view"
+            } >> "$GITHUB_ENV"
+            echo "APK_URL=$APK_URL" >> "$GITHUB_ENV"
+          else
+            echo "WARN: APK upload produced no Drive id"
+          fi
+
       - name: Upload QA artifacts to qa_reports
         if: always()
         env:
@@ -236,18 +309,20 @@ jobs:
           P_STATUS="$(cat "$STATUS_FILE" 2>/dev/null || echo FAILED)"
           [ "$P_STATUS" = "VERIFIED" ] || P_STATUS="FAILED"
 
-          python3 - "$PROJECT_NAME" "$TASK_TYPE" "$TASK_ID" "$P_STATUS" "${ARCHIVE_URL:-}" "$RUN_URL" > /tmp/register_project.json <<'PY'
-          import json, os, sys
-          name, task_type, task_id, status, archive_url, run_url = sys.argv[1:7]
+          APK_URL_VALUE="${APK_URL:-}"
+          python3 - "$PROJECT_NAME" "$TASK_TYPE" "$TASK_ID" "$P_STATUS" "${ARCHIVE_URL:-}" "$RUN_URL" "$APK_URL_VALUE" > /tmp/register_project.json <<'PY'
+          import json, sys
+          name, task_type, task_id, status, archive_url, run_url, apk_url = sys.argv[1:8]
+          is_apk = task_type in ("android_apk", "web_to_apk")
           print(json.dumps({
               "event_type": "REGISTER_PROJECT",
               "project_id": name,
               "name": name,
-              "repo": "Drive/web_builds",
-              "path": "web_builds/%s.tar.gz" % name,
+              "repo": "Drive/apks" if is_apk else "Drive/web_builds",
+              "path": ("apks/%s.apk" % name) if is_apk else ("web_builds/%s.tar.gz" % name),
               "type": task_type,
-              "status": status,
-              "ref_url": archive_url,
+              "status": status if (not is_apk or apk_url) else "FAILED",
+              "ref_url": apk_url if is_apk else archive_url,
               "task_id": task_id,
               "run_url": run_url,
           }))
@@ -256,21 +331,27 @@ jobs:
           echo "REGISTER_PROJECT payload: $(cat /tmp/register_project.json)"
           bash _shared/callback.sh post "$(cat /tmp/register_project.json)" 2>&1 || echo "WARN: REGISTER_PROJECT failed"
 
-          python3 - "$TASK_ID" "$PROJECT_NAME" "$P_STATUS" "${ARCHIVE_URL:-}" "$RUN_URL" > /tmp/task_result.json <<'PY'
+          python3 - "$TASK_ID" "$PROJECT_NAME" "$P_STATUS" "${ARCHIVE_URL:-}" "$RUN_URL" "${APK_URL:-}" "$TASK_TYPE" > /tmp/task_result.json <<'PY'
           import json, sys
-          task_id, project, status, archive_url, run_url = sys.argv[1:6]
+          task_id, project, status, archive_url, run_url, apk_url, task_type = sys.argv[1:8]
           ok = status == "VERIFIED"
-          print(json.dumps({
+          link = apk_url or archive_url
+          summary = "PRODUCT_BUILD %s %s" % (project, status)
+          if link:
+              summary += " | DRIVE_LINK: " + link
+          payload = {
               "event_type": "TASK_RESULT",
               "task_id": task_id,
               "source": "product-build:%s" % project,
               "mode": "PRODUCT_BUILD",
               "status": "success" if ok else "failure",
-              "summary": "PRODUCT_BUILD %s %s%s" % (
-                  project, status,
-                  (" | " + archive_url) if archive_url else ""),
+              "summary": summary,
               "run_url": run_url,
-          }))
+          }
+          if apk_url:
+              payload["drive_link"] = apk_url
+              payload["artifact"] = "apks/%s.apk" % project
+          print(json.dumps(payload))
           PY
 
           bash _shared/callback.sh post "$(cat /tmp/task_result.json)" 2>&1 || echo "WARN: TASK_RESULT failed"
@@ -284,5 +365,6 @@ jobs:
             echo "- task_type: \`${{ inputs.task_type }}\`"
             echo "- status: **$(cat "/tmp/product_work/${{ inputs.project_name }}/STATUS" 2>/dev/null || echo FAILED)**"
             echo "- archive: ${ARCHIVE_URL:-none}"
+            if [ -n "${APK_URL:-}" ]; then echo "- apk: ${APK_URL}"; fi
             echo "- qa: /tmp/product_work/${{ inputs.project_name }}/qa_report.json"
           } >> "$GITHUB_STEP_SUMMARY"

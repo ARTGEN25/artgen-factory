@@ -25,4 +25,7 @@ Read this file first, then open only the matching file.
 - `../.github/workflows/product-build.yml` — `PRODUCT_BUILD`: 30 min, Node 22 + Python + Chromium, uploads archive to `web_builds` and QA to `qa_reports`, then `REGISTER_PROJECT` + `TASK_RESULT`.
 - `../_shared/preview_boot.sh` — Auto-Preview boot: `artgen.run.json` or stack auto-detect (static `dist/` preferred), background server, 60s HTTP wait.
 - `../.github/workflows/preview-app.yml` — `PREVIEW_APP`: pull `web_builds/<project>.tar.gz`, unpack safely, boot, tunnel, `SESSION_READY`/`SESSION_CLOSED` (+ `TASK_RESULT`).
+- `../_shared/android_build.sh` — Android APK factory: `web_to_apk` (Drive archive -> npm build -> `assets/www`) and `android_apk` (agent architect/builder + Gradle repair loop), SDK bootstrap, APK validation.
+- `../_shared/android_template/base/` — pinned Gradle 8.9 / AGP 8.6.1 / Kotlin 1.9.25 / compileSdk 34 starter with a `WebViewAssetLoader` shell and unit-test slot.
+- `.opencode/skills/android-builder/SKILL.md` — Android rules: pinned toolchain, Material 3, pure-Kotlin testable logic, WebView asset origin.
 - `../artgen.run.json` contract — `{install,build,start,port}` (+ optional `serve:"static"|"dev"`); synthesised by `senior_agent.sh` when absent; documented in `frontend-3d-design`.
