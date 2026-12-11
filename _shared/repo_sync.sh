@@ -49,7 +49,7 @@ if [ -z "$PAT" ]; then
   exit 0
 fi
 
-echo "::add-mask::$PAT"
+[ -n "${GITHUB_ACTIONS:-}" ] && echo "::add-mask::$PAT"
 export GIT_TERMINAL_PROMPT=0
 export GIT_ASKPASS=/bin/true
 
