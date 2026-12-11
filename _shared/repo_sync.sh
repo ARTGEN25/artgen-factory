@@ -142,6 +142,8 @@ tar -C "$WORK_DIR" \
   --exclude='*.log' \
   --exclude='.server.pid' \
   --exclude='.prompt_*' \
+  --exclude='STATUS' \
+  --exclude='qa_report.json' \
   --exclude='qa_desktop.png' \
   --exclude='qa_mobile.png' \
   --exclude='qa_desktop_drawer.png' \
