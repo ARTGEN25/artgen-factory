@@ -32,6 +32,16 @@ WORK_DIR="${WORK_DIR:-/tmp/product_work/$PROJECT_NAME}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TEMPLATE="$REPO_ROOT/_shared/android_template/base"
 SKILLS_DIR="$REPO_ROOT/.opencode/skills"
+
+# Generic agent memory (mounted by the workflow) + strict read gate.
+MEMORY_DIR="${ARTGEN_MEMORY_DIR:-/tmp/artgen_memory}"
+MEMORY_FILE="$MEMORY_DIR/learnings/mistakes_fixed.md"
+MEMORY_TEXT=""
+if [ -f "$MEMORY_FILE" ]; then
+  MEMORY_TEXT="$(head -c 12000 "$MEMORY_FILE" 2>/dev/null || true)"
+fi
+READ_GATE='READ GATE: stay inside this project directory. The skills above, the memory block above, and this project'"'"'s own CONTEXT.md/SPEC.md are the only sources. Never copy code or structure from another project.'
+
 OPENCODE_BIN="${HOME}/.opencode/bin/opencode"
 BUILD_LOG="/tmp/${PROJECT_NAME}_android_build.log"
 APK_OUT="/tmp/${PROJECT_NAME}.apk"
@@ -207,6 +217,10 @@ write_android_prompts() {
     printf '%s\n\n' "$PROMPT"
     printf '=== SKILL: android-builder ===\n%s\n\n' "$skill_text"
     printf '=== SKILL: qa-verifier ===\n%s\n\n' "$qa_text"
+    if [ -n "$MEMORY_TEXT" ]; then
+      printf '=== AGENT MEMORY: generic lessons, never repeat them ===\n%s\n\n' "$MEMORY_TEXT"
+    fi
+    printf '%s\n\n' "$READ_GATE"
     cat <<'STATIC'
 The starter project is already in this directory: Gradle 8.9 wrapper, AGP
 8.6.1, Kotlin 1.9.25, compileSdk 34, minSdk 24, JDK 17, Material 3.
@@ -235,6 +249,10 @@ STATIC
     printf '%s\n\n' "$PROMPT"
     printf '=== SKILL: android-builder ===\n%s\n\n' "$skill_text"
     printf '=== SKILL: qa-verifier ===\n%s\n\n' "$qa_text"
+    if [ -n "$MEMORY_TEXT" ]; then
+      printf '=== AGENT MEMORY: generic lessons, never repeat them ===\n%s\n\n' "$MEMORY_TEXT"
+    fi
+    printf '%s\n\n' "$READ_GATE"
     cat <<'STATIC'
 Implement the complete app in this directory:
 
@@ -268,6 +286,10 @@ write_repair_prompt() {
     echo
     printf '=== SKILL: android-builder ===\n%s\n\n' "$skill_text"
     printf '=== SKILL: qa-verifier ===\n%s\n\n' "$qa_text"
+    if [ -n "$MEMORY_TEXT" ]; then
+      printf '=== AGENT MEMORY: generic lessons, never repeat them ===\n%s\n\n' "$MEMORY_TEXT"
+    fi
+    printf '%s\n\n' "$READ_GATE"
     echo "EXACT FAILURE OUTPUT:"
     printf '%s\n\n' "$failures"
     cat <<'STATIC'

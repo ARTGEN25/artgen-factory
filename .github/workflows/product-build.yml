@@ -119,6 +119,23 @@ jobs:
           echo "opencode install failed after 3 attempts" >&2
           exit 1
 
+      - name: Mount agent memory (read gate)
+        env:
+          ARTGEN_PAT: ${{ secrets.ARTGEN_PAT }}
+        run: |
+          set -uo pipefail
+          rm -rf /tmp/artgen_memory
+          if [ -z "${ARTGEN_PAT:-}" ]; then
+            echo "skip: ARTGEN_PAT missing (building without past lessons)"
+            exit 0
+          fi
+          echo "::add-mask::$ARTGEN_PAT"
+          git clone --quiet --depth 1 \
+            "https://x-access-token:${ARTGEN_PAT}@github.com/ARTGEN25/artgen-memory.git" \
+            /tmp/artgen_memory 2>&1 | sed "s/${ARTGEN_PAT}/***/g" || \
+            echo "WARN: memory clone failed (building without past lessons)"
+          ls /tmp/artgen_memory/learnings 2>/dev/null || true
+
       - name: Senior agent (architect -> builder -> QA)
         id: agent
         if: inputs.task_type == 'web_3d' || inputs.task_type == 'fullstack' || inputs.task_type == 'bot'
@@ -132,6 +149,7 @@ jobs:
           # Needed by the incremental restore (Drive listing + chunked download).
           APPS_SCRIPT_URL: ${{ secrets.APPS_SCRIPT_URL }}
           APPS_SCRIPT_TOKEN: ${{ secrets.APPS_SCRIPT_TOKEN }}
+          ARTGEN_MEMORY_DIR: /tmp/artgen_memory
         run: |
           set -uo pipefail
           mkdir -p /tmp/product_work
@@ -153,6 +171,7 @@ jobs:
           APPS_SCRIPT_URL: ${{ secrets.APPS_SCRIPT_URL }}
           APPS_SCRIPT_TOKEN: ${{ secrets.APPS_SCRIPT_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ARTGEN_MEMORY_DIR: /tmp/artgen_memory
         run: |
           set -uo pipefail
           mkdir -p /tmp/product_work

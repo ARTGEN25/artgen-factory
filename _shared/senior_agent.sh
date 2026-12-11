@@ -71,6 +71,20 @@ done
 SKILL_TEXT="$(cat "$SKILL_FILE")"
 QA_TEXT="$(cat "$QA_FILE")"
 
+# ------------------------------------------------ agent memory (read gate)
+# Generic lessons are mounted by the workflow (checkout of artgen-memory). The
+# gate exists so the agent reads its skills, its memory, and THIS project only.
+MEMORY_DIR="${ARTGEN_MEMORY_DIR:-/tmp/artgen_memory}"
+MEMORY_FILE="$MEMORY_DIR/learnings/mistakes_fixed.md"
+MEMORY_TEXT=""
+if [ -f "$MEMORY_FILE" ]; then
+  MEMORY_TEXT="$(head -c 12000 "$MEMORY_FILE" 2>/dev/null || true)"
+fi
+READ_GATE='READ GATE: stay inside this project directory. The skills above, the memory block above, and this project'"'"'s own CONTEXT.md/SPEC.md are the only sources. Never copy code, copy, or structure from another project.'
+if [ -z "$MEMORY_TEXT" ]; then
+  log "MEMORY: none mounted (building without past lessons)"
+fi
+
 # --------------------------------------------------------------- opencode
 ensure_opencode() {
   [ -x "$OPENCODE_BIN" ] && return 0
@@ -221,6 +235,10 @@ write_stage1_prompt() {
     printf 'TASK TYPE: %s\n\n' "$TASK_TYPE"
     printf '=== SKILL: %s ===\n%s\n\n' "$SKILL_NAME" "$SKILL_TEXT"
     printf '=== SKILL: qa-verifier ===\n%s\n\n' "$QA_TEXT"
+    if [ -n "$MEMORY_TEXT" ]; then
+      printf '=== AGENT MEMORY: generic lessons, never repeat them ===\n%s\n\n' "$MEMORY_TEXT"
+    fi
+    printf '%s\n\n' "$READ_GATE"
     cat <<'STATIC'
 YOUR ONLY JOB RIGHT NOW: write a short, concrete SPEC.md in the current
 directory (the project root). Do not create source files yet.
@@ -268,6 +286,10 @@ write_stage2_prompt() {
     printf 'TASK TYPE: %s\n\n' "$TASK_TYPE"
     printf '=== SKILL: %s ===\n%s\n\n' "$SKILL_NAME" "$SKILL_TEXT"
     printf '=== SKILL: qa-verifier ===\n%s\n\n' "$QA_TEXT"
+    if [ -n "$MEMORY_TEXT" ]; then
+      printf '=== AGENT MEMORY: generic lessons, never repeat them ===\n%s\n\n' "$MEMORY_TEXT"
+    fi
+    printf '%s\n\n' "$READ_GATE"
     cat <<'STATIC'
 YOUR JOB: implement the complete product in the current directory, matching
 SPEC.md. Requirements:
@@ -325,6 +347,10 @@ write_repair_prompt() {
     printf 'TASK TYPE: %s\n\n' "$TASK_TYPE"
     printf '=== SKILL: %s ===\n%s\n\n' "$SKILL_NAME" "$SKILL_TEXT"
     printf '=== SKILL: qa-verifier ===\n%s\n\n' "$QA_TEXT"
+    if [ -n "$MEMORY_TEXT" ]; then
+      printf '=== AGENT MEMORY: generic lessons, never repeat them ===\n%s\n\n' "$MEMORY_TEXT"
+    fi
+    printf '%s\n\n' "$READ_GATE"
     echo "EXACT FAILURE OUTPUT (build / server / Playwright):"
     printf '%s\n\n' "$failures"
     cat <<'STATIC'
