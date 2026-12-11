@@ -144,9 +144,8 @@ tar -C "$WORK_DIR" \
   --exclude='.prompt_*' \
   --exclude='STATUS' \
   --exclude='qa_report.json' \
-  --exclude='qa_desktop.png' \
-  --exclude='qa_mobile.png' \
-  --exclude='qa_desktop_drawer.png' \
+  --exclude='qa_*.png' \
+  --exclude='qa_report.json' \
   -cf - . | tar -xf - || { log "WARN: copy failed"; exit 0; }
 
 if [ ! -f .gitignore ]; then
