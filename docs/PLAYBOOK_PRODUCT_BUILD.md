@@ -92,8 +92,10 @@ artcheck.py --all
 ```
 
 GitHub repo secrets (`ARTGEN25/artgen-factory`): `APPS_SCRIPT_URL`,
-`APPS_SCRIPT_TOKEN`, `GEMINI_API_KEY`. Optional: `VAULT_PAT` (artgen-private
-mirror ke liye; na ho to step cleanly skip hota hai).
+`APPS_SCRIPT_TOKEN`, `GEMINI_API_KEY`, `ARTGEN_PAT`. `ARTGEN_PAT` per-project
+private repo (`ARTGEN25/<project>`) banata/push karta hai aur generic learnings
+`ARTGEN25/artgen-memory` mein sync karta hai; na ho to dono steps cleanly skip
+hote hain (Drive archive primary rehta hai).
 
 ---
 
@@ -212,10 +214,16 @@ synthesise kar deta hai (kabhi overwrite nahi karta).
 4. Fail → exact errors builder ko wapas, max 2 repairs, phir `FAILED` (jhooth
    nahi bolta: status `FAILED` hi jaata hai).
 
-### Stage 3 ke baad
+### Stage 3 ke baad (3-way memory)
 - Source `/tmp/<project>.tar.gz` (node_modules/dist/.env/.git excluded)
-- → Drive `web_builds/`, QA files → `qa_reports/`
-- `REGISTER_PROJECT` → `Projects_Index` (VERIFIED + Drive link)
+- → Drive `web_builds/<project>.tar.gz`, QA files → `qa_reports/` (preview + incremental ke liye)
+- → **project ka apna private repo** `ARTGEN25/<project>`: code + `CONTEXT.md` +
+  `SPEC.md` + `UPDATE_PLAN.md` + `CHANGELOG.md` (`_shared/repo_sync.sh`)
+- QA repair loop ne kuch fix kiya to → `_shared/learn.py` 1-line generic lesson
+  banata hai → `_shared/learn_sync.py` sirf nayi lines `ARTGEN25/artgen-memory`
+  mein push karta hai (+ verified build ka 1 session row)
+- `REGISTER_PROJECT` → `Projects_Index`: `Repo` = project repo URL, `Ref_URL` =
+  Drive link — dono ek hi row mein
 - `TASK_RESULT` → `Runs_Log`
 
 ---
@@ -267,7 +275,8 @@ Phir `tunnel_mgr.sh start preview <port>`, URL `::add-mask::`, `SESSION_READY`
 | Builder `exit=124` | 15-min stage cap | tree usually complete hota hai; QA phir bhi pass kar sakta hai. Time kam karne ke liye prompt chhota karo |
 | Preview: `static server did not answer` | build ne `dist/` nahi banaya | `artgen.run.json` ka `build` check karo; `npm run build` local chalao |
 | Tunnel 429 / no URL | Cloudflare quick-tunnel rate limit | `tunnel_mgr.sh` khud 4 baar retry karta hai; dobara `preview16` |
-| `VAULT_PAT not configured` | optional secret missing | ignore karo (Drive primary hai) ya secret add karo |
+| `ARTGEN_PAT not configured` / `repo-sync] skip:` | optional secret missing | ignore karo (Drive primary hai) ya secret add karo |
+| `repo-sync: WARN: could not create` | PAT ko repo create scope nahi | `ARTGEN_PAT` ko `repo` scope ke saath refresh karo |
 | `project_name must be 1-64 chars` | slug invalid | sirf `A-Z a-z 0-9 _ -` |
 | Session stale / stuck | purana run | `stop16` (force close) |
 
