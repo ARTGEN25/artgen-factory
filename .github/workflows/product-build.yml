@@ -281,8 +281,15 @@ jobs:
               *.png) mime="image/png" ;;
               *) mime="application/json" ;;
             esac
-            bash _shared/callback.sh upload qa_reports "$f" "${PROJECT_NAME}_${name}" "$mime" 2>&1 || \
-              echo "WARN: upload failed for ${name}"
+            OUT="$(bash _shared/callback.sh upload qa_reports "$f" "${PROJECT_NAME}_${name}" "$mime" 2>&1 || true)"
+            echo "$OUT"
+            ID="$(printf '%s\n' "$OUT" | sed -n 's/^DRIVE_FILE_ID=//p' | head -1)"
+            if [ -n "$ID" ] && [ "$ID" != "unknown" ] && [ "$name" = "qa_report.json" ]; then
+              {
+                echo "QA_REPORT_ID=$ID"
+                echo "QA_REPORT_URL=https://drive.google.com/file/d/${ID}/view"
+              } >> "$GITHUB_ENV"
+            fi
           done
 
       - name: Register project and report result
@@ -325,16 +332,25 @@ jobs:
           echo "REGISTER_PROJECT payload: $(cat /tmp/register_project.json)"
           bash _shared/callback.sh post "$(cat /tmp/register_project.json)" 2>&1 || echo "WARN: REGISTER_PROJECT failed"
 
-          python3 - "$TASK_ID" "$PROJECT_NAME" "$P_STATUS" "${ARCHIVE_URL:-}" "$RUN_URL" "${APK_URL:-}" "$TASK_TYPE" > /tmp/task_result.json <<'PY'
+          python3 - "$TASK_ID" "$PROJECT_NAME" "$P_STATUS" "${ARCHIVE_URL:-}" "$RUN_URL" "${APK_URL:-}" "$TASK_TYPE" "${PROJECT_REPO_URL:-}" "${QA_REPORT_URL:-}" > /tmp/task_result.json <<'PY'
           import json, sys
-          task_id, project, status, archive_url, run_url, apk_url, task_type = sys.argv[1:8]
+          task_id, project, status, archive_url, run_url, apk_url, task_type, repo_url, qa_url = sys.argv[1:10]
           ok = status == "VERIFIED"
           if task_type in ("android_apk", "web_to_apk"):
               ok = ok and bool(apk_url)
           link = apk_url or archive_url
-          summary = "PRODUCT_BUILD %s %s" % (project, status)
+
+          # Readable result card: repo, Drive artifact, QA report, preview hint.
+          summary_lines = ["PRODUCT_BUILD %s %s" % (project, status)]
+          if repo_url:
+              summary_lines.append("REPO: " + repo_url)
           if link:
-              summary += " | DRIVE_LINK: " + link
+              summary_lines.append("DRIVE_LINK: " + link)
+          if qa_url:
+              summary_lines.append("QA_REPORT: " + qa_url)
+          if task_type in ("web_3d", "fullstack"):
+              summary_lines.append("PREVIEW_HINT: [PREVIEW] " + project)
+          summary = "\n".join(summary_lines)
 
           # Structured failure code from _shared/diag.py (agent retry, QA gate,
           # Drive, ...). Only tagged on failure so a green run stays quiet.
@@ -347,7 +363,8 @@ jobs:
           except Exception:
               diag_code = ""
           if not ok and diag_code and diag_code != "OK":
-              summary += " [CODE=%s]" % diag_code
+              summary += "\n[CODE=%s]" % diag_code
+
           payload = {
               "event_type": "TASK_RESULT",
               "task_id": task_id,
@@ -356,9 +373,15 @@ jobs:
               "status": "success" if ok else "failure",
               "summary": summary,
               "run_url": run_url,
+              "project_name": project,
+              "task_type": task_type,
+              "repo": repo_url,
           }
+          if link:
+              payload["drive_link"] = link
+          if qa_url:
+              payload["qa_report"] = qa_url
           if apk_url:
-              payload["drive_link"] = apk_url
               payload["artifact"] = "apks/%s.apk" % project
           print(json.dumps(payload))
           PY
