@@ -485,6 +485,7 @@ android_apk() {
     if [ "$try" -gt 0 ]; then
       log "REPAIR ITERATION $try/2"
       failures="$(collect_failures)"
+      python3 "$REPO_ROOT/_shared/learn.py"         --qa-report "$WORK_DIR/qa_report.json"         --build-log "$BUILD_LOG"         --code "$FAIL_CODE" --stage "repair $try"         --out /tmp/artgen_lessons.md >>"$BUILD_LOG" 2>&1 || true
       write_repair_prompt "$failures"
       run_agent "$WORK_DIR/.prompt_repair.txt" "repair $try"
     fi

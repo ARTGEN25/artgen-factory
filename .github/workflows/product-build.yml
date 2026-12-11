@@ -187,65 +187,36 @@ jobs:
             } >> "$GITHUB_ENV"
           fi
 
-      - name: Mirror clean source to artgen-private (optional)
+      - name: Project repo (per-project private, zero mixing)
         if: always()
         env:
-          VAULT_PAT: ${{ secrets.VAULT_PAT }}
+          ARTGEN_PAT: ${{ secrets.ARTGEN_PAT }}
           PROJECT_NAME: ${{ inputs.project_name }}
+          TASK_TYPE: ${{ inputs.task_type }}
           TASK_ID: ${{ inputs.task_id }}
+          WORK_DIR: /tmp/product_work/${{ inputs.project_name }}
         run: |
           set -uo pipefail
-          SRC="/tmp/product_work/${PROJECT_NAME}"
-          if [ ! -d "$SRC" ]; then
-            echo "No source tree to mirror"
+          bash _shared/repo_sync.sh
+
+      - name: Sync generic learnings + session index to artgen-memory
+        if: always()
+        env:
+          ARTGEN_PAT: ${{ secrets.ARTGEN_PAT }}
+          PROJECT_NAME: ${{ inputs.project_name }}
+          TASK_TYPE: ${{ inputs.task_type }}
+          TASK_ID: ${{ inputs.task_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -uo pipefail
+          if [ -z "${ARTGEN_PAT:-}" ]; then
+            echo "skip: ARTGEN_PAT missing (learnings not synced)"
             exit 0
           fi
-          if [ -z "${VAULT_PAT:-}" ]; then
-            echo "VAULT_PAT not configured - skipping artgen-private mirror (Drive web_builds is primary)"
-            exit 0
-          fi
-
-          echo "::add-mask::$VAULT_PAT"
-          export GIT_TERMINAL_PROMPT=0
-          export GIT_ASKPASS=/bin/true
-
-          STAGE="$(mktemp -d /tmp/vault_push.XXXXXX)"
-          git clone --quiet --depth 1             "https://x-access-token:${VAULT_PAT}@github.com/ARTGEN25/artgen-private.git"             "$STAGE/repo" 2>&1 | sed "s/${VAULT_PAT}/***/g" || exit 0
-          cd "$STAGE/repo" || exit 0
-
-          rm -rf "${PROJECT_NAME:?}"
-          mkdir -p "$PROJECT_NAME"
-          tar -C "$SRC" \
-            --exclude='node_modules' \
-            --exclude='.venv' \
-            --exclude='.git' \
-            --exclude='.env' \
-            --exclude='.env.*' \
-            --exclude='dist' \
-            --exclude='__pycache__' \
-            --exclude='*.log' \
-            --exclude='.server.pid' \
-            --exclude='.prompt_*' \
-            -cf - . | tar -C "$PROJECT_NAME" -xf -
-
-          git config user.name "Verma"
-          git config user.email "vermathesv9229@gmail.com"
-          git add -A -- "$PROJECT_NAME"
-          if git diff --cached --quiet; then
-            echo "artgen-private already up to date for ${PROJECT_NAME}"
-            exit 0
-          fi
-          git commit -q -m "build(${PROJECT_NAME}): ${TASK_ID:-product-build}"
-          for attempt in 1 2 3; do
-            if git push --quiet origin HEAD:main 2>&1 | sed "s/${VAULT_PAT}/***/g"; then
-              echo "VAULT_MIRROR_OK ${PROJECT_NAME}"
-              exit 0
-            fi
-            sleep $((attempt * 3))
-            git pull --rebase --quiet origin main 2>&1 | sed "s/${VAULT_PAT}/***/g" || true
-          done
-          echo "WARN: artgen-private mirror failed (Drive archive kept)"
-          exit 0
+          echo "::add-mask::$ARTGEN_PAT"
+          STATUS_VALUE="$(cat "/tmp/product_work/${PROJECT_NAME}/STATUS" 2>/dev/null || echo FAILED)"
+          python3 _shared/learn_sync.py "$PROJECT_NAME" "$TASK_TYPE" "$TASK_ID" \
+            "$STATUS_VALUE" "${RUN_URL:-}" "${ARCHIVE_URL:-}" "${APK_URL:-}"
 
       - name: Upload APK to apks
         if: always() && (inputs.task_type == 'android_apk' || inputs.task_type == 'web_to_apk')
@@ -312,15 +283,17 @@ jobs:
           [ "$P_STATUS" = "VERIFIED" ] || P_STATUS="FAILED"
 
           APK_URL_VALUE="${APK_URL:-}"
-          python3 - "$PROJECT_NAME" "$TASK_TYPE" "$TASK_ID" "$P_STATUS" "${ARCHIVE_URL:-}" "$RUN_URL" "$APK_URL_VALUE" > /tmp/register_project.json <<'PY'
+          python3 - "$PROJECT_NAME" "$TASK_TYPE" "$TASK_ID" "$P_STATUS" "${ARCHIVE_URL:-}" "$RUN_URL" "$APK_URL_VALUE" "${PROJECT_REPO_URL:-}" > /tmp/register_project.json <<'PY'
           import json, sys
-          name, task_type, task_id, status, archive_url, run_url, apk_url = sys.argv[1:8]
+          name, task_type, task_id, status, archive_url, run_url, apk_url, repo_url = sys.argv[1:9]
           is_apk = task_type in ("android_apk", "web_to_apk")
+          # Both homes are recorded: Repo = the project's private code repo
+          # (when one exists), Ref_URL = the Drive artifact/preview link.
           print(json.dumps({
               "event_type": "REGISTER_PROJECT",
               "project_id": name,
               "name": name,
-              "repo": "Drive/apks" if is_apk else "Drive/web_builds",
+              "repo": repo_url or ("Drive/apks" if is_apk else "Drive/web_builds"),
               "path": ("apks/%s.apk" % name) if is_apk else ("web_builds/%s.tar.gz" % name),
               "type": task_type,
               "status": status if (not is_apk or apk_url) else "FAILED",

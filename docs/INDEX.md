@@ -2,11 +2,15 @@
 
 Read this file first, then open only the matching file.
 
+- `../ECOSYSTEM.md` — fixed engine contract: persona, workflow map, read gate, isolation rules.
 - `../STATE.md` — current state, last completed task, next step.
 - `specs/README.md` — spec template and usage.
 - `PLAYBOOK_PRODUCT_BUILD.md` — end-to-end product build playbook: measured timings, `build16`/`preview16`/`vaultsync` steps, `[BUILD]`/`[PREVIEW]` tags, 3-stage internals, artifacts, troubleshooting.
-- `memory/planner.md` — planning rules: specs, prompt limit, HOLD/[AUTO], tests.
-- `memory/builder.md` — build rules: @v7 actions, git identity, redirects, model quota, STATE updates.
+- **Agent memory moved out of this repo** → `ARTGEN25/artgen-memory`:
+  `learnings/planner.md` (specs, prompt limit, HOLD/[AUTO], tests),
+  `learnings/builder.md` (actions, git identity, redirects, model quota),
+  `learnings/mistakes_fixed.md`, `learnings/winning_patterns.md`,
+  `DRIVE_AND_LEDGER_TREE.md`, `ECOSYSTEM_FLOWCHART.md`, `sessions/`.
 - `../apps/sys_digest/digest.py` — JSON system status → clean Markdown/text digest; CLI via stdin or file. Tests: `test_digest.py` (2 pytest tests).
 - `../apps/hello_artgent/main.py` — `get_greeting()` (default "Hello Artgent") + `--name` argparse CLI. Tests: `test_main.py` (9 pytest tests).
 - `../apps/stream-ui/` — standalone Chrome CDP stream UI: `server.py` (aiohttp, binary JPEG over WebSocket), `stream.js` (single `STREAM_URL` plug-in point), `index.html`; protocol and local-run steps in `README.md`.
@@ -22,13 +26,17 @@ Read this file first, then open only the matching file.
 - `../.opencode/skills/qa-verifier/SKILL.md` — mandatory gate: build/typecheck, unit tests, live server, Playwright desktop+mobile, bounded fix loop.
 - `../_shared/senior_agent.sh` — 3-stage agent (`web_3d|fullstack|bot`): SPEC.md → implement → install/build/serve/Playwright with 2 repairs; packs `/tmp/<project>.tar.gz`.
 - `../_shared/qa_verify.py` — Playwright gate: HTTP<400, 0 console.error, 0 pageerror, text>40, optional WebGL canvas; writes `qa_{desktop,mobile}.png` + `qa_report.json`.
-- `../.github/workflows/product-build.yml` — `PRODUCT_BUILD`: 30 min, Node 22 + Python + Chromium, uploads archive to `web_builds` and QA to `qa_reports`, then `REGISTER_PROJECT` + `TASK_RESULT`.
+- `../.github/workflows/product-build.yml` — `PRODUCT_BUILD`: 30 min, Node 22 + Python + Chromium, uploads archive to `web_builds` and QA to `qa_reports`, pushes the source to the project's private repo, syncs generic lessons, then `REGISTER_PROJECT` + `TASK_RESULT`.
+- `../_shared/repo_sync.sh` — creates/updates `ARTGEN25/<project>` (private), pushes clean source + `CONTEXT.md`/`SPEC.md`/`UPDATE_PLAN.md`, prints `PROJECT_REPO_URL=`.
+- `../_shared/learn.py` — turns a QA repair into deduped, generic one-line lessons (`/tmp/artgen_lessons.md`); no project names, no secrets.
+- `../_shared/learn_sync.py` — clones `ARTGEN25/artgen-memory`, appends only new lessons plus one session row for a verified build, commits and pushes (best-effort, never fails a build).
+- `../.github/workflows/pipeline-smoke.yml` — zero-LLM canary for `repo_sync.sh` + `learn.py` + `learn_sync.py` against `ARTGEN25/artgen-pipeline-smoke`.
+- `../_shared/context_md.py` — project `CONTEXT.md` (stack, entrypoints, preview contract, QA, changelog) written before packing.
 - `../_shared/preview_boot.sh` — Auto-Preview boot: `artgen.run.json` or stack auto-detect (static `dist/` preferred), background server, 60s HTTP wait.
 - `../.github/workflows/preview-app.yml` — `PREVIEW_APP`: pull `web_builds/<project>.tar.gz`, unpack safely, boot, tunnel, `SESSION_READY`/`SESSION_CLOSED` (+ `TASK_RESULT`).
 - `../_shared/android_build.sh` — Android APK factory: `web_to_apk` (Drive archive -> npm build -> `assets/www`) and `android_apk` (agent architect/builder + Gradle repair loop), SDK bootstrap, APK validation.
 - `../_shared/android_template/base/` — pinned Gradle 8.9 / AGP 8.6.1 / Kotlin 1.9.25 / compileSdk 34 starter with a `WebViewAssetLoader` shell and unit-test slot.
 - `.opencode/skills/android-builder/SKILL.md` — Android rules: pinned toolchain, Material 3, pure-Kotlin testable logic, WebView asset origin.
-- `../_shared/context_md.py` — writes `CONTEXT.md` project memory (stack, files, entrypoints, preview contract, QA, changelog) before packing; keeps the changelog across rebuilds.
 - Incremental builds — `senior_agent.sh` restores `web_builds/<project>.tar.gz` into the work dir, Architect writes `UPDATE_PLAN.md`, Builder applies only the delta; `android_build.sh` packs clean Gradle source too.
 - Context7 docs MCP — `/tmp/oc_builder_cfg.json` (`@upstash/context7-mcp`) is loaded for Architect/Builder only; QA/repair stay offline.
 - `../_shared/diag.py` — error taxonomy (`OK|ERR_RATE_LIMIT|ERR_AUTH|ERR_DEPS|ERR_BUILD|ERR_QA|ERR_GPU_QUOTA|ERR_TIMEOUT|ERR_DRIVE|ERR_UNKNOWN`) + `/tmp/artgen_diag.json`; sanitized, token-free details.

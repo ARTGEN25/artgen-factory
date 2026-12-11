@@ -1,0 +1,96 @@
+name: Pipeline Smoke (no LLM)
+
+# Fast wiring check for the memory/repo layer: proves that
+#   _shared/repo_sync.sh   creates/updates ARTGEN25/<project> (private)
+#   _shared/learn.py       emits deduped generic lessons
+#   _shared/learn_sync.py  publishes them to ARTGEN25/artgen-memory
+# without spending a single model call or GPU minute.
+#
+# Target repo: ARTGEN25/artgen-pipeline-smoke (canary, safe to overwrite).
+# runner.yml is never involved.
+
+on:
+  workflow_dispatch:
+    inputs:
+      project_name:
+        description: 'Canary project name'
+        required: false
+        default: 'artgen-pipeline-smoke'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Build a fake project tree
+        env:
+          PROJECT_NAME: ${{ inputs.project_name }}
+        run: |
+          set -euo pipefail
+          WORK_DIR="/tmp/product_work/${PROJECT_NAME}"
+          rm -rf "$WORK_DIR"
+          mkdir -p "$WORK_DIR/src"
+          printf '# CONTEXT — %s\n\nSmoke canary. Not a product.\n' "$PROJECT_NAME" > "$WORK_DIR/CONTEXT.md"
+          printf '# SPEC — %s\n\n- stack: static\n- start: python3 -m http.server\n' "$PROJECT_NAME" > "$WORK_DIR/SPEC.md"
+          printf 'console.log("smoke");\n' > "$WORK_DIR/src/main.js"
+          printf 'VERIFIED\n' > "$WORK_DIR/STATUS"
+          printf '{"ok":false,"desktop":{"ok":false,"text_length":3,"console_errors":["Blocked request. This host is not allowed."]},"mobile":{"ok":false,"errors":["webgl context creation failed"]}}\n' > "$WORK_DIR/qa_report.json"
+          printf 'npm ERR! code ERESOLVE\n' > "$WORK_DIR/build.log"
+          echo "fake tree ready: $(find "$WORK_DIR" -type f | wc -l) file(s)"
+
+      - name: Lessons (learn.py)
+        env:
+          PROJECT_NAME: ${{ inputs.project_name }}
+        run: |
+          set -euo pipefail
+          WORK_DIR="/tmp/product_work/${PROJECT_NAME}"
+          python3 _shared/learn.py --qa-report "$WORK_DIR/qa_report.json" \
+            --build-log "$WORK_DIR/build.log" --code ERR_QA --out /tmp/artgen_lessons.md
+          echo "--- lessons ---"; cat /tmp/artgen_lessons.md
+
+      - name: Project repo (repo_sync.sh)
+        env:
+          ARTGEN_PAT: ${{ secrets.ARTGEN_PAT }}
+          PROJECT_NAME: ${{ inputs.project_name }}
+          TASK_TYPE: web_3d
+          TASK_ID: smoke-${{ github.run_id }}
+          WORK_DIR: /tmp/product_work/${{ inputs.project_name }}
+        run: |
+          set -uo pipefail
+          bash _shared/repo_sync.sh
+
+      - name: Publish learnings (learn_sync.py)
+        env:
+          ARTGEN_PAT: ${{ secrets.ARTGEN_PAT }}
+          PROJECT_NAME: ${{ inputs.project_name }}
+          TASK_TYPE: web_3d
+          TASK_ID: smoke-${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -uo pipefail
+          echo "::add-mask::$ARTGEN_PAT"
+          python3 _shared/learn_sync.py "$PROJECT_NAME" "web_3d" "smoke-${{ github.run_id }}" \
+            "VERIFIED" "${RUN_URL:-}" ""
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Pipeline smoke"
+            echo ""
+            echo "- project repo: ${PROJECT_REPO_URL:-not created}"
+            echo "- lessons: /tmp/artgen_lessons.md"
+            echo "- memory repo: https://github.com/ARTGEN25/artgen-memory"
+          } >> "$GITHUB_STEP_SUMMARY"

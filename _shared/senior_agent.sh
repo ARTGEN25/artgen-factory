@@ -628,6 +628,8 @@ for attempt in 0 1 2; do
     hr
     log "REPAIR ITERATION $attempt/2"
     failures="$(collect_failures)"
+    # Self-improving loop: one generic, deduped lesson per repair shape.
+    python3 "$REPO_ROOT/_shared/learn.py"       --qa-report "$WORK_DIR/qa_report.json"       --build-log "$BUILD_LOG"       --code "$FAIL_CODE" --stage "repair $attempt"       --out /tmp/artgen_lessons.md >>"$BUILD_LOG" 2>&1 || true
     write_repair_prompt "$failures"
     run_agent "$WORK_DIR/.prompt_repair.txt" "repair $attempt"
     ensure_preview_contract
