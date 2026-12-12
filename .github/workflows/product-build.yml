@@ -325,16 +325,17 @@ jobs:
             P_STATUS="VERIFIED"
           fi
 
-          # Explicit failure code for the ledger: cancelled/timed-out jobs and
-          # failed stages are tagged, never silently green.
+          # Failure code for the ledger. A cancelled/timed-out job is always
+          # ERR_TIMEOUT (the workflow knows this, the agent never could).
+          # Otherwise leave it empty so the diag.json code written by
+          # _shared/diag.py (ERR_QA, ERR_RATE_LIMIT, ...) is used, with
+          # ERR_AGENT as the last resort.
           FAIL_CODE=""
           if [ "$P_STATUS" != "VERIFIED" ]; then
             if [ "$JOB_STATUS" = "cancelled" ] || \
                [ "${SENIOR_OUTCOME:-}" = "cancelled" ] || \
                [ "${ANDROID_OUTCOME:-}" = "cancelled" ]; then
               FAIL_CODE="ERR_TIMEOUT"
-            elif [ "$STEP_OK" -ne 1 ]; then
-              FAIL_CODE="ERR_AGENT"
             fi
           fi
           echo "HONEST_STATUS: step_ok=${STEP_OK} raw=${RAW_STATUS} job=${JOB_STATUS} -> ${P_STATUS} ${FAIL_CODE}"
@@ -384,7 +385,8 @@ jobs:
           summary = "\n".join(summary_lines)
 
           # Structured failure code: cancelled/timed-out steps get ERR_TIMEOUT
-          # from the workflow; otherwise _shared/diag.py's code is used.
+          # from the workflow, then _shared/diag.py's precise code, then a
+          # generic ERR_AGENT. A green run stays untagged.
           diag_code = str(fail_code or "").strip()
           if not diag_code:
               try:
@@ -394,6 +396,8 @@ jobs:
                       diag_code = str(diag.get("code") or "").strip()
               except Exception:
                   diag_code = ""
+          if not ok and not diag_code:
+              diag_code = "ERR_AGENT"
           if not ok and diag_code and diag_code != "OK":
               summary += "\n[CODE=%s]" % diag_code
 
