@@ -47,7 +47,9 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # 45 min: per-stage agent timeouts (architect 360s, builder 720s, repair
+    # 360s each) fit inside this with room for install, QA and uploads.
+    timeout-minutes: 45
     concurrency:
       group: product-build-${{ inputs.project_name }}
       cancel-in-progress: false
@@ -137,7 +139,7 @@ jobs:
           ls /tmp/artgen_memory/learnings 2>/dev/null || true
 
       - name: Senior agent (architect -> builder -> QA)
-        id: agent
+        id: senior_agent
         if: inputs.task_type == 'web_3d' || inputs.task_type == 'fullstack' || inputs.task_type == 'bot'
         env:
           PROJECT_NAME: ${{ inputs.project_name }}
@@ -161,7 +163,7 @@ jobs:
           exit $rc
 
       - name: Android APK build (native Kotlin or web_to_apk)
-        id: android
+        id: android_build
         if: inputs.task_type == 'android_apk' || inputs.task_type == 'web_to_apk'
         env:
           PROJECT_NAME: ${{ inputs.project_name }}
@@ -183,7 +185,9 @@ jobs:
           exit $rc
 
       - name: Upload source archive to web_builds
-        if: always()
+        # Only a real, successful build may publish an archive. A cancelled or
+        # failed stage must never upload stale restored files.
+        if: steps.senior_agent.outcome == 'success' || steps.android_build.outcome == 'success'
         env:
           APPS_SCRIPT_URL: ${{ secrets.APPS_SCRIPT_URL }}
           APPS_SCRIPT_TOKEN: ${{ secrets.APPS_SCRIPT_TOKEN }}
@@ -207,7 +211,7 @@ jobs:
           fi
 
       - name: Project repo (per-project private, zero mixing)
-        if: always()
+        if: steps.senior_agent.outcome == 'success' || steps.android_build.outcome == 'success'
         env:
           ARTGEN_PAT: ${{ secrets.ARTGEN_PAT }}
           PROJECT_NAME: ${{ inputs.project_name }}
@@ -238,7 +242,7 @@ jobs:
             "$STATUS_VALUE" "${RUN_URL:-}" "${ARCHIVE_URL:-}" "${APK_URL:-}"
 
       - name: Upload APK to apks
-        if: always() && (inputs.task_type == 'android_apk' || inputs.task_type == 'web_to_apk')
+        if: steps.android_build.outcome == 'success' && (inputs.task_type == 'android_apk' || inputs.task_type == 'web_to_apk')
         env:
           APPS_SCRIPT_URL: ${{ secrets.APPS_SCRIPT_URL }}
           APPS_SCRIPT_TOKEN: ${{ secrets.APPS_SCRIPT_TOKEN }}
@@ -265,7 +269,8 @@ jobs:
           fi
 
       - name: Upload QA artifacts to qa_reports
-        if: always()
+        # Stale QA from the restored archive must never be published.
+        if: steps.senior_agent.outcome == 'success' || steps.android_build.outcome == 'success'
         env:
           APPS_SCRIPT_URL: ${{ secrets.APPS_SCRIPT_URL }}
           APPS_SCRIPT_TOKEN: ${{ secrets.APPS_SCRIPT_TOKEN }}
@@ -301,12 +306,38 @@ jobs:
           TASK_TYPE: ${{ inputs.task_type }}
           TASK_ID: ${{ inputs.task_id }}
           JOB_STATUS: ${{ job.status }}
+          SENIOR_OUTCOME: ${{ steps.senior_agent.outcome }}
+          ANDROID_OUTCOME: ${{ steps.android_build.outcome }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -uo pipefail
           STATUS_FILE="/tmp/product_work/${PROJECT_NAME}/STATUS"
-          P_STATUS="$(cat "$STATUS_FILE" 2>/dev/null || echo FAILED)"
-          [ "$P_STATUS" = "VERIFIED" ] || P_STATUS="FAILED"
+
+          # HONEST STATUS. A stale STATUS file restored from Drive (or a
+          # cancelled job) must never be reported as VERIFIED. The build step's
+          # real outcome is the only source of truth.
+          STEP_OK=0
+          [ "${SENIOR_OUTCOME:-skipped}" = "success" ] && STEP_OK=1
+          [ "${ANDROID_OUTCOME:-skipped}" = "success" ] && STEP_OK=1
+          RAW_STATUS="$(cat "$STATUS_FILE" 2>/dev/null || echo FAILED)"
+          P_STATUS="FAILED"
+          if [ "$STEP_OK" -eq 1 ] && [ "$RAW_STATUS" = "VERIFIED" ]; then
+            P_STATUS="VERIFIED"
+          fi
+
+          # Explicit failure code for the ledger: cancelled/timed-out jobs and
+          # failed stages are tagged, never silently green.
+          FAIL_CODE=""
+          if [ "$P_STATUS" != "VERIFIED" ]; then
+            if [ "$JOB_STATUS" = "cancelled" ] || \
+               [ "${SENIOR_OUTCOME:-}" = "cancelled" ] || \
+               [ "${ANDROID_OUTCOME:-}" = "cancelled" ]; then
+              FAIL_CODE="ERR_TIMEOUT"
+            elif [ "$STEP_OK" -ne 1 ]; then
+              FAIL_CODE="ERR_AGENT"
+            fi
+          fi
+          echo "HONEST_STATUS: step_ok=${STEP_OK} raw=${RAW_STATUS} job=${JOB_STATUS} -> ${P_STATUS} ${FAIL_CODE}"
 
           APK_URL_VALUE="${APK_URL:-}"
           python3 - "$PROJECT_NAME" "$TASK_TYPE" "$TASK_ID" "$P_STATUS" "${ARCHIVE_URL:-}" "$RUN_URL" "$APK_URL_VALUE" "${PROJECT_REPO_URL:-}" > /tmp/register_project.json <<'PY'
@@ -332,9 +363,9 @@ jobs:
           echo "REGISTER_PROJECT payload: $(cat /tmp/register_project.json)"
           bash _shared/callback.sh post "$(cat /tmp/register_project.json)" 2>&1 || echo "WARN: REGISTER_PROJECT failed"
 
-          python3 - "$TASK_ID" "$PROJECT_NAME" "$P_STATUS" "${ARCHIVE_URL:-}" "$RUN_URL" "${APK_URL:-}" "$TASK_TYPE" "${PROJECT_REPO_URL:-}" "${QA_REPORT_URL:-}" > /tmp/task_result.json <<'PY'
+          python3 - "$TASK_ID" "$PROJECT_NAME" "$P_STATUS" "${ARCHIVE_URL:-}" "$RUN_URL" "${APK_URL:-}" "$TASK_TYPE" "${PROJECT_REPO_URL:-}" "${QA_REPORT_URL:-}" "${FAIL_CODE:-}" > /tmp/task_result.json <<'PY'
           import json, sys
-          task_id, project, status, archive_url, run_url, apk_url, task_type, repo_url, qa_url = sys.argv[1:10]
+          task_id, project, status, archive_url, run_url, apk_url, task_type, repo_url, qa_url, fail_code = sys.argv[1:11]
           ok = status == "VERIFIED"
           if task_type in ("android_apk", "web_to_apk"):
               ok = ok and bool(apk_url)
@@ -352,16 +383,17 @@ jobs:
               summary_lines.append("PREVIEW_HINT: [PREVIEW] " + project)
           summary = "\n".join(summary_lines)
 
-          # Structured failure code from _shared/diag.py (agent retry, QA gate,
-          # Drive, ...). Only tagged on failure so a green run stays quiet.
-          diag_code = ""
-          try:
-              with open("/tmp/artgen_diag.json", encoding="utf-8") as fh:
-                  diag = json.load(fh)
-              if isinstance(diag, dict) and not diag.get("ok", True):
-                  diag_code = str(diag.get("code") or "").strip()
-          except Exception:
-              diag_code = ""
+          # Structured failure code: cancelled/timed-out steps get ERR_TIMEOUT
+          # from the workflow; otherwise _shared/diag.py's code is used.
+          diag_code = str(fail_code or "").strip()
+          if not diag_code:
+              try:
+                  with open("/tmp/artgen_diag.json", encoding="utf-8") as fh:
+                      diag = json.load(fh)
+                  if isinstance(diag, dict) and not diag.get("ok", True):
+                      diag_code = str(diag.get("code") or "").strip()
+              except Exception:
+                  diag_code = ""
           if not ok and diag_code and diag_code != "OK":
               summary += "\n[CODE=%s]" % diag_code
 

@@ -28,7 +28,14 @@ PORT="${PORT:-3000}"
 MODEL="${MODEL:-opencode/deepseek-v4.1-flash-free}"
 # Free/secondary model used when the primary is rate-limited or times out.
 FALLBACK_MODEL="${FALLBACK_MODEL:-opencode/deepseek-v4.1-flash-free},google/gemini-3.5-flash-lite"
-STAGE_TIMEOUT="${STAGE_TIMEOUT:-900}"
+# Per-stage wall-clock caps: one hung OpenCode call must never eat the job.
+# 360s architect + 720s builder + 3x360s repairs = 36 min worst case, inside the
+# 45-minute job timeout; AGENT_BUDGET stops the script before the job is killed.
+ARCHITECT_TIMEOUT="${ARCHITECT_TIMEOUT:-360}"
+BUILDER_TIMEOUT="${BUILDER_TIMEOUT:-720}"
+REPAIR_TIMEOUT="${REPAIR_TIMEOUT:-360}"
+AGENT_BUDGET="${AGENT_BUDGET:-2280}"
+SCRIPT_START_EPOCH="$(date +%s)"
 FAIL_CODE="OK"
 
 if [ -z "$PROJECT_NAME" ] || [ -z "$PROMPT" ]; then
@@ -196,19 +203,40 @@ PYEX
 
 restore_previous_build
 
-# run_agent <prompt-file> <stage-label> [1 = load the Context7 docs MCP]
+# A restored archive contains the PREVIOUS run's QA artifacts and STATUS. If
+# they survive, a cancelled/failed build uploads and registers stale VERIFIED
+# results (the 48960218826 false positive). Always start QA from zero.
+rm -f "$WORK_DIR/qa_report.json" "$WORK_DIR/qa_desktop.png" "$WORK_DIR/qa_mobile.png" "$WORK_DIR/STATUS"
+log "stale QA/STATUS cleared (qa_report.json, qa_desktop.png, qa_mobile.png, STATUS)"
+
+# Seconds left before the script must stop and report honestly.
+time_left() { echo $(( AGENT_BUDGET - ( $(date +%s) - SCRIPT_START_EPOCH ) )); }
+
+# run_agent <prompt-file> <stage-label> [1 = load the Context7 docs MCP] [timeout]
 # The MCP config is used for Architect/Builder only: QA and repairs stay
 # offline so a docs server can never make a verification run flaky.
 run_agent() {
-  local prompt_file="$1" label="$2" use_cfg="${3:-0}" rc
+  local prompt_file="$1" label="$2" use_cfg="${3:-0}" want="${4:-$BUILDER_TIMEOUT}" rc
   local side="/tmp/artgen_diag.stage" cfg_args=()
+  local left use
+  left="$(time_left)"
+  use="$want"
+  [ "$left" -lt "$use" ] && use="$left"
+  if [ "$use" -lt 60 ]; then
+    log "STAGE: $label SKIPPED — agent wall-clock budget exhausted (${left}s left)"
+    FAIL_CODE="ERR_TIMEOUT"
+    python3 "$REPO_ROOT/_shared/diag.py" set --code ERR_TIMEOUT --stage "$label" \
+      --model "$MODEL" --attempts 0 --detail "agent wall-clock budget exhausted" \
+      >>"$BUILD_LOG" 2>&1 || true
+    return 124
+  fi
   hr
-  log "STAGE: $label (model=$MODEL fallback=$FALLBACK_MODEL timeout=${STAGE_TIMEOUT}s, context7=$use_cfg)"
+  log "STAGE: $label (model=$MODEL fallback=$FALLBACK_MODEL timeout=${use}s, context7=$use_cfg)"
   [ "$use_cfg" = "1" ] && [ -s "$OC_CFG" ] && cfg_args=(--config "$OC_CFG")
   rm -f "$side"
   OPENCODE_BIN="$OPENCODE_BIN" bash "$REPO_ROOT/_shared/retry_agent.sh" \
     --stage "$label" --prompt "$prompt_file" --dir "$WORK_DIR" \
-    --timeout "$STAGE_TIMEOUT" --model "$MODEL" --fallback "$FALLBACK_MODEL" \
+    --timeout "$use" --model "$MODEL" --fallback "$FALLBACK_MODEL" \
     --log "$BUILD_LOG" --side "$side" "${cfg_args[@]}"
   rc=$?
   if [ -s "$side" ]; then
@@ -374,7 +402,7 @@ write_oc_cfg
 SPEC_OK=0
 for attempt in 1 2; do
   write_stage1_prompt
-  run_agent "$WORK_DIR/.prompt_stage1.txt" "architect (attempt $attempt)" 1
+  run_agent "$WORK_DIR/.prompt_stage1.txt" "architect (attempt $attempt)" 1 "$ARCHITECT_TIMEOUT"
   if [ -s "$WORK_DIR/SPEC.md" ] && [ "$(wc -c < "$WORK_DIR/SPEC.md")" -gt 200 ]; then
     SPEC_OK=1
     break
@@ -444,7 +472,7 @@ PYGEN
 }
 
 write_stage2_prompt
-run_agent "$WORK_DIR/.prompt_stage2.txt" "builder" 1
+run_agent "$WORK_DIR/.prompt_stage2.txt" "builder" 1 "$BUILDER_TIMEOUT"
 ensure_preview_contract
 log "preview contract: $(tr -d '\n' < "$WORK_DIR/artgen.run.json" 2>/dev/null | cut -c1-160)"
 
@@ -657,7 +685,7 @@ for attempt in 0 1 2; do
     # Self-improving loop: one generic, deduped lesson per repair shape.
     python3 "$REPO_ROOT/_shared/learn.py"       --qa-report "$WORK_DIR/qa_report.json"       --build-log "$BUILD_LOG"       --code "$FAIL_CODE" --stage "repair $attempt"       --out /tmp/artgen_lessons.md >>"$BUILD_LOG" 2>&1 || true
     write_repair_prompt "$failures"
-    run_agent "$WORK_DIR/.prompt_repair.txt" "repair $attempt"
+    run_agent "$WORK_DIR/.prompt_repair.txt" "repair $attempt" 0 "$REPAIR_TIMEOUT"
     ensure_preview_contract
   fi
 
@@ -714,6 +742,7 @@ tar \
   --exclude='*.log' \
   --exclude='.server.pid' \
   --exclude='.prompt_*' \
+  --exclude='STATUS' \
   -czf "$ARCHIVE" -C "$(dirname "$WORK_DIR")" "$(basename "$WORK_DIR")" 2>>"$BUILD_LOG" || true
 
 if [ -s "$ARCHIVE" ]; then

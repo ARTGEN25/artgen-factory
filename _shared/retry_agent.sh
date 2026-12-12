@@ -113,6 +113,57 @@ CODE="ERR_UNKNOWN"
 RC=1
 TRANSIENT_RE='\b(429|502|503)\b|resource[_ ]exhausted|rate[_ ]?limit|timed out|timeout|deadline exceeded|overloaded'
 
+# timeout(1) only signals its DIRECT child. `opencode run` spawns npm/node/
+# esbuild/pty children that inherit the output pipe, so the old
+# `timeout N opencode | tee` pipeline never returned after a hang and the whole
+# job died on the 30-minute GitHub cap (run 48960218826). Run the agent as its
+# own process group (bash job control) and kill the GROUP on timeout.
+run_bounded() {
+  local secs="$1"; shift
+  local flag="/tmp/retry_agent_timeout.$$"
+  local tail_pid="" killer_pid="" rc=0
+  rm -f "$flag"
+  : > "$OUT_FILE"
+
+  set -m
+  (
+    cd "$WORK_DIR" || exit 1
+    if [ -n "$CONFIG" ] && [ -s "$CONFIG" ]; then
+      export OPENCODE_CONFIG="$CONFIG"
+    fi
+    exec "$@"
+  ) >"$OUT_FILE" 2>&1 &
+  local pgid=$!
+  set +m
+
+  # Live log stream that never owns the agent's stdout: killing the agent can
+  # no longer leave `tee` blocked on an inherited pipe.
+  tail -n +1 -f "$OUT_FILE" 2>/dev/null | sed -u 's/^/[agent] /' >>"$LOG" &
+  tail_pid=$!
+
+  if [ -n "$secs" ] && [ "$secs" -gt 0 ] 2>/dev/null; then
+    (
+      sleep "$secs"
+      : > "$flag"
+      kill -TERM -"$pgid" 2>/dev/null || true
+      sleep 10
+      kill -KILL -"$pgid" 2>/dev/null || true
+    ) >/dev/null 2>&1 &
+    killer_pid=$!
+  fi
+
+  wait "$pgid"; rc=$?
+
+  [ -n "$killer_pid" ] && kill "$killer_pid" 2>/dev/null || true
+  sleep 1
+  [ -n "$tail_pid" ] && kill "$tail_pid" 2>/dev/null || true
+  [ -n "$tail_pid" ] && wait "$tail_pid" 2>/dev/null || true
+
+  if [ -f "$flag" ]; then rc=124; fi
+  rm -f "$flag"
+  return "$rc"
+}
+
 while [ "$ATTEMPTS" -lt "$MAX_ATTEMPTS" ]; do
   ATTEMPTS=$((ATTEMPTS + 1))
   idx=$((ATTEMPTS - 1))
@@ -121,28 +172,9 @@ while [ "$ATTEMPTS" -lt "$MAX_ATTEMPTS" ]; do
 
   log_line "[retry_agent] stage=$STAGE attempt=$ATTEMPTS/$MAX_ATTEMPTS model=$MODEL_USED"
 
-  RUN=( "$OPENCODE_BIN" run --auto --model "$MODEL_USED" "$PROMPT_TEXT" )
-  [ "${#EXTRA_ARGS[@]}" -gt 0 ] && RUN+=( "${EXTRA_ARGS[@]}" )
-
   : > "$OUT_FILE"
-  if [ -n "$TIMEOUT" ] && command -v timeout >/dev/null 2>&1; then
-    (
-      cd "$WORK_DIR" || exit 1
-      if [ -n "$CONFIG" ] && [ -s "$CONFIG" ]; then
-        export OPENCODE_CONFIG="$CONFIG"
-      fi
-      timeout "$TIMEOUT" "${RUN[@]}"
-    ) 2>&1 | tee -a "$LOG" > "$OUT_FILE"
-  else
-    (
-      cd "$WORK_DIR" || exit 1
-      if [ -n "$CONFIG" ] && [ -s "$CONFIG" ]; then
-        export OPENCODE_CONFIG="$CONFIG"
-      fi
-      "${RUN[@]}"
-    ) 2>&1 | tee -a "$LOG" > "$OUT_FILE"
-  fi
-  RC=${PIPESTATUS[0]}
+  run_bounded "$TIMEOUT" "$OPENCODE_BIN" run --auto --model "$MODEL_USED" "$PROMPT_TEXT" "${EXTRA_ARGS[@]}"
+  RC=$?
 
   if [ "$RC" -eq 0 ] && [ -s "$OUT_FILE" ]; then
     CODE="OK"
