@@ -31,6 +31,9 @@ FALLBACK_MODEL="${FALLBACK_MODEL:-opencode/deepseek-v4.1-flash-free},google/gemi
 # Per-stage wall-clock caps: one hung OpenCode call must never eat the job.
 # 360s architect + 720s builder + 3x360s repairs = 36 min worst case, inside the
 # 45-minute job timeout; AGENT_BUDGET stops the script before the job is killed.
+QA_INSTALL_TIMEOUT="${QA_INSTALL_TIMEOUT:-300}"
+QA_BUILD_TIMEOUT="${QA_BUILD_TIMEOUT:-420}"
+QA_PLAYWRIGHT_TIMEOUT="${QA_PLAYWRIGHT_TIMEOUT:-300}"
 ARCHITECT_TIMEOUT="${ARCHITECT_TIMEOUT:-360}"
 BUILDER_TIMEOUT="${BUILDER_TIMEOUT:-720}"
 REPAIR_TIMEOUT="${REPAIR_TIMEOUT:-360}"
@@ -523,14 +526,14 @@ install_and_build() {
   local rc=0
   hr
   if [ -f "$WORK_DIR/package.json" ]; then
-    log "npm install"
-    ( cd "$WORK_DIR" && npm install --no-audit --no-fund ) 2>&1 | tee -a "$BUILD_LOG"
+    log "npm install (cap ${QA_INSTALL_TIMEOUT}s)"
+    ( cd "$WORK_DIR" && timeout "$QA_INSTALL_TIMEOUT" npm install --no-audit --no-fund ) 2>&1 | tee -a "$BUILD_LOG"
     rc=${PIPESTATUS[0]}
     [ "$rc" -eq 0 ] || { log "npm install failed ($rc)"; return 1; }
 
     if node -e "const p=require('$WORK_DIR/package.json');process.exit(p.scripts&&p.scripts.build?0:1)" 2>/dev/null; then
-      log "npm run build"
-      ( cd "$WORK_DIR" && npm run build ) 2>&1 | tee -a "$BUILD_LOG"
+      log "npm run build (cap ${QA_BUILD_TIMEOUT}s)"
+      ( cd "$WORK_DIR" && timeout "$QA_BUILD_TIMEOUT" npm run build ) 2>&1 | tee -a "$BUILD_LOG"
       rc=${PIPESTATUS[0]}
       [ "$rc" -eq 0 ] || { log "npm run build failed ($rc)"; return 1; }
     else
@@ -538,14 +541,14 @@ install_and_build() {
     fi
 
     if [ -f "$WORK_DIR/tsconfig.json" ]; then
-      log "tsc --noEmit"
-      ( cd "$WORK_DIR" && npx --no-install tsc --noEmit ) 2>&1 | tee -a "$BUILD_LOG"
+      log "tsc --noEmit (cap 240s)"
+      ( cd "$WORK_DIR" && timeout 240 npx --no-install tsc --noEmit ) 2>&1 | tee -a "$BUILD_LOG"
       rc=${PIPESTATUS[0]}
       [ "$rc" -eq 0 ] || { log "tsc failed ($rc)"; return 1; }
     fi
   elif [ -f "$WORK_DIR/requirements.txt" ]; then
-    log "pip install -r requirements.txt"
-    ( cd "$WORK_DIR" && python3 -m pip install --quiet -r requirements.txt ) 2>&1 | tee -a "$BUILD_LOG"
+    log "pip install -r requirements.txt (cap ${QA_INSTALL_TIMEOUT}s)"
+    ( cd "$WORK_DIR" && timeout "$QA_INSTALL_TIMEOUT" python3 -m pip install --quiet -r requirements.txt ) 2>&1 | tee -a "$BUILD_LOG"
     rc=${PIPESTATUS[0]}
     [ "$rc" -eq 0 ] || { log "pip install failed ($rc)"; return 1; }
   fi
@@ -628,8 +631,9 @@ serve_and_verify() {
 
   hr
   log "Playwright QA: ${qa_args[*]}"
-  ( cd "$REPO_ROOT" && python3 "$qa_script" "${qa_args[@]}" ) 2>&1 | tee -a "$BUILD_LOG"
+  ( cd "$REPO_ROOT" && timeout "$QA_PLAYWRIGHT_TIMEOUT" python3 "$qa_script" "${qa_args[@]}" ) 2>&1 | tee -a "$BUILD_LOG"
   local qa_rc=${PIPESTATUS[0]}
+  # rc 124 means the wall clock killed Playwright, not a WebGL assertion.
   stop_server
   if [ "$qa_rc" -ne 0 ]; then
     log "Playwright QA FAILED ($qa_rc)"
