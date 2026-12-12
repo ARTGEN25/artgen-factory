@@ -47,9 +47,11 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
-    # 45 min: per-stage agent timeouts (architect 360s, builder 720s, repair
-    # 360s each) fit inside this with room for install, QA and uploads.
-    timeout-minutes: 45
+    # 60 min: per-stage agent caps (architect 360s, builder 720s, repair 360s)
+    # plus the bounded QA stage (install 300s, build 420s, tsc 240s,
+    # Playwright 300s) must ALL fit inside this, or the job dies mid-QA and the
+    # result is a timeout instead of a verdict.
+    timeout-minutes: 60
     concurrency:
       group: product-build-${{ inputs.project_name }}
       cancel-in-progress: false

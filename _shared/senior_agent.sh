@@ -29,15 +29,16 @@ MODEL="${MODEL:-opencode/deepseek-v4.1-flash-free}"
 # Free/secondary model used when the primary is rate-limited or times out.
 FALLBACK_MODEL="${FALLBACK_MODEL:-opencode/deepseek-v4.1-flash-free},google/gemini-3.5-flash-lite"
 # Per-stage wall-clock caps: one hung OpenCode call must never eat the job.
-# 360s architect + 720s builder + 3x360s repairs = 36 min worst case, inside the
-# 45-minute job timeout; AGENT_BUDGET stops the script before the job is killed.
+# 360s architect + 720s builder + 3x360s repairs = 36 min worst case, and
+# AGENT_BUDGET (40 min) stops the script before the 60-minute job cap. The
+# bounded QA stage (<=17 min worst case) fits in the remaining headroom.
 QA_INSTALL_TIMEOUT="${QA_INSTALL_TIMEOUT:-300}"
 QA_BUILD_TIMEOUT="${QA_BUILD_TIMEOUT:-420}"
 QA_PLAYWRIGHT_TIMEOUT="${QA_PLAYWRIGHT_TIMEOUT:-300}"
 ARCHITECT_TIMEOUT="${ARCHITECT_TIMEOUT:-360}"
 BUILDER_TIMEOUT="${BUILDER_TIMEOUT:-720}"
 REPAIR_TIMEOUT="${REPAIR_TIMEOUT:-360}"
-AGENT_BUDGET="${AGENT_BUDGET:-2280}"
+AGENT_BUDGET="${AGENT_BUDGET:-2400}"
 SCRIPT_START_EPOCH="$(date +%s)"
 FAIL_CODE="OK"
 
