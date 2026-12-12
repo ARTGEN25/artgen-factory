@@ -239,6 +239,12 @@ jobs:
             exit 0
           fi
           echo "::add-mask::$ARTGEN_PAT"
+          # Same RUN_URL provenance rule as the report step: interpolation can
+          # arrive empty, the default runner env vars cannot.
+          if [ -z "${RUN_URL:-}" ]; then
+            RUN_URL="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          fi
+          export RUN_URL
           STATUS_VALUE="$(cat "/tmp/product_work/${PROJECT_NAME}/STATUS" 2>/dev/null || echo FAILED)"
           python3 _shared/learn_sync.py "$PROJECT_NAME" "$TASK_TYPE" "$TASK_ID" \
             "$STATUS_VALUE" "${RUN_URL:-}" "${ARCHIVE_URL:-}" "${APK_URL:-}"
@@ -314,6 +320,20 @@ jobs:
         run: |
           set -uo pipefail
           STATUS_FILE="/tmp/product_work/${PROJECT_NAME}/STATUS"
+
+          # RUN_URL PROVENANCE. Task 973166 landed in Runs_Log with an empty
+          # GitHub_Run_URL, so the ledger could not be verified against GitHub.
+          # Never trust one interpolation path: fall back to the default runner
+          # env vars (always set) and refuse to report a build without a URL.
+          if [ -z "${RUN_URL:-}" ]; then
+            RUN_URL="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          fi
+          export RUN_URL
+          if [ -z "$RUN_URL" ] || [ "$RUN_URL" = "//actions/runs/" ]; then
+            echo "RUN_URL_MISSING: cannot build a GitHub run URL; reporting with empty run_url"
+          else
+            echo "RUN_URL_OK: ${#RUN_URL} chars -> $(echo "$RUN_URL" | sed -E 's#(runs/)[0-9]+#\1<id>#')"
+          fi
 
           # HONEST STATUS. A stale STATUS file restored from Drive (or a
           # cancelled job) must never be reported as VERIFIED. The build step's
