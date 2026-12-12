@@ -29,18 +29,25 @@ MODEL="${MODEL:-opencode/deepseek-v4.1-flash-free}"
 # Free/secondary model used when the primary is rate-limited or times out.
 FALLBACK_MODEL="${FALLBACK_MODEL:-opencode/deepseek-v4.1-flash-free},google/gemini-3.5-flash-lite"
 # Per-stage wall-clock caps: one hung OpenCode call must never eat the job.
-# 360s architect + 720s builder + 3x360s repairs = 36 min worst case, and
-# AGENT_BUDGET (40 min) stops the script before the 60-minute job cap. The
-# bounded QA stage (<=17 min worst case) fits in the remaining headroom.
+# A coding turn is bounded by PROGRESS, not by a stopwatch. Run 48982017722
+# killed three productive builder turns at exactly 720s (15 real file edits,
+# zero output because the model streams nothing until it flushes) and then
+# reported VERIFIED because QA passed on the half-applied tree. So:
+#   * BUILDER_TIMEOUT is a generous hard cap,
+#   * BUILDER_STALL kills an attempt only after N seconds with NO file change
+#     and no output growth (a real hang looks exactly like that),
+#   * AGENT_BUDGET keeps the whole agent phase inside the 90-minute job cap.
 QA_INSTALL_TIMEOUT="${QA_INSTALL_TIMEOUT:-300}"
 QA_BUILD_TIMEOUT="${QA_BUILD_TIMEOUT:-420}"
 QA_PLAYWRIGHT_TIMEOUT="${QA_PLAYWRIGHT_TIMEOUT:-300}"
 ARCHITECT_TIMEOUT="${ARCHITECT_TIMEOUT:-360}"
-BUILDER_TIMEOUT="${BUILDER_TIMEOUT:-720}"
-REPAIR_TIMEOUT="${REPAIR_TIMEOUT:-360}"
-AGENT_BUDGET="${AGENT_BUDGET:-2400}"
+BUILDER_TIMEOUT="${BUILDER_TIMEOUT:-1500}"
+BUILDER_STALL="${BUILDER_STALL:-480}"
+REPAIR_TIMEOUT="${REPAIR_TIMEOUT:-480}"
+AGENT_BUDGET="${AGENT_BUDGET:-3900}"
 SCRIPT_START_EPOCH="$(date +%s)"
 FAIL_CODE="OK"
+STAGE_FAILED=""
 
 if [ -z "$PROJECT_NAME" ] || [ -z "$PROMPT" ]; then
   echo "SENIOR_AGENT_ERROR: PROJECT_NAME and PROMPT are required" >&2
@@ -216,6 +223,21 @@ log "stale QA/STATUS cleared (qa_report.json, qa_desktop.png, qa_mobile.png, STA
 # Seconds left before the script must stop and report honestly.
 time_left() { echo $(( AGENT_BUDGET - ( $(date +%s) - SCRIPT_START_EPOCH ) )); }
 
+# Progress heartbeat: the user must never stare at "DISPATCHED" for 40 minutes
+# with no idea whether the build is alive. This writes the current stage into
+# the Task_Queue row (no Runs_Log row, no phone notification) and is strictly
+# best-effort: a brain hiccup can never fail a build.
+progress() {
+  local stage="$1" elapsed="${2:-0}" body
+  [ -n "${TASK_ID:-}" ] || return 0
+  [ -n "${APPS_SCRIPT_URL:-}" ] || return 0
+  [ "${elapsed:-0}" -gt 0 ] 2>/dev/null || elapsed=$(( $(date +%s) - SCRIPT_START_EPOCH ))
+  body="$(printf '{"event_type":"TASK_PROGRESS","task_id":"%s","stage":"%s","elapsed_sec":%s,"project_name":"%s","source":"senior_agent"}' \
+    "$TASK_ID" "$(printf '%s' "$stage" | tr -d '"' | tr -c 'A-Za-z0-9_:.=-' ' ' | cut -c1-60)" \
+    "$elapsed" "$(printf '%s' "$PROJECT_NAME" | tr -d '"')")"
+  timeout 25 bash "$REPO_ROOT/_shared/callback.sh" post "$body" >/dev/null 2>&1 || true
+}
+
 # run_agent <prompt-file> <stage-label> [1 = load the Context7 docs MCP] [timeout]
 # The MCP config is used for Architect/Builder only: QA and repairs stay
 # offline so a docs server can never make a verification run flaky.
@@ -235,12 +257,13 @@ run_agent() {
     return 124
   fi
   hr
-  log "STAGE: $label (model=$MODEL fallback=$FALLBACK_MODEL timeout=${use}s, context7=$use_cfg)"
+  log "STAGE: $label (model=$MODEL fallback=$FALLBACK_MODEL timeout=${use}s, stall=${BUILDER_STALL}s, context7=$use_cfg)"
+  progress "stage:$label" 0
   [ "$use_cfg" = "1" ] && [ -s "$OC_CFG" ] && cfg_args=(--config "$OC_CFG")
   rm -f "$side"
   OPENCODE_BIN="$OPENCODE_BIN" bash "$REPO_ROOT/_shared/retry_agent.sh" \
     --stage "$label" --prompt "$prompt_file" --dir "$WORK_DIR" \
-    --timeout "$use" --model "$MODEL" --fallback "$FALLBACK_MODEL" \
+    --timeout "$use" --stall-timeout "$BUILDER_STALL" --model "$MODEL" --fallback "$FALLBACK_MODEL" \
     --log "$BUILD_LOG" --side "$side" "${cfg_args[@]}"
   rc=$?
   if [ -s "$side" ]; then
@@ -252,6 +275,13 @@ run_agent() {
     log "stage '$label' exit=$rc (no diag side file)"
     [ "$rc" -ne 0 ] && FAIL_CODE="ERR_UNKNOWN"
   fi
+  # A stage that did not finish its turn is remembered forever: the final
+  # verdict must never say VERIFIED just because the leftover tree still
+  # builds. That is exactly the 48982017722 / 48975698007 false positive.
+  if [ "$rc" -ne 0 ]; then
+    STAGE_FAILED="${STAGE_FAILED} ${label}"
+  fi
+  progress "stage_end:$label:rc=$rc:code=${FAIL_CODE}" 0
   return "$rc"
 }
 
@@ -705,10 +735,27 @@ done
 
 # ------------------------------------------------------------------ outputs
 hr
+# Verdict ladder. QA passing on the leftover tree is NOT a verified build when
+# a stage was killed mid-turn: run 48982017722 lost three builder turns to
+# timeouts, yet the half-applied tree still served a canvas, so the old code
+# wrote VERIFIED and reset FAIL_CODE to OK. A partial build is now reported as
+# PARTIAL with the real failure code, and it stays a non-success in the ledger.
+VERDICT="FAILED"
 if [ "$VERIFIED" -eq 1 ]; then
-  echo "VERIFIED" > "$WORK_DIR/STATUS"
-else
-  echo "FAILED" > "$WORK_DIR/STATUS"
+  if [ -z "$STAGE_FAILED" ]; then
+    VERDICT="VERIFIED"
+  else
+    VERDICT="PARTIAL"
+    if [ "$FAIL_CODE" = "OK" ]; then FAIL_CODE="ERR_AGENT"; fi
+    log "PARTIAL: QA passed but stage(s) never finished:$STAGE_FAILED (code=$FAIL_CODE)"
+    python3 "$REPO_ROOT/_shared/diag.py" set --code "$FAIL_CODE" --stage "verify" \
+      --model "$MODEL" --attempts 0 \
+      --detail "QA passed on a tree whose stage(s) timed out:$STAGE_FAILED" >>"$BUILD_LOG" 2>&1 || true
+  fi
+fi
+
+echo "$VERDICT" > "$WORK_DIR/STATUS"
+if [ "$VERDICT" = "FAILED" ]; then
   # If the agent stages succeeded but verification never did, this is a QA
   # failure, not an agent failure: tag it so the ledger says which.
   if [ "$FAIL_CODE" = "OK" ]; then FAIL_CODE="ERR_QA"; fi
@@ -726,10 +773,12 @@ fi
 
 # Project memory is written only for a verified build and always before the
 # archive is packed, so the next incremental run can read it from Drive.
-if [ "$VERIFIED" -eq 1 ]; then
+if [ "$VERDICT" = "VERIFIED" ]; then
   FAIL_CODE="OK"
   python3 "$REPO_ROOT/_shared/diag.py" ok --stage "verify" --model "$MODEL" \
     --attempts 0 --detail "Playwright QA passed" >>"$BUILD_LOG" 2>&1 || true
+fi
+if [ "$VERDICT" != "FAILED" ]; then
   python3 "$REPO_ROOT/_shared/context_md.py" "$WORK_DIR" "$PROJECT_NAME" "$TASK_TYPE" "$PROMPT" "$INCREMENTAL_MODE" >>"$BUILD_LOG" 2>&1 \
     || log "WARN: CONTEXT.md writer failed"
   log "CONTEXT.md: $(wc -c < "$WORK_DIR/CONTEXT.md" 2>/dev/null || echo 0) bytes"
@@ -763,5 +812,5 @@ echo "PRODUCT_DIAG_CODE=$FAIL_CODE"
 echo "PRODUCT_DIR=$WORK_DIR"
 echo "PRODUCT_ARCHIVE=$ARCHIVE"
 
-[ "$VERIFIED" -eq 1 ] || exit 1
+[ "$VERDICT" = "FAILED" ] && exit 1
 exit 0

@@ -47,11 +47,10 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
-    # 60 min: per-stage agent caps (architect 360s, builder 720s, repair 360s)
-    # plus the bounded QA stage (install 300s, build 420s, tsc 240s,
-    # Playwright 300s) must ALL fit inside this, or the job dies mid-QA and the
-    # result is a timeout instead of a verdict.
-    timeout-minutes: 60
+    # 90 min: a productive builder turn is now bounded by PROGRESS (stall 8 min)
+    # with a 25-min hard cap, so the worst honest case is
+    # architect 6 + builder 25 + repairs 16 + QA 17 + uploads ~4 = 68 min.
+    timeout-minutes: 90
     concurrency:
       group: product-build-${{ inputs.project_name }}
       cancel-in-progress: false
@@ -146,6 +145,7 @@ jobs:
         env:
           PROJECT_NAME: ${{ inputs.project_name }}
           TASK_TYPE: ${{ inputs.task_type }}
+          TASK_ID: ${{ inputs.task_id }}
           PROMPT: ${{ inputs.prompt }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           MODEL: ${{ env.MODEL }}
@@ -345,6 +345,10 @@ jobs:
           P_STATUS="FAILED"
           if [ "$STEP_OK" -eq 1 ] && [ "$RAW_STATUS" = "VERIFIED" ]; then
             P_STATUS="VERIFIED"
+          elif [ "$STEP_OK" -eq 1 ] && [ "$RAW_STATUS" = "PARTIAL" ]; then
+            # QA passed, but at least one agent stage was killed mid-turn: real
+            # work landed, the turn never finished. Never call that VERIFIED.
+            P_STATUS="PARTIAL"
           fi
 
           # Failure code for the ledger. A cancelled/timed-out job is always
@@ -353,7 +357,9 @@ jobs:
           # _shared/diag.py (ERR_QA, ERR_RATE_LIMIT, ...) is used, with
           # ERR_AGENT as the last resort.
           FAIL_CODE=""
-          if [ "$P_STATUS" != "VERIFIED" ]; then
+          if [ "$P_STATUS" = "PARTIAL" ]; then
+            FAIL_CODE="ERR_TIMEOUT"
+          elif [ "$P_STATUS" != "VERIFIED" ]; then
             if [ "$JOB_STATUS" = "cancelled" ] || \
                [ "${SENIOR_OUTCOME:-}" = "cancelled" ] || \
                [ "${ANDROID_OUTCOME:-}" = "cancelled" ]; then
@@ -428,7 +434,9 @@ jobs:
               "task_id": task_id,
               "source": "product-build:%s" % project,
               "mode": "PRODUCT_BUILD",
-              "status": "success" if ok else "failure",
+              # PARTIAL keeps its own verdict: the brain stores it as PARTIAL
+              # (yellow) instead of pretending either success or total failure.
+              "status": {"VERIFIED": "success", "PARTIAL": "partial"}.get(status, "failure"),
               "summary": summary,
               "run_url": run_url,
               "project_name": project,

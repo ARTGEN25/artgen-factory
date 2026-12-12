@@ -40,6 +40,7 @@ FALLBACK="${FALLBACK_MODEL:-opencode/deepseek-v4.1-flash-free}"
 LOG=""
 CONFIG=""
 SIDE="/tmp/artgen_diag.stage"
+STALL="0"
 MAX_ATTEMPTS=3
 EXTRA_ARGS=()
 
@@ -55,6 +56,7 @@ while [ "$#" -gt 0 ]; do
     --config) CONFIG="${2:-}"; shift 2 ;;
     --side) SIDE="${2:-}"; shift 2 ;;
     --max-attempts) MAX_ATTEMPTS="${2:-3}"; shift 2 ;;
+    --stall-timeout) STALL="${2:-0}"; shift 2 ;;
     --) shift; EXTRA_ARGS=("$@"); break ;;
     *) echo "retry_agent: unknown argument '$1'" >&2; exit 2 ;;
   esac
@@ -121,9 +123,13 @@ TRANSIENT_RE='\b(429|502|503)\b|resource[_ ]exhausted|rate[_ ]?limit|timed out|t
 run_bounded() {
   local secs="$1"; shift
   local flag="/tmp/retry_agent_timeout.$$"
+  local marker="/tmp/retry_agent_marker.$$"
+  local progress="/tmp/retry_agent_progress.$$"
   local tail_pid="" killer_pid="" rc=0
   rm -f "$flag"
   : > "$OUT_FILE"
+  : > "$marker"
+  date +%s > "$progress"
 
   set -m
   (
@@ -141,13 +147,50 @@ run_bounded() {
   tail -n +1 -f "$OUT_FILE" 2>/dev/null | sed -u 's/^/[agent] /' >>"$LOG" &
   tail_pid=$!
 
-  if [ -n "$secs" ] && [ "$secs" -gt 0 ] 2>/dev/null; then
+  # Wall clock is the WRONG stop signal for a coding agent. Run 48982017722
+  # killed three productive builder turns at exactly 720s: the tree gained
+  # 15 real file edits, yet every attempt was reported ERR_TIMEOUT. What
+  # matters is PROGRESS, so the watcher below kills the group only when
+  #   * no file in the work tree changed for STALL seconds, or
+  #   * the hard cap is reached.
+  # A silent 12-minute think with no writes is still treated as a hang; a
+  # 20-minute turn that keeps editing is allowed to finish.
+  if true; then
     (
-      sleep "$secs"
-      : > "$flag"
-      kill -TERM -"$pgid" 2>/dev/null || true
-      sleep 10
-      kill -KILL -"$pgid" 2>/dev/null || true
+      local start_ts now last seen idle
+      start_ts="$(date +%s)"
+      while kill -0 "$pgid" 2>/dev/null; do
+        sleep 10
+        now="$(date +%s)"
+        # 1) streamed output growth counts as progress
+        if [ -s "$OUT_FILE" ] && [ "$OUT_FILE" -nt "$marker" ]; then
+          date +%s > "$progress"
+          : > "$marker"
+        fi
+        # 2) any tracked file newer than the marker counts as progress
+        if find "$WORK_DIR" \
+              \( -name node_modules -o -name .git -o -name dist -o -name .venv -o -name build \) -prune \
+              -o -type f -newer "$marker" -print -quit 2>/dev/null | grep -q .; then
+          date +%s > "$progress"
+          : > "$marker"
+        fi
+        last="$(cat "$progress" 2>/dev/null || echo "$now")"
+        idle=$((now - last))
+        if [ "${STALL:-0}" -gt 0 ] 2>/dev/null && [ "$idle" -ge "$STALL" ]; then
+          echo "stall:${idle}s" > "$flag"
+          break
+        fi
+        if [ "${secs:-0}" -gt 0 ] 2>/dev/null && [ $((now - start_ts)) -ge "$secs" ]; then
+          echo "timeout:${secs}s" > "$flag"
+          break
+        fi
+      done
+      if [ -s "$flag" ]; then
+        echo "[retry_agent] killing process group $(cat "$flag")" >&2
+        kill -TERM -"$pgid" 2>/dev/null || true
+        sleep 10
+        kill -KILL -"$pgid" 2>/dev/null || true
+      fi
     ) >/dev/null 2>&1 &
     killer_pid=$!
   fi
@@ -159,8 +202,11 @@ run_bounded() {
   [ -n "$tail_pid" ] && kill "$tail_pid" 2>/dev/null || true
   [ -n "$tail_pid" ] && wait "$tail_pid" 2>/dev/null || true
 
-  if [ -f "$flag" ]; then rc=124; fi
-  rm -f "$flag"
+  if [ -s "$flag" ]; then
+    rc=124
+    KILL_REASON="$(cat "$flag" 2>/dev/null || echo timeout)"
+  fi
+  rm -f "$flag" "$marker" "$progress"
   return "$rc"
 }
 
@@ -173,8 +219,13 @@ while [ "$ATTEMPTS" -lt "$MAX_ATTEMPTS" ]; do
   log_line "[retry_agent] stage=$STAGE attempt=$ATTEMPTS/$MAX_ATTEMPTS model=$MODEL_USED"
 
   : > "$OUT_FILE"
+  KILL_REASON=""
   run_bounded "$TIMEOUT" "$OPENCODE_BIN" run --auto --model "$MODEL_USED" "$PROMPT_TEXT" "${EXTRA_ARGS[@]}"
   RC=$?
+
+  if [ "$RC" -eq 124 ] && [ -n "${KILL_REASON:-}" ]; then
+    log_line "[retry_agent] stage=$STAGE attempt=$ATTEMPTS killed by $KILL_REASON"
+  fi
 
   if [ "$RC" -eq 0 ] && [ -s "$OUT_FILE" ]; then
     CODE="OK"
@@ -223,6 +274,7 @@ spec = importlib.util.spec_from_file_location("diag", os.environ["DIAG_PY"])
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 print(mod.sanitize(sys.stdin.read()))' 2>/dev/null || true)"
+[ -n "${KILL_REASON:-}" ] && DETAIL="killed=$KILL_REASON | $DETAIL"
 python3 "$DIAG_PY" set --code "$CODE" --stage "$STAGE" \
   --model "$MODEL_USED" --attempts "$ATTEMPTS" --detail "$DETAIL" >>"$LOG" 2>&1 || true
 
