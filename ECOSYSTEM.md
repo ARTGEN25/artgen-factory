@@ -25,6 +25,19 @@ product, no `apps/<product>/` folders, no QA screenshots, no session notes.
 Product work happens on the runner in `/tmp/product_work/<project>` and lands
 in Drive plus `ARTGEN25/<project>`.
 
+## Second hard rule — bridge & Drive system files are untouchable
+
+`workspace-bridge`, Apps Script projects, Spreadsheets (hub + ledger), Drive
+system folders (`ARTGEN_OS`, `00_LEDGER`, `01_PLANS_DOCS`, `02_AGENT_WORK`,
+`03_LOGS_ARCHIVE`), `artgen-gateway` and `runner.yml` are **never** deleted,
+trashed or wiped by automation.
+
+Automated cleanup is limited to `/tmp` on the 16GB VM and ephemeral project temp
+files. Any Drive or bridge file deletion is a **manual, explicit user action**.
+Cleanup code must call a hard guard (`v2AssertSafeToTrash_`) before every trash
+and must never sweep a system folder. Losing the bridge means losing intake,
+dispatch and every callback — treat it like production infrastructure.
+
 ## Read gate (agents start here, and only here)
 
 Before touching a task, read exactly:

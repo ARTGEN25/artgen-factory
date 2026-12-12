@@ -54,3 +54,23 @@ After a QA repair loop fixes a bug, append **one generic line** to
 No project names, no paths, no secrets. `product-build.yml` does this
 automatically from `_shared/learn.py`; do it by hand only when the pipeline
 could not classify the failure.
+
+## IRONCLAD — bridge & Drive system files are never deleted by automation
+
+Bridge files (`workspace-bridge`, Apps Script `.gs`/`.js` projects, Spreadsheets,
+Drive system folders, `artgen-gateway`, `runner.yml`) are **never** deleted,
+trashed or wiped by any automated cleanup, script, reset or "clean slate".
+
+Automated cleanup is strictly restricted to:
+
+1. `/tmp` on the 16GB VM runner (ephemeral build scratch).
+2. Ephemeral project temp files inside a disposable checkout.
+3. Plain project output artifacts under `04_DATA_OUTPUTS/` — never a document,
+   spreadsheet, or Apps Script project.
+
+Any Drive or bridge file removal requires **explicit manual user action**. A
+cleanup helper must hard-block (throw) on the script id,
+`application/vnd.google-apps.script`, `application/vnd.google-apps.spreadsheet`,
+and every configured folder/sheet/doc id — see `v2AssertSafeToTrash_` in
+`workspace-bridge/src/SessionV2.js`. Never blind-wipe `01_PLANS_DOCS`,
+`02_AGENT_WORK` or `03_LOGS_ARCHIVE`.
