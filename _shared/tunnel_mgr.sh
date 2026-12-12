@@ -41,14 +41,31 @@ log_paths() {
 }
 
 ensure_bin() {
-  [ -x "$BIN" ] && return 0
+  [ -x "$BIN" ] && "$BIN" --version >/dev/null 2>&1 && return 0
   mkdir -p "$BIN_DIR" || return 1
   local tmp="${BIN}.part.$$"
+  # GitHub's `latest/download` can answer with an HTML error page that curl
+  # happily saves; that produced an executable-looking file that died in
+  # milliseconds and left every preview without a URL. Prove the binary runs
+  # before trusting it.
   curl -fsSL --max-time 180 -o "$tmp" \
     "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64" \
     2>/dev/null || { rm -f "$tmp"; return 1; }
   chmod +x "$tmp" || { rm -f "$tmp"; return 1; }
+  if ! "$tmp" --version >/dev/null 2>&1; then
+    rm -f "$tmp"
+    return 1
+  fi
   mv "$tmp" "$BIN" || { rm -f "$tmp"; return 1; }
+}
+
+# Print the tail of the tunnel log with any URL masked. A failed attempt has no
+# URL yet, so this is the only way to see WHY cloudflared refused to start.
+diag_tail() {
+  [ -f "$LOG" ] || return 0
+  echo "TUNNEL_DIAG (masked):" >&2
+  sed -E 's#https://[^ ]*\.trycloudflare\.com#<url>#g' "$LOG" 2>/dev/null \
+    | tail -n 12 | sed 's/^/  /' >&2
 }
 
 kill_saved() {
@@ -75,15 +92,21 @@ start_tunnel() {
 
   local url="" pid="" attempt i ok=0
 
-  # Quick-tunnel provisioning is rate limited (HTTP 429) on shared egress IPs;
-  # it is usually transient, so retry a few times before giving up.
+  # Quick-tunnel provisioning is rate limited (HTTP 429) on shared egress IPs,
+  # and some runners cannot negotiate QUIC. Later attempts fall back to HTTP/2
+  # over IPv4, which is the combo that works on GitHub-hosted runners.
   for attempt in 1 2 3 4; do
     kill_saved
     rm -f "$URL_FILE"
 
+    local proto_args=()
+    if [ "$attempt" -ge 3 ]; then
+      proto_args=(--protocol http2 --edge-ip-version 4)
+    fi
+
     : > "$LOG"
-    nohup "$BIN" tunnel --no-autoupdate --url "http://127.0.0.1:${PORT}" \
-      >>"$LOG" 2>&1 &
+    nohup "$BIN" tunnel --no-autoupdate "${proto_args[@]}" \
+      --url "http://127.0.0.1:${PORT}" >>"$LOG" 2>&1 &
     pid=$!
     echo "$pid" > "$PID_FILE"
 
@@ -103,6 +126,7 @@ start_tunnel() {
     fi
 
     echo "TUNNEL_RETRY: ${NAME} attempt ${attempt} failed" >&2
+    diag_tail
     kill_saved
     sleep 10
   done
