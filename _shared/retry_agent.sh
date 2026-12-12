@@ -142,6 +142,9 @@ run_bounded() {
   local pgid=$!
   set +m
 
+  local log_lines_before
+  log_lines_before="$(wc -l < "$LOG" 2>/dev/null || echo 0)"
+
   # Live log stream that never owns the agent's stdout: killing the agent can
   # no longer leave `tee` blocked on an inherited pipe.
   tail -n +1 -f "$OUT_FILE" 2>/dev/null | sed -u 's/^/[agent] /' >>"$LOG" &
@@ -206,6 +209,18 @@ run_bounded() {
     rc=124
     KILL_REASON="$(cat "$flag" 2>/dev/null || echo timeout)"
   fi
+
+  # Observability: a Node process block-buffers stdout when it is not a TTY, so
+  # `opencode run` can produce a full transcript that the live `tail` never
+  # sees. That is how three 12-minute builder turns looked like total silence.
+  # If nothing was streamed, dump what was captured so the log explains itself.
+  local log_lines_after
+  log_lines_after="$(wc -l < "$LOG" 2>/dev/null || echo 0)"
+  if [ "$log_lines_after" -le "$log_lines_before" ] && [ -s "$OUT_FILE" ]; then
+    printf '%s\n' "[retry_agent] agent streamed nothing live; dumping buffered output (first 400 lines):" >>"$LOG"
+    sed -n '1,400p' "$OUT_FILE" | sed 's/^/[agent] /' >>"$LOG"
+  fi
+
   rm -f "$flag" "$marker" "$progress"
   return "$rc"
 }
