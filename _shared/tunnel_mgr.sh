@@ -17,6 +17,9 @@ set -uo pipefail
 BIN_DIR="/tmp/bin"
 BIN="${BIN_DIR}/cloudflared"
 CF_URL_RE='https://[a-zA-Z0-9.-]+\.trycloudflare\.com'
+# Quick tunnels are rate limited per egress IP; 300s lets a 429 window cool down
+# without letting a preview job hang forever.
+TUNNEL_DEADLINE_SEC="${TUNNEL_DEADLINE_SEC:-300}"
 
 ACTION="${1:-}"
 NAME="${2:-}"
@@ -92,15 +95,20 @@ start_tunnel() {
 
   local url="" pid="" attempt i ok=0
 
-  # Quick-tunnel provisioning is rate limited (HTTP 429) on shared egress IPs,
-  # and some runners cannot negotiate QUIC. Later attempts fall back to HTTP/2
-  # over IPv4, which is the combo that works on GitHub-hosted runners.
-  for attempt in 1 2 3 4; do
+  # Quick-tunnel provisioning is rate limited (HTTP 429) on shared egress IPs:
+  # the smoke run failed 4/4 with "429 Tunnelstore request failed" because the
+  # old loop hammered the same endpoint every 10s, which keeps the limit warm.
+  # Back off hard on 429 (30/60/90/120s), fall back to HTTP/2 + IPv4 after the
+  # first failure, and stop at a deadline instead of an attempt count.
+  local deadline=$(( $(date +%s) + TUNNEL_DEADLINE_SEC ))
+  local attempt=0 failed_sleep=0
+  while :; do
+    attempt=$((attempt + 1))
     kill_saved
     rm -f "$URL_FILE"
 
     local proto_args=()
-    if [ "$attempt" -ge 3 ]; then
+    if [ "$attempt" -ge 2 ]; then
       proto_args=(--protocol http2 --edge-ip-version 4)
     fi
 
@@ -128,7 +136,27 @@ start_tunnel() {
     echo "TUNNEL_RETRY: ${NAME} attempt ${attempt} failed" >&2
     diag_tail
     kill_saved
-    sleep 10
+
+    if grep -qE '429|[Tt]unnelstore request failed|rate.?limit' "$LOG" 2>/dev/null; then
+      failed_sleep=1
+      echo "TUNNEL_RATE_LIMITED: ${NAME} attempt ${attempt} (backing off)" >&2
+    fi
+
+    if [ "$failed_sleep" = "1" ]; then
+      case "$attempt" in
+        1) pause=30 ;;
+        2) pause=60 ;;
+        3) pause=90 ;;
+        *) pause=120 ;;
+      esac
+    else
+      pause=10
+    fi
+    if [ $(( $(date +%s) + pause )) -ge "$deadline" ]; then
+      echo "TUNNEL_ERROR: ${NAME} deadline reached after ${attempt} attempt(s)" >&2
+      break
+    fi
+    sleep "$pause"
   done
 
   if [ "$ok" -ne 1 ] || [ -z "$url" ]; then
