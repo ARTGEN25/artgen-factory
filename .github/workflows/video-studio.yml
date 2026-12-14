@@ -641,6 +641,10 @@ jobs:
           payload = {
               "event_type": "TASK_RESULT",
               "task_id": os.environ.get("TASK_ID", ""),
+              # same run_id contract as browser-live/preview-app
+              "run_id": os.environ.get("RUN_ID", ""),
+              "mode": "VIDEO_STUDIO",
+              "source": "video-studio",
               "status": os.environ.get("STATUS", "FAILED"),
               "summary": summary[:900],
               "run_url": "https://github.com/%s/actions/runs/%s" % (

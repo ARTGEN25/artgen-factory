@@ -135,6 +135,9 @@ jobs:
           set -uo pipefail
           bash _shared/preview_boot.sh "$PROJECT_DIR" "$PREVIEW_PORT"
           echo "PREVIEW_UP mode=$(python3 -c "import json;print(json.load(open('/tmp/preview_meta.json'))['mode'])")"
+          # Proof, not assumption: the cleanup verdict is built from these flags,
+          # so a preview that never booted can no longer report success.
+          echo "PREVIEW_BOOT_OK=1" >> "$GITHUB_ENV"
 
       - name: Tunnels
         run: |
@@ -167,6 +170,7 @@ jobs:
           )"
 
           bash _shared/callback.sh post "$SESSION_JSON"
+          echo "SESSION_ANNOUNCED=1" >> "$GITHUB_ENV"
           echo "SESSION_ANNOUNCED mode=PREVIEW_APP"
 
       - name: Keepalive
@@ -179,6 +183,7 @@ jobs:
           while [ ! -f /tmp/artgen_stop_requested ]; do
             sleep 5
             if [ -f /tmp/preview_app.log ] && ! kill -0 "$(cat /tmp/preview_app.pid 2>/dev/null)" 2>/dev/null; then
+              echo "PREVIEW_PROCESS_DIED=1" >> "$GITHUB_ENV"
               echo "PREVIEW_PROCESS_DIED"
               echo "--- preview_app.log (tail 20) ---"
               tail -20 /tmp/preview_app.log || true
@@ -190,6 +195,8 @@ jobs:
 
       - name: Session cleanup
         if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
         run: |
           set -uo pipefail
           bash _shared/tunnel_mgr.sh stop preview || true
@@ -215,15 +222,37 @@ jobs:
           bash _shared/callback.sh post "$SESSION_JSON" || true
 
           if [ -n "${TASK_ID:-}" ]; then
-            RESULT_JSON="$(python3 - <<'PY'
+            # Honest verdict: success needs a booted app, a real announced URL
+            # and a process that never died. Anything else is a failure with a
+            # code, so the brain can never mark a broken preview DONE.
+            STATUS="success"
+            REASON=""
+            [ "${PREVIEW_BOOT_OK:-}" = "1" ] || { STATUS="FAILED"; REASON="${REASON}boot_failed,"; }
+            [ "${SESSION_ANNOUNCED:-}" = "1" ] || { STATUS="FAILED"; REASON="${REASON}session_not_announced,"; }
+            if [ "${PREVIEW_PROCESS_DIED:-}" = "1" ]; then
+              STATUS="FAILED"
+              REASON="${REASON}preview_process_died,"
+            fi
+            REASON="${REASON%,}"
+            [ -n "$REASON" ] || REASON="ok"
+
+            RESULT_JSON="$(STATUS="$STATUS" REASON="$REASON" python3 - <<'PY'
           import json, os
+          status = os.environ.get("STATUS", "FAILED")
+          reason = os.environ.get("REASON", "")
+          project = os.environ.get("PROJECT_NAME", "")
+          summary = "PREVIEW_APP %s closed (%s)" % (project, reason)
+          if status != "success":
+              summary += " [CODE=ERR_PREVIEW]"
           print(json.dumps({
               "event_type": "TASK_RESULT",
               "task_id": os.environ.get("TASK_ID", ""),
               "source": "preview-app",
               "mode": "PREVIEW_APP",
-              "status": "success",
-              "summary": "PREVIEW_APP %s closed" % os.environ.get("PROJECT_NAME", ""),
+              "run_id": os.environ.get("RUN_ID", ""),
+              "project_name": project,
+              "status": status,
+              "summary": summary,
               "run_url": "%s/%s/actions/runs/%s" % (
                   os.environ.get("GITHUB_SERVER_URL", ""),
                   os.environ.get("GITHUB_REPOSITORY", ""),
@@ -231,6 +260,7 @@ jobs:
           }))
           PY
             )"
+            echo "TASK_RESULT status=$STATUS reason=$REASON"
             bash _shared/callback.sh post "$RESULT_JSON" || true
           fi
           echo "CLEANUP_DONE"

@@ -1,0 +1,96 @@
+name: factory-guard
+
+# Cheap, offline guard for the engine itself. It exists because the expensive
+# proof is a 40-minute runner job: a typo in _shared/*.sh or a silent edit to
+# runner.yml used to be discovered only when a real build failed.
+#
+# Three promises, all checked here on every push:
+#   1. runner.yml is byte-identical to the pinned engine (nobody "fixes" the
+#      dispatcher in passing without saying so in this file too).
+#   2. every shell script parses (`bash -n`) and every Python helper compiles.
+#   3. main and v2-dev are the same tree, so the branch a workflow is dispatched
+#      from cannot silently serve an older engine.
+on:
+  push:
+    branches: [main, v2-dev]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # sha of the reviewed runner.yml blob (git hash-object)
+  RUNNER_PIN: 592791c112a7515e45c769359afc1fe429153c51
+
+jobs:
+  shell-and-python:
+    name: syntax
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: runner.yml is untouched
+        run: |
+          set -euo pipefail
+          GOT="$(git hash-object .github/workflows/runner.yml)"
+          echo "runner.yml blob: $GOT"
+          if [ "$GOT" != "$RUNNER_PIN" ]; then
+            echo "::error::runner.yml changed (expected $RUNNER_PIN)."
+            echo "If the change is intentional, update RUNNER_PIN in .github/workflows/factory-guard.yml in the same commit."
+            git diff --stat HEAD -- .github/workflows/runner.yml || true
+            exit 1
+          fi
+
+      - name: bash -n on every shell script
+        run: |
+          set -uo pipefail
+          rc=0
+          while IFS= read -r f; do
+            if bash -n "$f"; then
+              echo "ok   $f"
+            else
+              echo "::error file=$f::bash syntax error"
+              rc=1
+            fi
+          done < <(git ls-files '*.sh')
+          exit "$rc"
+
+      - name: py_compile every helper
+        run: |
+          set -uo pipefail
+          python3 --version
+          rc=0
+          while IFS= read -r f; do
+            if python3 -m py_compile "$f"; then
+              echo "ok   $f"
+            else
+              echo "::error file=$f::python syntax error"
+              rc=1
+            fi
+          done < <(git ls-files '*.py')
+          exit "$rc"
+
+  branch-parity:
+    name: main == v2-dev
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: main and v2-dev hold the same tree
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main' \
+                                 '+refs/heads/v2-dev:refs/remotes/origin/v2-dev'
+          MAIN="$(git rev-parse origin/main)"
+          DEV="$(git rev-parse origin/v2-dev)"
+          echo "main   $MAIN"
+          echo "v2-dev $DEV"
+          if [ "$MAIN" != "$DEV" ]; then
+            echo "::error::main and v2-dev differ — push the same commit to both."
+            git diff --stat origin/main origin/v2-dev || true
+            exit 1
+          fi
+          echo "PARITY_OK"

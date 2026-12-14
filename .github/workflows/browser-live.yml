@@ -392,6 +392,11 @@ jobs:
           print(json.dumps({
               "event_type": "TASK_RESULT",
               "task_id": os.environ.get("TASK_ID", ""),
+              # run_id lets the brain tie the verdict to the exact run, exactly
+              # like PREVIEW_APP/product-build, so a stale run cannot close a row.
+              "run_id": os.environ.get("RUN_ID", ""),
+              "mode": "BROWSER_LIVE",
+              "source": "browser-live",
               "status": os.environ.get("STATUS", "OK"),
               "summary": summary,
               "run_url": "https://github.com/%s/actions/runs/%s" % (

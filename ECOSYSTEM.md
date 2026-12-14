@@ -12,7 +12,7 @@ is upgraded — never because a product is being built.
 | `AGENTS.md` | the short rule sheet every agent obeys |
 | `.opencode/skills/` | fixed domain playbooks (`frontend-3d-design`, `fullstack-backend`, `bots-automation`, `android-builder`, `qa-verifier`, `video-studio`, `browser-agent`) |
 | `_shared/` | execution helpers: agent stages, Drive/brain callback, QA, visuals, android, diag |
-| `.github/workflows/` | the pipelines: `runner`, `product-build`, `preview-app`, `video-studio`, `browser-live`, `dev-bridge`, `gpu-smoke`, `_shared-smoke` |
+| `.github/workflows/` | the pipelines: `runner`, `product-build`, `preview-app`, `video-studio`, `browser-live`, `dev-bridge`, `gpu-smoke`, `_shared-smoke`, plus the guards `factory-guard` and `pipeline-smoke` |
 | `docs/` | engine documentation (`INDEX.md`, product-build playbook, resilience) |
 | `STATE.md` | what is true about the engine right now |
 
@@ -57,16 +57,25 @@ mixing barrier — respect it even when a shortcut looks convenient.
 
 ## Workflow map
 
-| Workflow | Trigger | Produces |
+Nothing dispatches itself: the brain owns every dispatch. A human writes in
+Gemini chat, on a Google Calendar event, in Google Tasks, or from Cloud Shell;
+the brain's `calendarWatchdog` (every 5 minutes) ingests Calendar + Tasks, the
+Vercel gateway (`artgen-gateway`) authenticates and allow-lists the action, and
+the brain's `processQueueBatch_` triggers GitHub. Results come back only through
+`_shared/callback.sh` → `TASK_RESULT`.
+
+| Workflow | Dispatched by | Produces |
 |---|---|---|
-| `runner.yml` | `workflow_dispatch` (`cmd`) | arbitrary heavy command on the 16 GB runner |
-| `product-build.yml` | `[BUILD]` / `build16` | `web_builds/<p>.tar.gz`, QA trio, APK, project repo, ledger rows |
-| `preview-app.yml` | `[PREVIEW]` / `preview16` | live preview URL via Cloudflare tunnel, session lifecycle |
-| `video-studio.yml` | `[VIDEO]` / `video16` | narrated MP4 in `video_renders/` |
-| `browser-live.yml` | `[BROWSER]` | Chrome + noVNC live session with PIN |
-| `dev-bridge.yml` | dispatch | tunnel from a dev shell to the phone |
-| `gpu-smoke.yml` | dispatch | GPU route sanity check |
-| `_shared-smoke.yml` | push | helper syntax/self-test guard |
+| `runner.yml` | brain (`CMD`/`AGENT`) or `gh workflow run` | arbitrary heavy command on the 16 GB runner |
+| `product-build.yml` | brain `[BUILD]` | `web_builds/<p>.tar.gz`, QA trio, APK, project repo, ledger rows |
+| `preview-app.yml` | brain `[PREVIEW]` (waits for that project's build) | live preview URL via Cloudflare tunnel, honest session verdict |
+| `video-studio.yml` | brain `[VIDEO]` | narrated MP4 in `video_renders/` |
+| `browser-live.yml` | brain `[BROWSER]` (one live session at a time) | Chrome + noVNC live session with PIN |
+| `dev-bridge.yml` | brain `DEV_BRIDGE` | tunnel from a dev shell to the phone |
+| `gpu-smoke.yml` | manual dispatch | GPU route sanity check |
+| `_shared-smoke.yml` | manual dispatch | helper self-test (disk, tunnel, direct upload, callback) |
+| `factory-guard.yml` | every push / PR | `runner.yml` blob pin, `bash -n`, `py_compile`, `main == v2-dev` |
+| `pipeline-smoke.yml` | manual dispatch | end-to-end dispatch → callback probe |
 
 ## Build internals
 
@@ -75,8 +84,14 @@ ARCHITECT  → SPEC.md
 BUILDER    → source tree
 QA         → build + serve + Playwright (desktop & mobile)
            → fail: repair prompt (max 2) → re-verify
-           → STATUS = VERIFIED | FAILED
+           → STATUS = VERIFIED | PARTIAL | FAILED
 ```
+
+`VERIFIED`/`PARTIAL`/`FAILED` is reported as-is; nothing upgrades a report on the
+way out. A preview session reports success only when the app booted, the URL was
+announced, and the process stayed alive — otherwise `FAILED [CODE=ERR_PREVIEW]`.
+A `VERIFIED` build unblocks that project's waiting `[PREVIEW]` automatically; a
+failed build cancels it with the reason on the Calendar event.
 
 Project memory is written by `_shared/context_md.py` **before** packing, so the
 next incremental run can upgrade instead of regenerate. The archive in Drive is
@@ -107,4 +122,6 @@ the hand-off; `artgen.run.json` is the boot contract.
 - Pin the Apps Script deployment id; deploy to it, never create a new one per
   change.
 - Actions stay on Node 24: `actions/checkout@v7`, `actions/setup-python@v7`.
+- `factory-guard.yml` pins the `runner.yml` blob SHA and fails on shell/Python
+  syntax errors or when `main` and `v2-dev` drift apart.
 - `runner.yml` is load-bearing: never edit it from a product build.
