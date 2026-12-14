@@ -43,6 +43,8 @@ env:
   PLAYWRIGHT_VERSION: '1.49.1'
   MODEL: 'opencode/deepseek-v4.1-flash-free'
   PORT: '3000'
+  # Reported in TASK_RESULT so a verdict is tied to one run.
+  RUN_ID: ${{ github.run_id }}
 
 jobs:
   build:
@@ -432,6 +434,9 @@ jobs:
           payload = {
               "event_type": "TASK_RESULT",
               "task_id": task_id,
+              # run_id: the brain can tie the verdict (and the preview it
+              # unblocks) to this exact run, not just to the project name.
+              "run_id": os.environ.get("RUN_ID", ""),
               "source": "product-build:%s" % project,
               "mode": "PRODUCT_BUILD",
               # PARTIAL keeps its own verdict: the brain stores it as PARTIAL
@@ -441,7 +446,7 @@ jobs:
               "run_url": run_url,
               "project_name": project,
               "task_type": task_type,
-              "repo": repo_url,
+              "repo_url": repo_url,
           }
           if link:
               payload["drive_link"] = link
