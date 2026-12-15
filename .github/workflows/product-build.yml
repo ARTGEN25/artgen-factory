@@ -315,6 +315,7 @@ jobs:
           PROJECT_NAME: ${{ inputs.project_name }}
           TASK_TYPE: ${{ inputs.task_type }}
           TASK_ID: ${{ inputs.task_id }}
+          RUN_ID: ${{ github.run_id }}
           JOB_STATUS: ${{ job.status }}
           SENIOR_OUTCOME: ${{ steps.senior_agent.outcome }}
           ANDROID_OUTCOME: ${{ steps.android_build.outcome }}
@@ -395,7 +396,7 @@ jobs:
           bash _shared/callback.sh post "$(cat /tmp/register_project.json)" 2>&1 || echo "WARN: REGISTER_PROJECT failed"
 
           python3 - "$TASK_ID" "$PROJECT_NAME" "$P_STATUS" "${ARCHIVE_URL:-}" "$RUN_URL" "${APK_URL:-}" "$TASK_TYPE" "${PROJECT_REPO_URL:-}" "${QA_REPORT_URL:-}" "${FAIL_CODE:-}" > /tmp/task_result.json <<'PY'
-          import json, sys
+          import json, os, sys
           task_id, project, status, archive_url, run_url, apk_url, task_type, repo_url, qa_url, fail_code = sys.argv[1:11]
           ok = status == "VERIFIED"
           if task_type in ("android_apk", "web_to_apk"):
