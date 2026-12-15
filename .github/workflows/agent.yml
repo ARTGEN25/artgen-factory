@@ -1,0 +1,206 @@
+name: Factory Agent
+
+# AGENT-mode runner, split out of runner.yml on 2026-12-15.
+#
+# Why this file exists
+# --------------------
+# CMD and AGENT used to share ONE job in runner.yml with `timeout-minutes: 10`.
+# CMD finishes in seconds; AGENT needs tens of minutes. The shared cap was a
+# CMD-era default that AGENT silently inherited, and it cost real work:
+# task 465515 / run 49449909827 was killed at 10m08s while Playwright was
+# mid-click, the commit step then printed "No working-tree changes", and the
+# brain only ever saw status=cancelled. Ten minutes of work, zero salvage.
+#
+# runner.yml is deliberately NOT touched. It keeps its byte-identical engine
+# (blob 592791c112a7515e45c769359afc1fe429153c51, pinned in factory-guard.yml)
+# and its fast 10-minute CMD path. AGENT gets its own budget here:
+#   * job      timeout-minutes: 45
+#   * attempt  retry_agent.sh --timeout 1200  (20 min, was 10 min total)
+#   * retries  --max-attempts 2 on 429/502/503/timeout (there were none before)
+# Worst case is 2 x 1200s + ~90s of setup/commit/report = ~2490s, which leaves
+# ~210s of slack inside the 45-minute job. Do not raise one without the other.
+#
+# Concurrency group is intentionally the SAME name as runner.yml: both write to
+# main, so two of them must never overlap. cancel-in-progress stays false — a
+# queued run waits, it never kills a live one.
+
+on:
+  workflow_dispatch:
+    inputs:
+      task_id:
+        description: 'Task ID'
+        required: false
+        default: 'agent-check'
+        type: string
+      payload:
+        description: 'Prompt for the agent'
+        required: true
+        type: string
+      model:
+        description: 'Model for the agent (provider/model)'
+        required: false
+        default: 'opencode/deepseek-v4.1-flash-free'
+        type: string
+      mode:
+        description: 'Contract compatibility only (gateway/brain send {task_id, mode, payload}). This workflow is AGENT-only; the value is ignored.'
+        required: false
+        default: 'AGENT'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  agent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    concurrency:
+      group: artgen-factory-runner
+      cancel-in-progress: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Run AGENT
+        id: agent
+        env:
+          PAYLOAD: ${{ inputs.payload }}
+          TASK_ID: ${{ inputs.task_id }}
+          MODEL: ${{ inputs.model }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          # Per-attempt budget. Total = AGENT_TIMEOUT * 2 + ~90s overhead must
+          # stay under the 45-minute job cap above.
+          AGENT_TIMEOUT: '1200'
+        run: |
+          set -uo pipefail
+          git config user.name "artgen-bot"
+          git config user.email "artgen-bot@users.noreply.github.com"
+          curl -fsSL --max-time 180 https://opencode.ai/v2/install | bash
+
+          printf '%s' "$PAYLOAD" > /tmp/agent_prompt.txt
+          # retry_agent.sh bounds each attempt, retries only transient failures
+          # and records the outcome in /tmp/artgen_diag.stage as DIAG_CODE.
+          RC=0
+          OPENCODE_BIN="$HOME/.opencode/bin/opencode" bash _shared/retry_agent.sh \
+            --stage agent --prompt /tmp/agent_prompt.txt --dir "$GITHUB_WORKSPACE" \
+            --timeout "$AGENT_TIMEOUT" --max-attempts 2 --model "$MODEL" \
+            --fallback "${FALLBACK_MODEL:-opencode/deepseek-v4.1-flash-free}" \
+            --log /tmp/artgen_run.log --side /tmp/artgen_diag.stage || RC=$?
+          exit "$RC"
+
+      - name: Agent summary
+        if: always()
+        run: |
+          echo "--- retry_agent diag ---"
+          cat /tmp/artgen_diag.stage 2>/dev/null || echo "(no diag side file)"
+          echo "--- last 80 lines of the agent log ---"
+          tail -n 80 /tmp/artgen_run.log 2>/dev/null || echo "(no agent log)"
+
+      - name: Commit AGENT changes
+        if: always()
+        env:
+          TASK_ID: ${{ inputs.task_id }}
+        run: |
+          set -uo pipefail
+          git config user.name "artgen-bot"
+          git config user.email "artgen-bot@users.noreply.github.com"
+          git fetch origin main -q || true
+          if [ -n "$(git status --porcelain)" ]; then
+            git add -A
+            git commit -m "artgen-bot: ${TASK_ID:-artgen-factory}"
+          else
+            echo "No working-tree changes"
+          fi
+          AHEAD=$(git rev-list --count origin/main..HEAD 2>/dev/null || echo 0)
+          if [ "$AHEAD" != "0" ]; then
+            git push origin HEAD:main
+          else
+            echo "Nothing to push"
+          fi
+
+      - name: Report to ARTGEN Brain
+        if: always()
+        env:
+          APPS_SCRIPT_URL: ${{ secrets.APPS_SCRIPT_URL }}
+          APPS_SCRIPT_TOKEN: ${{ secrets.APPS_SCRIPT_TOKEN }}
+          TASK_ID: ${{ inputs.task_id }}
+          JOB_STATUS: ${{ job.status }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python - <<'PY'
+          import json, os, urllib.request, urllib.error
+
+          url = os.environ.get("APPS_SCRIPT_URL", "").strip()
+          if not url:
+              print("Webhook skipped: APPS_SCRIPT_URL secret is not set")
+              raise SystemExit(0)
+
+          task_id = (os.environ.get("TASK_ID") or "").strip() or "artgen-factory"
+          status = (os.environ.get("JOB_STATUS") or "").strip() or "unknown"
+          run_url = (os.environ.get("RUN_URL") or "").strip()
+          token = os.environ.get("APPS_SCRIPT_TOKEN", "")
+
+          # Same shape runner.yml has always sent for AGENT, so the brain needs
+          # no change. The diag code is appended only on a non-OK attempt, the
+          # way preview-app.yml appends [CODE=ERR_PREVIEW].
+          message = "mode=AGENT task=%s status=%s" % (task_id, status)
+          code = ""
+          try:
+              with open("/tmp/artgen_diag.stage", "r", encoding="utf-8") as fh:
+                  for line in fh:
+                      if line.startswith("DIAG_CODE="):
+                          code = line.split("=", 1)[1].strip()
+          except Exception:
+              pass
+          if code and code != "OK":
+              message += " [CODE=%s]" % code
+
+          log_tail = ""
+          log_path = "/tmp/artgen_run.log"
+          if os.path.exists(log_path):
+              try:
+                  with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
+                      log_tail = fh.read()[-12000:]
+              except Exception as err:
+                  print("Could not read run log:", type(err).__name__)
+
+          payload = {
+              "token": token,
+              "source": task_id,
+              "task_id": task_id,
+              "mode": "AGENT",
+              "status": status,
+              "message": message,
+              "run_url": run_url,
+              "full_log": log_tail,
+          }
+
+          req = urllib.request.Request(
+              url,
+              data=json.dumps(payload).encode("utf-8"),
+              headers={
+                  "Content-Type": "application/json",
+                  "x-artgen-token": token,
+              },
+              method="POST",
+          )
+
+          try:
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  body = resp.read().decode("utf-8", "replace")
+                  print("Webhook HTTP status:", resp.status)
+                  print("Webhook response:", body[:500])
+          except urllib.error.HTTPError as err:
+              body = err.read().decode("utf-8", "replace")
+              print("Webhook HTTP status:", err.code)
+              print("Webhook response:", body[:500])
+              raise
+          except Exception as err:
+              print("Webhook request failed:", type(err).__name__, str(err))
+              raise
+          PY
