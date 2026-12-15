@@ -66,7 +66,8 @@ the brain's `processQueueBatch_` triggers GitHub. Results come back only through
 
 | Workflow | Dispatched by | Produces |
 |---|---|---|
-| `runner.yml` | brain (`CMD`/`AGENT`) or `gh workflow run` | arbitrary heavy command on the 16 GB runner |
+| `runner.yml` | brain `CMD` or `gh workflow run` | arbitrary heavy command on the 16 GB runner (10-minute job) |
+| `agent.yml` | brain `AGENT` | coding agent on the repo, 45-minute job, 2 bounded attempts with model fallback (split out of `runner.yml` after run 49449909827 died at the shared 10-minute cap) |
 | `product-build.yml` | brain `[BUILD]` | `web_builds/<p>.tar.gz`, QA trio, APK, project repo, ledger rows |
 | `preview-app.yml` | brain `[PREVIEW]` (waits for that project's build) | live preview URL via Cloudflare tunnel, honest session verdict |
 | `video-studio.yml` | brain `[VIDEO]` | narrated MP4 in `video_renders/` |
