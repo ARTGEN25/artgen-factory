@@ -20,9 +20,16 @@ name: Factory Agent
 # Worst case is 2 x 1200s + ~90s of setup/commit/report = ~2490s, which leaves
 # ~210s of slack inside the 45-minute job. Do not raise one without the other.
 #
-# Concurrency group is intentionally the SAME name as runner.yml: both write to
-# main, so two of them must never overlap. cancel-in-progress stays false — a
-# queued run waits, it never kills a live one.
+# Pre-merge gate (2026-12-16)
+# ---------------------------
+# AGENT used to `git push origin HEAD:main` directly. AGENT edits the engine
+# itself, so that was the highest-blast-radius path with the least review: no
+# syntax check, no runner.yml pin, no PR, and factory-guard only ran AFTER the
+# damage was already on main. Now the agent works on `agent/task-<id>`, the
+# same checks factory-guard runs are applied BEFORE anything reaches main
+# (bash -n every .sh, py_compile every .py, runner.yml blob pin), and the
+# result only lands on main through a squash-merged PR. A failed check or a
+# blocked merge leaves the branch + PR open and reports PR_URL to the brain.
 
 on:
   workflow_dispatch:
@@ -49,6 +56,12 @@ on:
 
 permissions:
   contents: write
+  pull-requests: write
+
+env:
+  # Same reviewed blob factory-guard pins. Asserted again BEFORE merge so a
+  # broken engine cannot reach main even if factory-guard has not run yet.
+  RUNNER_PIN: 592791c112a7515e45c769359afc1fe429153c51
 
 jobs:
   agent:
@@ -60,11 +73,30 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
           python-version: '3.12'
+
+      - name: Create agent branch
+        env:
+          TASK_ID_IN: ${{ inputs.task_id }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          git config user.name "artgen-bot"
+          git config user.email "artgen-bot@users.noreply.github.com"
+          SAFE_ID="$(printf '%s' "${TASK_ID_IN:-$RUN_ID}" | tr -cd 'A-Za-z0-9._-' | cut -c1-48)"
+          [ -n "$SAFE_ID" ] || SAFE_ID="$RUN_ID"
+          BRANCH="agent/task-$SAFE_ID"
+          echo "BRANCH=$BRANCH" >> "$GITHUB_ENV"
+          # Never work on main: every edit the agent makes belongs to this branch.
+          git checkout -B "$BRANCH" origin/main
+          echo "AGENT_BRANCH=$BRANCH"
 
       - name: Run AGENT
         id: agent
@@ -101,27 +133,138 @@ jobs:
           echo "--- last 80 lines of the agent log ---"
           tail -n 80 /tmp/artgen_run.log 2>/dev/null || echo "(no agent log)"
 
-      - name: Commit AGENT changes
+      - name: Commit, verify and merge via PR
+        id: gate
         if: always()
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TASK_ID: ${{ inputs.task_id }}
+          RUN_ID: ${{ github.run_id }}
+          AGENT_OUTCOME: ${{ steps.agent.outcome }}
         run: |
           set -uo pipefail
           git config user.name "artgen-bot"
           git config user.email "artgen-bot@users.noreply.github.com"
-          git fetch origin main -q || true
+
+          if [ "${BRANCH:-}" = "" ]; then
+            echo "OUTCOME=branch_missing" > /tmp/gate.stage
+            echo "OUTCOME=branch_missing"
+            exit 0
+          fi
+
+          git fetch origin '+refs/heads/main:refs/remotes/origin/main' '+refs/heads/v2-dev:refs/remotes/origin/v2-dev' -q || true
+
+          OUTCOME="no_changes"
+          PR_URL=""
+          GATE="skip"
+          GATE_DETAIL=""
+          MERGE_NOTE=""
+
+          write_stage() {
+            {
+              echo "OUTCOME=$OUTCOME"
+              echo "PR_URL=$PR_URL"
+              echo "BRANCH=${BRANCH:-}"
+              echo "GATE=$GATE"
+              echo "GATE_DETAIL=$GATE_DETAIL"
+              echo "MERGE_NOTE=$MERGE_NOTE"
+            } > /tmp/gate.stage
+            echo "--- gate outcome ---"
+            cat /tmp/gate.stage
+          }
+
           if [ -n "$(git status --porcelain)" ]; then
             git add -A
             git commit -m "artgen-bot: ${TASK_ID:-artgen-factory}"
-          else
-            echo "No working-tree changes"
           fi
-          AHEAD=$(git rev-list --count origin/main..HEAD 2>/dev/null || echo 0)
-          if [ "$AHEAD" != "0" ]; then
-            git push origin HEAD:main
-          else
-            echo "Nothing to push"
+
+          CHANGED="$(git rev-list --count origin/main..HEAD 2>/dev/null || echo 0)"
+          if [ "$CHANGED" = "0" ]; then
+            MERGE_NOTE="agent produced no changes"
+            write_stage
+            exit 0
           fi
+
+          # ---- pre-merge verification gate (mirrors factory-guard) ----------
+          GATE="pass"
+          GATE_FAIL=""
+          GOT_BLOB="$(git hash-object .github/workflows/runner.yml)"
+          if [ "$GOT_BLOB" != "$RUNNER_PIN" ]; then
+            GATE="fail"; GATE_FAIL="${GATE_FAIL}runner_yml_changed($GOT_BLOB),"
+          fi
+          while IFS= read -r f; do
+            if ! bash -n "$f" >/dev/null 2>&1; then
+              GATE="fail"; GATE_FAIL="${GATE_FAIL}bash_n:${f},"
+            fi
+          done < <(git ls-files '*.sh')
+          while IFS= read -r f; do
+            if ! python3 -m py_compile "$f" >/dev/null 2>&1; then
+              GATE="fail"; GATE_FAIL="${GATE_FAIL}py_compile:${f},"
+            fi
+          done < <(git ls-files '*.py')
+          GATE_DETAIL="${GATE_FAIL%,}"
+          [ "$GATE" = "pass" ] && GATE_DETAIL="bash -n + py_compile + runner.yml blob ok"
+
+          # ---- push the branch (always: work is never lost) ----------------
+          if ! git push -u origin "$BRANCH" 2>/tmp/push.err; then
+            echo "push failed: $(tail -n 3 /tmp/push.err)"
+            OUTCOME="push_failed"
+            MERGE_NOTE="could not push branch"
+            write_stage
+            exit 0
+          fi
+
+          # ---- PR (open even when a check failed, so a human can inspect) --
+          BODY_FILE="$(mktemp)"
+          {
+            echo "Automated AGENT PR for task \`${TASK_ID:-$RUN_ID}\`."
+            echo ""
+            echo "- Branch: \`$BRANCH\`"
+            echo "- Agent step outcome: \`${AGENT_OUTCOME:-unknown}\`"
+            echo "- Pre-merge gate: **$GATE** — ${GATE_DETAIL}"
+            echo "- runner.yml blob: \`$GOT_BLOB\`"
+            echo "- Commit: \`$(git rev-parse --short HEAD)\`"
+          } > "$BODY_FILE"
+          if PR_URL="$(gh pr create --base main --head "$BRANCH" \
+              --title "agent: ${TASK_ID:-artgen-factory}" --body-file "$BODY_FILE" 2>/tmp/pr.err)"; then
+            PR_URL="$(printf '%s' "$PR_URL" | tail -n 1 | tr -d '\r')"
+          else
+            # A PR already open for this branch is fine: reuse it.
+            PR_URL="$(gh pr list --head "$BRANCH" --state open --json url --jq '.[0].url' 2>/dev/null || true)"
+            if [ -z "$PR_URL" ]; then
+              echo "gh pr create failed: $(tail -n 5 /tmp/pr.err)"
+              OUTCOME="pr_create_failed"
+              MERGE_NOTE="could not open PR"
+              write_stage
+              exit 0
+            fi
+          fi
+
+          # ---- merge only with clean gate AND successful agent step ---------
+          if [ "$GATE" != "pass" ]; then
+            OUTCOME="pr_open_gate_failed"
+            MERGE_NOTE="gate failed: $GATE_DETAIL; PR left open"
+          elif [ "${AGENT_OUTCOME:-}" != "success" ]; then
+            OUTCOME="pr_open_agent_failed"
+            MERGE_NOTE="agent step outcome=${AGENT_OUTCOME:-unknown}; PR left open"
+          else
+            if gh pr merge "$PR_URL" --squash --delete-branch 2>/tmp/merge.err; then
+              OUTCOME="merged"
+              MERGE_NOTE="squash merged to main"
+              # Keep the branch workflows are dispatched from in lock-step.
+              git fetch origin '+refs/heads/main:refs/remotes/origin/main' -q || true
+              if git push origin origin/main:refs/heads/v2-dev >/dev/null 2>&1; then
+                MERGE_NOTE="$MERGE_NOTE; v2-dev synced"
+              else
+                MERGE_NOTE="$MERGE_NOTE; v2-dev sync FAILED"
+              fi
+            else
+              echo "merge blocked: $(tail -n 5 /tmp/merge.err)"
+              OUTCOME="merge_blocked"
+              MERGE_NOTE="merge blocked (branch protection?): PR left open"
+            fi
+          fi
+          write_stage
 
       - name: Report to ARTGEN Brain
         if: always()
@@ -141,24 +284,59 @@ jobs:
               raise SystemExit(0)
 
           task_id = (os.environ.get("TASK_ID") or "").strip() or "artgen-factory"
-          status = (os.environ.get("JOB_STATUS") or "").strip() or "unknown"
+          job_status = (os.environ.get("JOB_STATUS") or "").strip() or "unknown"
           run_url = (os.environ.get("RUN_URL") or "").strip()
           token = os.environ.get("APPS_SCRIPT_TOKEN", "")
 
-          # Same shape runner.yml has always sent for AGENT, so the brain needs
-          # no change. The diag code is appended only on a non-OK attempt, the
-          # way preview-app.yml appends [CODE=ERR_PREVIEW].
-          message = "mode=AGENT task=%s status=%s" % (task_id, status)
-          code = ""
+          gate = {}
           try:
-              with open("/tmp/artgen_diag.stage", "r", encoding="utf-8") as fh:
+              with open("/tmp/gate.stage", "r", encoding="utf-8") as fh:
                   for line in fh:
-                      if line.startswith("DIAG_CODE="):
-                          code = line.split("=", 1)[1].strip()
+                      if "=" in line:
+                          k, v = line.rstrip("\n").split("=", 1)
+                          gate[k.strip()] = v.strip()
           except Exception:
               pass
-          if code and code != "OK":
-              message += " [CODE=%s]" % code
+          outcome = gate.get("OUTCOME", "")
+          pr_url = gate.get("PR_URL", "")
+          gate_state = gate.get("GATE", "")
+          branch = gate.get("BRANCH", "")
+
+          # success only when the change really landed (or there was nothing to
+          # land) AND the job itself succeeded; an open PR is a FAILED verdict
+          # that still carries its PR_URL so a human can pick it up.
+          if job_status == "success" and outcome in ("merged", "no_changes"):
+              status = "success"
+          else:
+              status = "failure"
+
+          message = "mode=AGENT task=%s status=%s" % (task_id, status)
+          if outcome:
+              message += " outcome=%s" % outcome
+          if gate_state and gate_state != "skip":
+              message += " gate=%s" % gate_state
+          if branch:
+              message += " branch=%s" % branch
+          if pr_url:
+              message += " pr=%s" % pr_url
+          detail = gate.get("GATE_DETAIL", "")
+          if gate_state == "fail" and detail:
+              message += " [CODE=ERR_AGENT_GATE] gate_detail=%s" % detail
+          elif outcome == "merge_blocked":
+              message += " [CODE=ERR_AGENT_MERGE_BLOCKED]"
+          elif outcome == "pr_create_failed":
+              message += " [CODE=ERR_AGENT_PR]"
+          elif status != "success":
+              code = ""
+              try:
+                  with open("/tmp/artgen_diag.stage", "r", encoding="utf-8") as fh:
+                      for line in fh:
+                          if line.startswith("DIAG_CODE="):
+                              code = line.split("=", 1)[1].strip()
+              except Exception:
+                  pass
+              if code and code != "OK":
+                  message += " [CODE=%s]" % code
 
           log_tail = ""
           log_path = "/tmp/artgen_run.log"
