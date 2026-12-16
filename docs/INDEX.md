@@ -33,7 +33,8 @@ Read this file first, then open only the matching file.
 - `../.github/workflows/pipeline-smoke.yml` — zero-LLM canary for `repo_sync.sh` + `learn.py` + `learn_sync.py` against `ARTGEN25/artgen-pipeline-smoke`.
 - `../_shared/context_md.py` — project `CONTEXT.md` (stack, entrypoints, preview contract, QA, changelog) written before packing.
 - `../_shared/preview_boot.sh` — Auto-Preview boot: `artgen.run.json` or stack auto-detect (static `dist/` preferred), background server, 60s HTTP wait.
-- `../.github/workflows/preview-app.yml` — `PREVIEW_APP`: pull `web_builds/<project>.tar.gz`, unpack safely, boot, tunnel, `SESSION_READY`/`SESSION_CLOSED` (+ `TASK_RESULT`).
+- `../.github/workflows/preview-app.yml` — `PREVIEW_APP`: pull `web_builds/<project>.tar.gz`, unpack safely, boot (`BOOT_SEC`), tunnel (`CAUSE=TUNNEL_429|TUNNEL_TIMEOUT|TUNNEL_FAIL`), `SESSION_READY`/`SESSION_CLOSED` (+ `TASK_RESULT`); concurrency group is per project (`preview-app-<project>`).
+- `../_shared/tunnel_mgr.sh` — Cloudflare quick-tunnel manager: hard 300s deadline, 30/60/90/120s 429 backoff, HTTP/2+IPv4 fallback, and `/tmp/tunnel_fail_cause` for the failure card.
 - `../_shared/android_build.sh` — Android APK factory: `web_to_apk` (Drive archive -> npm build -> `assets/www`) and `android_apk` (agent architect/builder + Gradle repair loop), SDK bootstrap, APK validation.
 - `../_shared/android_template/base/` — pinned Gradle 8.9 / AGP 8.6.1 / Kotlin 1.9.25 / compileSdk 34 starter with a `WebViewAssetLoader` shell and unit-test slot.
 - `.opencode/skills/android-builder/SKILL.md` — Android rules: pinned toolchain, Material 3, pure-Kotlin testable logic, WebView asset origin.

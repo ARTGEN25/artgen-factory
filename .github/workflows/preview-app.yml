@@ -50,7 +50,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     concurrency:
-      group: preview-app
+      # Per project, not global: previewing project B must never cancel the live
+      # preview of project A. Re-previewing the SAME project still replaces its
+      # own (already announced) session, which frees the shared tunnel quota.
+      group: preview-app-${{ inputs.project_name }}
       cancel-in-progress: true
     steps:
       - name: Checkout
@@ -133,7 +136,14 @@ jobs:
       - name: Boot the preview server
         run: |
           set -uo pipefail
+          # BOOT_SEC measures ONLY the app boot (server start -> first 200).
+          # It used to be guessed from the whole job, which made a tunnel stall
+          # look like a slow app. Sessions_Log now stores the real number.
+          BOOT_START="$(date +%s)"
           bash _shared/preview_boot.sh "$PROJECT_DIR" "$PREVIEW_PORT"
+          BOOT_SEC=$(( $(date +%s) - BOOT_START ))
+          echo "BOOT_SEC=$BOOT_SEC" >> "$GITHUB_ENV"
+          echo "BOOT_SEC=$BOOT_SEC"
           echo "PREVIEW_UP mode=$(python3 -c "import json;print(json.load(open('/tmp/preview_meta.json'))['mode'])")"
           # Proof, not assumption: the cleanup verdict is built from these flags,
           # so a preview that never booted can no longer report success.
@@ -142,7 +152,20 @@ jobs:
       - name: Tunnels
         run: |
           set -euo pipefail
-          bash _shared/tunnel_mgr.sh start preview "$PREVIEW_PORT"
+          TUN_START="$(date +%s)"
+          if ! bash _shared/tunnel_mgr.sh start preview "$PREVIEW_PORT"; then
+            # The script records why it gave up; surface the same class the
+            # brain and the dashboard use instead of a bare "step failed".
+            CAUSE="$(tail -n 1 /tmp/tunnel_fail_cause 2>/dev/null || true)"
+            case "$CAUSE" in
+              TUNNEL_429|TUNNEL_TIMEOUT|TUNNEL_FAIL) ;;
+              *) CAUSE="TUNNEL_FAIL" ;;
+            esac
+            echo "TUNNEL_FAIL_CAUSE=$CAUSE" >> "$GITHUB_ENV"
+            echo "::error::ERR_PREVIEW [CAUSE=$CAUSE] no tunnel URL after retries"
+            exit 1
+          fi
+          echo "TUNNEL_SEC=$(( $(date +%s) - TUN_START ))" >> "$GITHUB_ENV"
 
           PREVIEW_URL="$(cat /tmp/cf_preview.url)"
           echo "::add-mask::$PREVIEW_URL"
@@ -165,6 +188,7 @@ jobs:
               "preview_url": os.environ["PREVIEW_URL"],
               "tunnel_url": os.environ["PREVIEW_URL"],
               "ttl_sec": int(os.environ.get("TTL_SEC") or 1800),
+              "boot_sec": int(os.environ.get("BOOT_SEC") or 0),
           }))
           PY
           )"
@@ -192,6 +216,13 @@ jobs:
           done
           echo "STOP_REQUESTED"
           echo "KEEPALIVE_EXIT"
+          # ttl = the watchdog hit the session lifetime; stop = stop16/keepalive
+          # release. The brain records [EXPIRED] only for the first.
+          if grep -q 'WATCHDOG_FIRED' /tmp/watchdog.log 2>/dev/null; then
+            echo "KEEPALIVE_STOP=ttl" >> "$GITHUB_ENV"
+          else
+            echo "KEEPALIVE_STOP=stop" >> "$GITHUB_ENV"
+          fi
 
       - name: Session cleanup
         if: always()
@@ -216,6 +247,11 @@ jobs:
               "run_id": os.environ.get("RUN_ID", ""),
               "force": True,
               "status": "DONE",
+              "task_id": os.environ.get("TASK_ID", ""),
+              "project_name": os.environ.get("PROJECT_NAME", ""),
+              "mode": "PREVIEW_APP",
+              "ttl_sec": int(os.environ.get("TTL_SEC") or 1800),
+              "expired": os.environ.get("KEEPALIVE_STOP", "") == "ttl",
           }))
           PY
           )"
@@ -227,23 +263,30 @@ jobs:
             # code, so the brain can never mark a broken preview DONE.
             STATUS="success"
             REASON=""
-            [ "${PREVIEW_BOOT_OK:-}" = "1" ] || { STATUS="FAILED"; REASON="${REASON}boot_failed,"; }
-            [ "${SESSION_ANNOUNCED:-}" = "1" ] || { STATUS="FAILED"; REASON="${REASON}session_not_announced,"; }
+            CAUSE=""
+            [ "${PREVIEW_BOOT_OK:-}" = "1" ] || { STATUS="FAILED"; REASON="${REASON}boot_failed,"; CAUSE="${CAUSE}BOOT_FAIL,"; }
+            [ "${SESSION_ANNOUNCED:-}" = "1" ] || { STATUS="FAILED"; REASON="${REASON}session_not_announced,"; CAUSE="${CAUSE}${TUNNEL_FAIL_CAUSE:-TUNNEL_FAIL},"; }
             if [ "${PREVIEW_PROCESS_DIED:-}" = "1" ]; then
               STATUS="FAILED"
               REASON="${REASON}preview_process_died,"
+              CAUSE="${CAUSE}PROCESS_DIED,"
             fi
             REASON="${REASON%,}"
+            CAUSE="${CAUSE%,}"
             [ -n "$REASON" ] || REASON="ok"
 
-            RESULT_JSON="$(STATUS="$STATUS" REASON="$REASON" python3 - <<'PY'
+            RESULT_JSON="$(STATUS="$STATUS" REASON="$REASON" CAUSE="$CAUSE" BOOT_SEC="${BOOT_SEC:-0}" python3 - <<'PY'
           import json, os
           status = os.environ.get("STATUS", "FAILED")
           reason = os.environ.get("REASON", "")
           project = os.environ.get("PROJECT_NAME", "")
+          cause = os.environ.get("CAUSE", "").strip()
           summary = "PREVIEW_APP %s closed (%s)" % (project, reason)
           if status != "success":
-              summary += " [CODE=ERR_PREVIEW]"
+              if cause:
+                  summary += " [CODE=ERR_PREVIEW] [CAUSE=%s]" % cause
+              else:
+                  summary += " [CODE=ERR_PREVIEW]"
           print(json.dumps({
               "event_type": "TASK_RESULT",
               "task_id": os.environ.get("TASK_ID", ""),
@@ -253,6 +296,7 @@ jobs:
               "project_name": project,
               "status": status,
               "summary": summary,
+              "boot_sec": int(os.environ.get("BOOT_SEC") or 0),
               "run_url": "%s/%s/actions/runs/%s" % (
                   os.environ.get("GITHUB_SERVER_URL", ""),
                   os.environ.get("GITHUB_REPOSITORY", ""),

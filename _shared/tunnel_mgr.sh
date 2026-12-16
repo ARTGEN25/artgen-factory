@@ -8,6 +8,7 @@
 #   /tmp/cf_<name>.log   raw cloudflared output (contains the URL — never cat it)
 #   /tmp/cf_<name>.url   public URL, mode 600
 #   /tmp/cf_<name>.pid   process id
+#   /tmp/tunnel_fail_cause  last failure class: TUNNEL_429 | TUNNEL_TIMEOUT | TUNNEL_FAIL
 #
 # The URL is registered with ::add-mask:: the instant it is found and is never
 # written to stdout.
@@ -91,7 +92,12 @@ kill_saved() {
 start_tunnel() {
   [ -n "$PORT" ] || usage
   log_paths
-  ensure_bin || { echo "TUNNEL_ERROR: cloudflared download failed" >&2; exit 1; }
+  rm -f /tmp/tunnel_fail_cause
+  ensure_bin || {
+    echo "TUNNEL_ERROR: cloudflared download failed" >&2
+    printf '%s\n' TUNNEL_FAIL > /tmp/tunnel_fail_cause
+    exit 1
+  }
 
   local url="" pid="" attempt i ok=0
 
@@ -102,6 +108,9 @@ start_tunnel() {
   # first failure, and stop at a deadline instead of an attempt count.
   local deadline=$(( $(date +%s) + TUNNEL_DEADLINE_SEC ))
   local attempt=0 failed_sleep=0
+  # Why the last attempt failed, in the vocabulary the workflow reports:
+  # TUNNEL_429 (rate limited), TUNNEL_TIMEOUT (deadline), TUNNEL_FAIL (other).
+  local last_cause="TUNNEL_FAIL" hit_deadline=0
   while :; do
     attempt=$((attempt + 1))
     kill_saved
@@ -139,7 +148,10 @@ start_tunnel() {
 
     if grep -qE '429|[Tt]unnelstore request failed|rate.?limit' "$LOG" 2>/dev/null; then
       failed_sleep=1
+      last_cause="TUNNEL_429"
       echo "TUNNEL_RATE_LIMITED: ${NAME} attempt ${attempt} (backing off)" >&2
+    else
+      last_cause="TUNNEL_FAIL"
     fi
 
     if [ "$failed_sleep" = "1" ]; then
@@ -154,6 +166,7 @@ start_tunnel() {
     fi
     if [ $(( $(date +%s) + pause )) -ge "$deadline" ]; then
       echo "TUNNEL_ERROR: ${NAME} deadline reached after ${attempt} attempt(s)" >&2
+      hit_deadline=1
       break
     fi
     sleep "$pause"
@@ -161,6 +174,15 @@ start_tunnel() {
 
   if [ "$ok" -ne 1 ] || [ -z "$url" ]; then
     echo "TUNNEL_ERROR: no URL after ${attempt:-0} attempts" >&2
+    # One machine-readable line for the workflow's failure card. A 429 is the
+    # caller's problem to retry later; anything else usually means the binary
+    # or the network, which a retry will not fix.
+    local cause="$last_cause"
+    if [ "$hit_deadline" = "1" ] && [ "$cause" != "TUNNEL_429" ]; then
+      cause="TUNNEL_TIMEOUT"
+    fi
+    printf '%s\n' "$cause" > /tmp/tunnel_fail_cause
+    echo "TUNNEL_FAIL_CAUSE: ${cause}" >&2
     exit 1
   fi
 
@@ -169,6 +191,7 @@ start_tunnel() {
   ( umask 077; printf '%s\n' "$url" > "$URL_FILE" )
   chmod 600 "$URL_FILE" 2>/dev/null || true
 
+  rm -f /tmp/tunnel_fail_cause
   echo "TUNNEL_STARTED: ${NAME}"
 }
 
