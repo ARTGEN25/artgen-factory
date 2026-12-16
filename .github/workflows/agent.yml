@@ -137,11 +137,11 @@ jobs:
         id: gate
         if: always()
         env:
-          # gh pr create/merge needs a token that is allowed to open PRs. The
-          # repo disables "GitHub Actions may create/approve PRs" for the
-          # built-in GITHUB_TOKEN, so prefer the existing repo PAT (already
-          # used for private memory sync) and fall back to GITHUB_TOKEN.
-          GH_TOKEN: ${{ secrets.ARTGEN_PAT || secrets.GITHUB_TOKEN }}
+          # Built-in token with job-level pull-requests: write. Requires the
+          # repo Actions setting "Allow GitHub Actions to create and approve
+          # pull requests" (enabled 2026-12-16); the old ARTGEN_PAT is
+          # fine-grained and cannot create PRs.
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TASK_ID: ${{ inputs.task_id }}
           RUN_ID: ${{ github.run_id }}
           AGENT_OUTCOME: ${{ steps.agent.outcome }}
