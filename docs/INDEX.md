@@ -33,6 +33,7 @@ Read this file first, then open only the matching file.
 - `../.github/workflows/pipeline-smoke.yml` — zero-LLM canary for `repo_sync.sh` + `learn.py` + `learn_sync.py` against `ARTGEN25/artgen-pipeline-smoke`.
 - `../_shared/context_md.py` — project `CONTEXT.md` (stack, entrypoints, preview contract, QA, changelog) written before packing.
 - `../_shared/preview_boot.sh` — Auto-Preview boot: `artgen.run.json` or stack auto-detect (static `dist/` preferred), background server, 60s HTTP wait.
+- `../.github/workflows/agent.yml` — `AGENT`: 45-min budget with bounded retries, works on `agent/task-<id>`, pre-merge gate (`bash -n` + `py_compile` + runner.yml pin), squash PR merge + `v2-dev` sync, `PR_URL` report on open fallback.
 - `../.github/workflows/preview-app.yml` — `PREVIEW_APP`: pull `web_builds/<project>.tar.gz`, unpack safely, boot (`BOOT_SEC`), tunnel (`CAUSE=TUNNEL_429|TUNNEL_TIMEOUT|TUNNEL_FAIL`), `SESSION_READY`/`SESSION_CLOSED` (+ `TASK_RESULT`); concurrency group is per project (`preview-app-<project>`).
 - `../_shared/tunnel_mgr.sh` — Cloudflare quick-tunnel manager: hard 300s deadline, 30/60/90/120s 429 backoff, HTTP/2+IPv4 fallback, and `/tmp/tunnel_fail_cause` for the failure card.
 - `../_shared/android_build.sh` — Android APK factory: `web_to_apk` (Drive archive -> npm build -> `assets/www`) and `android_apk` (agent architect/builder + Gradle repair loop), SDK bootstrap, APK validation.
