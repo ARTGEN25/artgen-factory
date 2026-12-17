@@ -354,15 +354,14 @@ jobs:
             P_STATUS="PARTIAL"
           fi
 
-          # Failure code for the ledger. A cancelled/timed-out job is always
-          # ERR_TIMEOUT (the workflow knows this, the agent never could).
-          # Otherwise leave it empty so the diag.json code written by
-          # _shared/diag.py (ERR_QA, ERR_RATE_LIMIT, ...) is used, with
-          # ERR_AGENT as the last resort.
+          # Failure code for the ledger. A cancelled job is always ERR_TIMEOUT
+          # (the workflow knows this, the agent never could). Otherwise leave
+          # it empty so the diag.json code written by _shared/diag.py
+          # (ERR_UNKNOWN, ERR_QA, ERR_RATE_LIMIT, ...) is used, with ERR_AGENT
+          # as the last resort. PARTIAL keeps its real stage code instead of
+          # being flattened to ERR_TIMEOUT (run 49853116015 lost ERR_UNKNOWN).
           FAIL_CODE=""
-          if [ "$P_STATUS" = "PARTIAL" ]; then
-            FAIL_CODE="ERR_TIMEOUT"
-          elif [ "$P_STATUS" != "VERIFIED" ]; then
+          if [ "$P_STATUS" != "VERIFIED" ]; then
             if [ "$JOB_STATUS" = "cancelled" ] || \
                [ "${SENIOR_OUTCOME:-}" = "cancelled" ] || \
                [ "${ANDROID_OUTCOME:-}" = "cancelled" ]; then
