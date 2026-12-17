@@ -258,6 +258,11 @@ while [ "$ATTEMPTS" -lt "$MAX_ATTEMPTS" ]; do
 
   if [ "$RC" -eq 0 ]; then
     TRANSIENT=1
+  elif [ ! -s "$OUT_FILE" ]; then
+    # Silent non-zero exit (zero stdout/stderr) is a CLI/provider hiccup, not
+    # a code verdict. Retrying on the fallback model prevents a whole stage
+    # from failing in seconds (run 49853116015: architect+builder dead in 12s).
+    TRANSIENT=1
   elif printf '%s' "$CODE" | grep -qE 'ERR_RATE_LIMIT|ERR_TIMEOUT'; then
     TRANSIENT=1
   elif grep -qEi "$TRANSIENT_RE" "$OUT_FILE" 2>/dev/null; then
@@ -290,15 +295,16 @@ mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 print(mod.sanitize(sys.stdin.read()))' 2>/dev/null || true)"
 [ -n "${KILL_REASON:-}" ] && DETAIL="killed=$KILL_REASON | $DETAIL"
+[ -z "$DETAIL" ] && DETAIL="agent produced no output (rc=$RC)"
 python3 "$DIAG_PY" set --code "$CODE" --stage "$STAGE" \
   --model "$MODEL_USED" --attempts "$ATTEMPTS" --detail "$DETAIL" >>"$LOG" 2>&1 || true
 
 {
-  echo "DIAG_CODE=$CODE"
-  echo "DIAG_ATTEMPTS=$ATTEMPTS"
-  echo "DIAG_MODEL=$MODEL_USED"
-  echo "DIAG_RC=$RC"
-  echo "DIAG_STAGE=$STAGE"
+  printf 'DIAG_CODE=%q\n' "$CODE"
+  printf 'DIAG_ATTEMPTS=%q\n' "$ATTEMPTS"
+  printf 'DIAG_MODEL=%q\n' "$MODEL_USED"
+  printf 'DIAG_RC=%q\n' "$RC"
+  printf 'DIAG_STAGE=%q\n' "$STAGE"
 } > "$SIDE" 2>/dev/null || true
 
 log_line "[retry_agent] stage=$STAGE code=$CODE attempts=$ATTEMPTS model=$MODEL_USED rc=$RC"
