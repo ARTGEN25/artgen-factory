@@ -28,7 +28,7 @@ on:
       ttl_sec:
         description: Session lifetime guard (seconds)
         required: false
-        default: '1800'
+        default: '900'
         type: string
 
 permissions:
@@ -86,8 +86,8 @@ jobs:
           if [ "$PREVIEW_PORT" -lt 1 ] || [ "$PREVIEW_PORT" -gt 65535 ]; then
             PREVIEW_PORT=3000
           fi
-          case "${TTL_SEC_IN:-1800}" in
-            ''|*[!0-9]*) TTL_SEC=1800 ;;
+          case "${TTL_SEC_IN:-900}" in
+            ''|*[!0-9]*) TTL_SEC=900 ;;
             *) TTL_SEC="${TTL_SEC_IN}" ;;
           esac
 
@@ -187,7 +187,7 @@ jobs:
               "project_name": os.environ.get("PROJECT_NAME", ""),
               "preview_url": os.environ["PREVIEW_URL"],
               "tunnel_url": os.environ["PREVIEW_URL"],
-              "ttl_sec": int(os.environ.get("TTL_SEC") or 1800),
+              "ttl_sec": int(os.environ.get("TTL_SEC") or 900),
               "boot_sec": int(os.environ.get("BOOT_SEC") or 0),
           }))
           PY
@@ -250,7 +250,7 @@ jobs:
               "task_id": os.environ.get("TASK_ID", ""),
               "project_name": os.environ.get("PROJECT_NAME", ""),
               "mode": "PREVIEW_APP",
-              "ttl_sec": int(os.environ.get("TTL_SEC") or 1800),
+              "ttl_sec": int(os.environ.get("TTL_SEC") or 900),
               "expired": os.environ.get("KEEPALIVE_STOP", "") == "ttl",
           }))
           PY

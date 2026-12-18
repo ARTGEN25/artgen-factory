@@ -69,13 +69,126 @@ PY
 }
 
 # brain_request <json-body> -> response body on stdout (caller captures it)
+# Bounded retry: 4 attempts total, 3s -> 7s -> 15s backoff. Retries ONLY on
+# transient failures: curl/network error, HTTP 429/5xx, or HTTP 2xx JSON that
+# carries retryable:true / code == ERR_BUSY (including the Gateway envelope
+# {status:"forwarded", ok:false, retryable:true}). 400/401/403 and other
+# non-retryable responses fail fast. Response bodies are never echoed; only
+# safe status/attempt diagnostics go to stderr.
 brain_request() {
   local body="$1"
-  curl -fsSL --max-time 18 \
-    -H "Content-Type: application/json" \
-    -H "x-artgen-token: $APPS_SCRIPT_TOKEN" \
-    -d "$body" \
-    "$APPS_SCRIPT_URL" 2>/dev/null
+  local attempt=1 max_attempts=4 delay status rc tmp verdict
+  tmp="$(mktemp /tmp/artgen_cb.XXXXXX)" || {
+    echo "CALLBACK_ERROR: temp file failed" >&2
+    return 1
+  }
+  chmod 600 "$tmp" 2>/dev/null || true
+
+  while [ "$attempt" -le "$max_attempts" ]; do
+    status=""
+    if status="$(curl -sSL --max-time 18 -o "$tmp" -w '%{http_code}' \
+      -H "Content-Type: application/json" \
+      -H "x-artgen-token: $APPS_SCRIPT_TOKEN" \
+      -d "$body" \
+      "$APPS_SCRIPT_URL" 2>/dev/null)"; then
+      rc=0
+    else
+      rc=$?
+      status=""
+    fi
+
+    verdict="fatal"
+    if [ "$rc" -ne 0 ]; then
+      verdict="retry"
+    else
+      case "$status" in
+        2??)
+          verdict="$(CBFILE="$tmp" APPS_SCRIPT_TOKEN="$APPS_SCRIPT_TOKEN" python3 - <<'PY' 2>/dev/null || echo ok
+import json, os
+
+path = os.environ.get("CBFILE", "")
+try:
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        data = json.load(fh)
+except Exception:
+    print("ok")
+    raise SystemExit(0)
+
+if not isinstance(data, dict):
+    print("ok")
+    raise SystemExit(0)
+
+inner = data.get("apps_script")
+if not isinstance(inner, dict):
+    inner = {}
+
+def truthy(value):
+    if value is True:
+        return True
+    if isinstance(value, str) and value.strip().lower() == "true":
+        return True
+    return False
+
+def busy(obj):
+    return truthy(obj.get("retryable")) or str(obj.get("code") or "") == "ERR_BUSY"
+
+if busy(data) or busy(inner):
+    print("retry")
+else:
+    print("ok")
+PY
+)"
+          ;;
+        429|5??)
+          verdict="retry"
+          ;;
+        *)
+          verdict="fatal"
+          ;;
+      esac
+    fi
+
+    if [ "$verdict" = "ok" ]; then
+      cat "$tmp"
+      rm -f "$tmp"
+      return 0
+    fi
+
+    if [ "$verdict" = "retry" ] && [ "$attempt" -lt "$max_attempts" ]; then
+      case "$attempt" in
+        1) delay=3 ;;
+        2) delay=7 ;;
+        *) delay=15 ;;
+      esac
+      echo "CALLBACK_RETRY attempt=$attempt/$max_attempts in ${delay}s" >&2
+      sleep "$delay"
+      attempt=$((attempt + 1))
+      continue
+    fi
+
+    # Retryable HTTP 2xx on the final attempt: hand the body back so the
+    # parser reports the brain's error (with strict masking) and fails.
+    if [ "$verdict" = "retry" ] && [ "$rc" -eq 0 ]; then
+      case "$status" in
+        2??)
+          cat "$tmp"
+          rm -f "$tmp"
+          return 0
+          ;;
+      esac
+    fi
+
+    rm -f "$tmp"
+    if [ "$rc" -ne 0 ]; then
+      echo "CALLBACK_ERROR: transport failed (attempts=$attempt)" >&2
+    else
+      echo "CALLBACK_ERROR: HTTP $status (not retried)" >&2
+    fi
+    return 1
+  done
+
+  rm -f "$tmp"
+  return 1
 }
 
 # Mask + validate a brain response. Prints only ::add-mask:: lines (safe) and
@@ -84,6 +197,8 @@ brain_request() {
 brain_parse_py() {
   cat <<'PY'
 import json, os, sys
+
+import re
 
 raw = os.environ.get("RESP", "")
 if not raw.strip():
@@ -116,10 +231,21 @@ for key in ("upload_url", "tunnel_url", "preview_url", "pin", "content_base64"):
             if line:
                 print("::add-mask::%s" % line)
 
+def scrub(msg):
+    text = str(msg)
+    token = os.environ.get("APPS_SCRIPT_TOKEN", "")
+    if token:
+        text = text.replace(token, "<masked>")
+    text = re.sub(r"https?://\S+", "<url>", text)
+    return text[:300]
+
 status = str(inner.get("status", "")).strip().lower()
-if status == "error":
-    err = inner.get("error") or inner.get("message") or "unknown error"
-    print("CALLBACK_ERROR: %s" % str(err)[:300], file=sys.stderr)
+top_ok = data.get("ok")
+if status == "error" or top_ok is False:
+    err = (inner.get("error") or inner.get("message") or
+           data.get("error") or data.get("message") or
+           inner.get("code") or data.get("code") or "unknown error")
+    print("CALLBACK_ERROR: %s" % scrub(err), file=sys.stderr)
     sys.exit(1)
 
 sys.exit(0)

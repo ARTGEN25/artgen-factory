@@ -277,20 +277,22 @@ jobs:
           APPS_SCRIPT_TOKEN: ${{ secrets.APPS_SCRIPT_TOKEN }}
           TASK_ID: ${{ inputs.task_id }}
           JOB_STATUS: ${{ job.status }}
+          RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          python - <<'PY'
-          import json, os, urllib.request, urllib.error
+          set -uo pipefail
+          if [ -z "${APPS_SCRIPT_URL:-}" ]; then
+            echo "Webhook skipped: APPS_SCRIPT_URL secret is not set"
+            exit 0
+          fi
 
-          url = os.environ.get("APPS_SCRIPT_URL", "").strip()
-          if not url:
-              print("Webhook skipped: APPS_SCRIPT_URL secret is not set")
-              raise SystemExit(0)
+          RESULT_JSON="$(python3 - <<'PY'
+          import json, os
 
           task_id = (os.environ.get("TASK_ID") or "").strip() or "artgen-factory"
           job_status = (os.environ.get("JOB_STATUS") or "").strip() or "unknown"
+          run_id = (os.environ.get("RUN_ID") or "").strip()
           run_url = (os.environ.get("RUN_URL") or "").strip()
-          token = os.environ.get("APPS_SCRIPT_TOKEN", "")
 
           gate = {}
           try:
@@ -352,37 +354,17 @@ jobs:
                   print("Could not read run log:", type(err).__name__)
 
           payload = {
-              "token": token,
               "source": task_id,
               "task_id": task_id,
+              "run_id": run_id,
               "mode": "AGENT",
               "status": status,
               "message": message,
               "run_url": run_url,
               "full_log": log_tail,
           }
-
-          req = urllib.request.Request(
-              url,
-              data=json.dumps(payload).encode("utf-8"),
-              headers={
-                  "Content-Type": "application/json",
-                  "x-artgen-token": token,
-              },
-              method="POST",
-          )
-
-          try:
-              with urllib.request.urlopen(req, timeout=30) as resp:
-                  body = resp.read().decode("utf-8", "replace")
-                  print("Webhook HTTP status:", resp.status)
-                  print("Webhook response:", body[:500])
-          except urllib.error.HTTPError as err:
-              body = err.read().decode("utf-8", "replace")
-              print("Webhook HTTP status:", err.code)
-              print("Webhook response:", body[:500])
-              raise
-          except Exception as err:
-              print("Webhook request failed:", type(err).__name__, str(err))
-              raise
+          print(json.dumps(payload))
           PY
+          )"
+
+          bash _shared/callback.sh post "$RESULT_JSON"
