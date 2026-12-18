@@ -100,7 +100,10 @@ MEMORY_DIR="${ARTGEN_MEMORY_DIR:-/tmp/artgen_memory}"
 MEMORY_FILE="$MEMORY_DIR/learnings/mistakes_fixed.md"
 MEMORY_TEXT=""
 if [ -f "$MEMORY_FILE" ]; then
-  MEMORY_TEXT="$(head -c 12000 "$MEMORY_FILE" 2>/dev/null || true)"
+  # Batch B2: tag-aware selection (task type + recency) instead of blind
+  # head -c 12000, which favored the oldest bytes and ignored relevance.
+  MEMORY_TEXT="$(python3 "$REPO_ROOT/_shared/learn_select.py" "$MEMORY_FILE" "$TASK_TYPE" --max-bytes 8000 2>/dev/null || true)"
+  [ -n "$MEMORY_TEXT" ] || MEMORY_TEXT="$(head -c 8000 "$MEMORY_FILE" 2>/dev/null || true)"
 fi
 READ_GATE='READ GATE: stay inside this project directory. The skills above, the memory block above, and this project'"'"'s own CONTEXT.md/SPEC.md are the only sources. Never copy code, copy, or structure from another project.'
 if [ -z "$MEMORY_TEXT" ]; then
@@ -218,6 +221,14 @@ PYEX
 
 restore_previous_build
 
+# Batch B2 Phase 4: on incremental restore, generate one static structure map
+# for Architect + Builder prompts. It is never packed back into the clean
+# source tar (see tar --exclude below) and is not refreshed mid-run.
+if [ "$INCREMENTAL_MODE" = "1" ]; then
+  python3 "$REPO_ROOT/_shared/structure_map.py" "$WORK_DIR" >>"$BUILD_LOG" 2>&1 || true
+  log "$(tail -n 1 "$BUILD_LOG" 2>/dev/null | grep '^STRUCTURE_MAP:' || echo 'STRUCTURE_MAP: not generated')"
+fi
+
 # A restored archive contains the PREVIOUS run's QA artifacts and STATUS. If
 # they survive, a cancelled/failed build uploads and registers stale VERIFIED
 # results (the 48960218826 false positive). Always start QA from zero.
@@ -227,24 +238,59 @@ log "stale QA/STATUS cleared (qa_report.json, qa_desktop.png, qa_mobile.png, STA
 # Seconds left before the script must stop and report honestly.
 time_left() { echo $(( AGENT_BUDGET - ( $(date +%s) - SCRIPT_START_EPOCH ) )); }
 
-# Progress heartbeat: the user must never stare at "DISPATCHED" for 40 minutes
-# with no idea whether the build is alive. This writes the current stage into
-# the Task_Queue row (no Runs_Log row, no phone notification) and is strictly
-# best-effort: a brain hiccup can never fail a build.
+# Progress heartbeat (Batch B2 Phase 3a): structured, throttled milestone.
+# Writes stage/step into Task_Queue (no Runs_Log row, no phone notification)
+# and is strictly best-effort. Only stage transitions are emitted, never per
+# tool call, and never more often than once every 45s.
+PROGRESS_STEP_TOTAL="${PROGRESS_STEP_TOTAL:-5}"
+PROGRESS_STEP_INDEX="${PROGRESS_STEP_INDEX:-0}"
+PROGRESS_STEP_LABEL="${PROGRESS_STEP_LABEL:-}"
+PROGRESS_STAGE="${PROGRESS_STAGE:-agent}"
+PROGRESS_TIER="${PROGRESS_TIER:-fast}"
+PROGRESS_LAST_EPOCH=0
+PROGRESS_LAST_KEY=""
+
 progress() {
-  local stage="$1" elapsed="${2:-0}" body
+  local stage="${1:-$PROGRESS_STAGE}" elapsed="${2:-0}" now key step_index step_label tier body
   [ -n "${TASK_ID:-}" ] || return 0
   [ -n "${APPS_SCRIPT_URL:-}" ] || return 0
-  [ "${elapsed:-0}" -gt 0 ] 2>/dev/null || elapsed=$(( $(date +%s) - SCRIPT_START_EPOCH ))
-  body="$(printf '{"event_type":"TASK_PROGRESS","task_id":"%s","stage":"%s","elapsed_sec":%s,"project_name":"%s","source":"senior_agent"}' \
-    "$TASK_ID" "$(printf '%s' "$stage" | tr -d '"' | tr -c 'A-Za-z0-9_:.=-' ' ' | cut -c1-60)" \
-    "$elapsed" "$(printf '%s' "$PROJECT_NAME" | tr -d '"')")"
+  now="$(date +%s)"
+  key="${PROGRESS_STEP_INDEX}:${PROGRESS_STEP_LABEL}:${stage}"
+  if [ -n "$PROGRESS_LAST_KEY" ]; then
+    [ "$key" = "$PROGRESS_LAST_KEY" ] && return 0
+    if [ $(( now - PROGRESS_LAST_EPOCH )) -lt 45 ]; then
+      return 0
+    fi
+  fi
+  PROGRESS_LAST_KEY="$key"
+  PROGRESS_LAST_EPOCH="$now"
+  [ "${elapsed:-0}" -gt 0 ] 2>/dev/null || elapsed=$(( now - SCRIPT_START_EPOCH ))
+  stage="$(printf '%s' "$stage" | tr -cd 'A-Za-z0-9_:.=-' | cut -c1-40)"
+  [ -n "$stage" ] || stage="agent"
+  step_index="$(printf '%s' "$PROGRESS_STEP_INDEX" | tr -cd '0-9' | cut -c1-3)"
+  [ -n "$step_index" ] || step_index=0
+  step_label="$(printf '%s' "$PROGRESS_STEP_LABEL" | tr -cd 'A-Za-z0-9_:.=-' | cut -c1-48)"
+  tier="$(printf '%s' "$PROGRESS_TIER" | tr -cd 'A-Za-z0-9_-' | cut -c1-16)"
+  [ -n "$tier" ] || tier="fast"
+  body="$(printf '{"event_type":"TASK_PROGRESS","task_id":"%s","stage":"%s","elapsed_sec":%s,"step_index":%s,"step_total":%s,"step_label":"%s","tier":"%s","project_name":"%s","source":"senior_agent"}' \
+    "$(printf '%s' "$TASK_ID" | tr -cd 'A-Za-z0-9._:-')" \
+    "$stage" "$elapsed" "$step_index" "$PROGRESS_STEP_TOTAL" "$step_label" "$tier" \
+    "$(printf '%s' "$PROJECT_NAME" | tr -cd 'A-Za-z0-9_-')")"
   timeout 25 bash "$REPO_ROOT/_shared/callback.sh" post "$body" >/dev/null 2>&1 || true
 }
 
+set_progress_step() {
+  # set_progress_step <index> <label> <stage> <tier>
+  PROGRESS_STEP_INDEX="$1"
+  PROGRESS_STEP_LABEL="$2"
+  PROGRESS_STAGE="$3"
+  PROGRESS_TIER="${4:-${SELECTED_TIER:-fast}}"
+  progress "$PROGRESS_STAGE" 0
+}
+
 # run_agent <prompt-file> <stage-label> [1 = load the Context7 docs MCP] [timeout]
-# The MCP config is used for Architect/Builder only: QA and repairs stay
-# offline so a docs server can never make a verification run flaky.
+# Batch B2: Context7 is enabled for Architect, Builder and Repair #1/#2
+# (docs drift is a repair failure mode too); a cold MCP start never fails a build.
 run_agent() {
   local prompt_file="$1" label="$2" use_cfg="${3:-0}" want="${4:-$BUILDER_TIMEOUT}" rc
   local side="/tmp/artgen_diag.stage" cfg_args=()
@@ -262,7 +308,8 @@ run_agent() {
   fi
   hr
   log "STAGE: $label (model=$MODEL fallback=$FALLBACK_MODEL timeout=${use}s, stall=${BUILDER_STALL}s, context7=$use_cfg)"
-  progress "stage:$label" 0
+  PROGRESS_TIER="${SELECTED_TIER:-fast}"
+  progress "${PROGRESS_STAGE:-agent}" 0
   [ "$use_cfg" = "1" ] && [ -s "$OC_CFG" ] && cfg_args=(--config "$OC_CFG")
   rm -f "$side"
   OPENCODE_BIN="$OPENCODE_BIN" bash "$REPO_ROOT/_shared/retry_agent.sh" \
@@ -285,7 +332,6 @@ run_agent() {
   if [ "$rc" -ne 0 ]; then
     STAGE_FAILED="${STAGE_FAILED} ${label}"
   fi
-  progress "stage_end:$label:rc=$rc:code=${FAIL_CODE}" 0
   return "$rc"
 }
 
@@ -303,6 +349,9 @@ write_stage1_prompt() {
     printf '=== SKILL: qa-verifier ===\n%s\n\n' "$QA_TEXT"
     if [ -n "$MEMORY_TEXT" ]; then
       printf '=== AGENT MEMORY: generic lessons, never repeat them ===\n%s\n\n' "$MEMORY_TEXT"
+    fi
+    if [ -f "$WORK_DIR/STRUCTURE_MAP.md" ]; then
+      printf '=== STATIC STRUCTURE MAP (incremental project, read-only snapshot) ===\n%s\n\n' "$(cat "$WORK_DIR/STRUCTURE_MAP.md")"
     fi
     printf '%s\n\n' "$READ_GATE"
     cat <<'STATIC'
@@ -354,6 +403,9 @@ write_stage2_prompt() {
     printf '=== SKILL: qa-verifier ===\n%s\n\n' "$QA_TEXT"
     if [ -n "$MEMORY_TEXT" ]; then
       printf '=== AGENT MEMORY: generic lessons, never repeat them ===\n%s\n\n' "$MEMORY_TEXT"
+    fi
+    if [ -f "$WORK_DIR/STRUCTURE_MAP.md" ]; then
+      printf '=== STATIC STRUCTURE MAP (incremental project, read-only snapshot) ===\n%s\n\n' "$(cat "$WORK_DIR/STRUCTURE_MAP.md")"
     fi
     printf '%s\n\n' "$READ_GATE"
     cat <<'STATIC'
@@ -448,6 +500,10 @@ write_oc_cfg
 select_stage_model architect
 MODEL="$SELECTED_MODEL"
 FALLBACK_MODEL="$SELECTED_FALLBACK"
+PROGRESS_STEP_INDEX=1
+PROGRESS_STEP_LABEL="architect"
+PROGRESS_STAGE="architect"
+PROGRESS_TIER="$SELECTED_TIER"
 SPEC_OK=0
 for attempt in 1 2; do
   write_stage1_prompt
@@ -523,6 +579,10 @@ PYGEN
 select_stage_model builder
 MODEL="$SELECTED_MODEL"
 FALLBACK_MODEL="$SELECTED_FALLBACK"
+PROGRESS_STEP_INDEX=2
+PROGRESS_STEP_LABEL="builder"
+PROGRESS_STAGE="builder"
+PROGRESS_TIER="$SELECTED_TIER"
 write_stage2_prompt
 run_agent "$WORK_DIR/.prompt_stage2.txt" "builder" 1 "$BUILDER_TIMEOUT"
 ensure_preview_contract
@@ -736,21 +796,32 @@ for attempt in 0 1 2; do
     log "REPAIR ITERATION $attempt/2"
     failures="$(collect_failures)"
     # Self-improving loop: one generic, deduped lesson per repair shape.
-    python3 "$REPO_ROOT/_shared/learn.py"       --qa-report "$WORK_DIR/qa_report.json"       --build-log "$BUILD_LOG"       --code "$FAIL_CODE" --stage "repair $attempt"       --out /tmp/artgen_lessons.md >>"$BUILD_LOG" 2>&1 || true
+    python3 "$REPO_ROOT/_shared/learn.py" --qa-report "$WORK_DIR/qa_report.json" --build-log "$BUILD_LOG" --task-type "$TASK_TYPE" --code "$FAIL_CODE" --stage "repair $attempt" --out /tmp/artgen_lessons.md >>"$BUILD_LOG" 2>&1 || true
     if [ "$attempt" -eq 1 ]; then
       select_stage_model repair_1
+      PROGRESS_STEP_INDEX=4
+      PROGRESS_STEP_LABEL="repair_1"
     else
       select_stage_model repair_final
+      PROGRESS_STEP_INDEX=5
+      PROGRESS_STEP_LABEL="repair_2"
     fi
     MODEL="$SELECTED_MODEL"
     FALLBACK_MODEL="$SELECTED_FALLBACK"
+    PROGRESS_STAGE="repair"
+    PROGRESS_TIER="$SELECTED_TIER"
     write_repair_prompt "$failures"
-    run_agent "$WORK_DIR/.prompt_repair.txt" "repair $attempt" 0 "$REPAIR_TIMEOUT"
+    run_agent "$WORK_DIR/.prompt_repair.txt" "repair $attempt" 1 "$REPAIR_TIMEOUT"
     ensure_preview_contract
   fi
 
   hr
+  PROGRESS_STEP_INDEX=3
+  PROGRESS_STEP_LABEL="verify"
+  PROGRESS_STAGE="verify"
+  PROGRESS_TIER="${SELECTED_TIER:-fast}"
   log "VERIFY (attempt $((attempt + 1))/3)"
+  progress "verify" 0
   if verify_once; then
     VERIFIED=1
     break
@@ -821,6 +892,7 @@ tar \
   --exclude='*.log' \
   --exclude='.server.pid' \
   --exclude='.prompt_*' \
+  --exclude='STRUCTURE_MAP.md' \
   --exclude='STATUS' \
   -czf "$ARCHIVE" -C "$(dirname "$WORK_DIR")" "$(basename "$WORK_DIR")" 2>>"$BUILD_LOG" || true
 

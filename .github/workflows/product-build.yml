@@ -141,6 +141,42 @@ jobs:
             echo "WARN: memory clone failed (building without past lessons)"
           ls /tmp/artgen_memory/learnings 2>/dev/null || true
 
+      - name: Start read-only live watcher (background)
+        if: inputs.task_type == 'web_3d' || inputs.task_type == 'fullstack' || inputs.task_type == 'bot'
+        env:
+          TASK_ID: ${{ inputs.task_id }}
+          PROJECT_NAME: ${{ inputs.project_name }}
+          APPS_SCRIPT_URL: ${{ secrets.APPS_SCRIPT_URL }}
+          APPS_SCRIPT_TOKEN: ${{ secrets.APPS_SCRIPT_TOKEN }}
+        run: |
+          set -uo pipefail
+          LOG_DIR="/tmp/product_work/${PROJECT_NAME}"
+          LOG="${LOG_DIR}/build.log"
+          mkdir -p "$LOG_DIR"
+          touch "$LOG"
+          WATCH_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
+          echo "::add-mask::$WATCH_TOKEN"
+          ( umask 077; printf '%s' "$WATCH_TOKEN" > /tmp/watch_token )
+          nohup python3 _shared/live_watch.py --log "$LOG" --port 8765 >/tmp/live_watch.log 2>&1 &
+          echo $! > /tmp/live_watch.pid
+          # Tunnel + the ONE attach TASK_PROGRESS run fully in the background:
+          # a slow/rate-limited tunnel adds zero startup delay to the build.
+          cat > /tmp/watch_attach.sh <<'SH'
+          #!/usr/bin/env bash
+          set -uo pipefail
+          bash _shared/tunnel_mgr.sh start watch16 8765 >/tmp/watch_tunnel.log 2>&1 || exit 0
+          URL="$(cat /tmp/cf_watch16.url 2>/dev/null || true)"
+          PIN="$(cat /tmp/watch_token 2>/dev/null || true)"
+          [ -n "$URL" ] && [ -n "$PIN" ] || exit 0
+          SAFE_TASK="$(printf '%s' "${TASK_ID:-product-build}" | tr -cd 'A-Za-z0-9._:-')"
+          [ -n "$SAFE_TASK" ] || SAFE_TASK="product-build"
+          SAFE_PROJECT="$(printf '%s' "${PROJECT_NAME:-}" | tr -cd 'A-Za-z0-9_-')"
+          BODY="$(printf '{"event_type":"TASK_PROGRESS","task_id":"%s","stage":"starting","elapsed_sec":0,"attach_url":"%s","attach_pin":"%s","mode":"PRODUCT_BUILD","project_name":"%s","source":"product-build"}' "$SAFE_TASK" "$URL" "$PIN" "$SAFE_PROJECT")"
+          timeout 25 bash _shared/callback.sh post "$BODY" >/dev/null 2>&1 || true
+          SH
+          nohup bash /tmp/watch_attach.sh >/tmp/watch_attach.log 2>&1 &
+          echo "LIVE_WATCH_STARTED=1 (background; tunnel attach is best-effort)"
+
       - name: Senior agent (architect -> builder -> QA)
         id: senior_agent
         if: inputs.task_type == 'web_3d' || inputs.task_type == 'fullstack' || inputs.task_type == 'bot'
@@ -471,3 +507,21 @@ jobs:
             if [ -n "${APK_URL:-}" ]; then echo "- apk: ${APK_URL}"; fi
             echo "- qa: /tmp/product_work/${{ inputs.project_name }}/qa_report.json"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Stop live watcher (cleanup)
+        if: always()
+        run: |
+          set +e
+          if [ -f /tmp/watch_attach.sh ]; then pkill -f "/tmp/watch_attach.sh" 2>/dev/null || true; fi
+          bash _shared/tunnel_mgr.sh stop watch16 >/dev/null 2>&1 || true
+          if [ -f /tmp/live_watch.pid ]; then
+            PID="$(cat /tmp/live_watch.pid 2>/dev/null || true)"
+            if [ -n "$PID" ]; then
+              kill "$PID" 2>/dev/null || true
+              for i in 1 2 3; do kill -0 "$PID" 2>/dev/null || break; sleep 0.5; done
+              kill -9 "$PID" 2>/dev/null || true
+            fi
+          fi
+          rm -rf /tmp/watch_token /tmp/watch_attach.sh /tmp/live_watch.pid /tmp/live_watch.log \
+            /tmp/watch_attach.log /tmp/watch_tunnel.log /tmp/cf_watch16.*
+          echo "LIVE_WATCH_STOPPED"

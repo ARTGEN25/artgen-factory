@@ -6,8 +6,12 @@ paths, or secrets. This helper classifies the *shape* of a failure and writes
 one short, reusable line per lesson.
 
     python3 _shared/learn.py --qa-report /tmp/product_work/app/qa_report.json \
-        --build-log /tmp/product_work/app/build.log \
+        --build-log /tmp/product_work/app/build.log --task-type web_3d \
         --code ERR_QA --stage repair --out /tmp/artgen_lessons.md
+
+Every new lesson is tagged `[type:<task_type>] [code:<code>]` so
+`_shared/learn_select.py` can rank relevant lessons instead of blindly taking
+the oldest bytes of the memory file.
 
 Exit code is always 0: a learning hiccup must never fail a build.
 """
@@ -134,10 +138,22 @@ def write_lessons(path, lessons):
     return len(new)
 
 
+def _tag_value(raw, default):
+    clean = re.sub(r"[^A-Za-z0-9_-]+", "_", str(raw or "").strip()).strip("_")
+    return clean[:32] or default
+
+
+def tag_lessons(lessons, task_type, code):
+    ttag = _tag_value(task_type, "generic")
+    ctag = _tag_value(str(code or "").upper(), "NONE")
+    return ["[type:%s] [code:%s] %s" % (ttag, ctag, lesson) for lesson in lessons]
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="generic QA lessons")
     ap.add_argument("--qa-report", default="")
     ap.add_argument("--build-log", default="")
+    ap.add_argument("--task-type", default="generic")
     ap.add_argument("--code", default="")
     ap.add_argument("--stage", default="repair")
     ap.add_argument("--out", default="/tmp/artgen_lessons.md")
@@ -147,8 +163,9 @@ def main(argv=None):
         qa_signals(load_json(args.qa_report)),
         build_signals(args.build_log),
     ]))
-    lessons = pick_lessons(text, args.code.strip().upper())
-    write_lessons(args.out, lessons)
+    code = args.code.strip().upper()
+    lessons = pick_lessons(text, code)
+    write_lessons(args.out, tag_lessons(lessons, args.task_type, code))
     return 0
 
 

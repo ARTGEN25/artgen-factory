@@ -98,6 +98,37 @@ jobs:
           git checkout -B "$BRANCH" origin/main
           echo "AGENT_BRANCH=$BRANCH"
 
+      - name: Start read-only live watcher (background)
+        env:
+          TASK_ID: ${{ inputs.task_id }}
+          APPS_SCRIPT_URL: ${{ secrets.APPS_SCRIPT_URL }}
+          APPS_SCRIPT_TOKEN: ${{ secrets.APPS_SCRIPT_TOKEN }}
+        run: |
+          set -uo pipefail
+          LOG="/tmp/artgen_run.log"
+          : > "$LOG"
+          WATCH_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
+          echo "::add-mask::$WATCH_TOKEN"
+          ( umask 077; printf '%s' "$WATCH_TOKEN" > /tmp/watch_token )
+          nohup python3 _shared/live_watch.py --log "$LOG" --port 8765 >/tmp/live_watch.log 2>&1 &
+          echo $! > /tmp/live_watch.pid
+          # Tunnel + the ONE attach TASK_PROGRESS run fully in the background:
+          # a slow/rate-limited tunnel adds zero startup delay to the agent.
+          cat > /tmp/watch_attach.sh <<'SH'
+          #!/usr/bin/env bash
+          set -uo pipefail
+          bash _shared/tunnel_mgr.sh start watch16 8765 >/tmp/watch_tunnel.log 2>&1 || exit 0
+          URL="$(cat /tmp/cf_watch16.url 2>/dev/null || true)"
+          PIN="$(cat /tmp/watch_token 2>/dev/null || true)"
+          [ -n "$URL" ] && [ -n "$PIN" ] || exit 0
+          SAFE_TASK="$(printf '%s' "${TASK_ID:-agent}" | tr -cd 'A-Za-z0-9._:-')"
+          [ -n "$SAFE_TASK" ] || SAFE_TASK="agent"
+          BODY="$(printf '{"event_type":"TASK_PROGRESS","task_id":"%s","stage":"starting","elapsed_sec":0,"attach_url":"%s","attach_pin":"%s","mode":"AGENT","source":"agent-workflow"}' "$SAFE_TASK" "$URL" "$PIN")"
+          timeout 25 bash _shared/callback.sh post "$BODY" >/dev/null 2>&1 || true
+          SH
+          nohup bash /tmp/watch_attach.sh >/tmp/watch_attach.log 2>&1 &
+          echo "LIVE_WATCH_STARTED=1 (background; tunnel attach is best-effort)"
+
       - name: Run AGENT
         id: agent
         env:
@@ -114,6 +145,7 @@ jobs:
           set -uo pipefail
           git config user.name "artgen-bot"
           git config user.email "artgen-bot@users.noreply.github.com"
+          bash _shared/progress_emit.sh starting 1 5 starting fast >/dev/null 2>&1 || true
           curl -fsSL --max-time 180 https://opencode.ai/v2/install | bash
 
           # Stakes-aware tiering: default/auto input asks the Brain QUOTA_CHECK
@@ -133,6 +165,9 @@ jobs:
           fi
 
           printf '%s' "$PAYLOAD" > /tmp/agent_prompt.txt
+          TIER_VALUE="fast"
+          [ "$AGENT_MODEL" = "${STRONG_MODEL:-google/gemini-3.8-flash}" ] && TIER_VALUE="strong"
+          bash _shared/progress_emit.sh agent 2 5 agent_running "$TIER_VALUE" >/dev/null 2>&1 || true
           # retry_agent.sh bounds each attempt, retries only transient failures
           # and records the outcome in /tmp/artgen_diag.stage as DIAG_CODE.
           RC=0
@@ -141,6 +176,7 @@ jobs:
             --timeout "$AGENT_TIMEOUT" --max-attempts 2 --model "$AGENT_MODEL" \
             --fallback "$AGENT_FALLBACK" \
             --log /tmp/artgen_run.log --side /tmp/artgen_diag.stage || RC=$?
+          bash _shared/progress_emit.sh agent_done 3 5 agent_complete "$TIER_VALUE" >/dev/null 2>&1 || true
           exit "$RC"
 
       - name: Agent summary
@@ -163,6 +199,8 @@ jobs:
           TASK_ID: ${{ inputs.task_id }}
           RUN_ID: ${{ github.run_id }}
           AGENT_OUTCOME: ${{ steps.agent.outcome }}
+          APPS_SCRIPT_URL: ${{ secrets.APPS_SCRIPT_URL }}
+          APPS_SCRIPT_TOKEN: ${{ secrets.APPS_SCRIPT_TOKEN }}
         run: |
           set -uo pipefail
           git config user.name "artgen-bot"
@@ -193,6 +231,9 @@ jobs:
             } > /tmp/gate.stage
             echo "--- gate outcome ---"
             cat /tmp/gate.stage
+            if [ -n "${OUTCOME:-}" ]; then
+              bash _shared/progress_emit.sh gate 4 5 "gate_${OUTCOME}" fast >/dev/null 2>&1 || true
+            fi
           }
 
           if [ -n "$(git status --porcelain)" ]; then
@@ -246,6 +287,8 @@ jobs:
             echo "- Pre-merge gate: **$GATE** — ${GATE_DETAIL}"
             echo "- runner.yml blob: \`$GOT_BLOB\`"
             echo "- Commit: \`$(git rev-parse --short HEAD)\`"
+            echo ""
+            echo "ARTGEN_TASK_ID=${TASK_ID:-$RUN_ID}"
           } > "$BODY_FILE"
           if PR_URL="$(gh pr create --base main --head "$BRANCH" \
               --title "agent: ${TASK_ID:-artgen-factory}" --body-file "$BODY_FILE" 2>/tmp/pr.err)"; then
@@ -270,21 +313,12 @@ jobs:
             OUTCOME="pr_open_agent_failed"
             MERGE_NOTE="agent step outcome=${AGENT_OUTCOME:-unknown}; PR left open"
           else
-            if gh pr merge "$PR_URL" --squash --delete-branch 2>/tmp/merge.err; then
-              OUTCOME="merged"
-              MERGE_NOTE="squash merged to main"
-              # Keep the branch workflows are dispatched from in lock-step.
-              git fetch origin '+refs/heads/main:refs/remotes/origin/main' -q || true
-              if git push origin origin/main:refs/heads/v2-dev >/dev/null 2>&1; then
-                MERGE_NOTE="$MERGE_NOTE; v2-dev synced"
-              else
-                MERGE_NOTE="$MERGE_NOTE; v2-dev sync FAILED"
-              fi
-            else
-              echo "merge blocked: $(tail -n 5 /tmp/merge.err)"
-              OUTCOME="merge_blocked"
-              MERGE_NOTE="merge blocked (branch protection?): PR left open"
-            fi
+            # Batch B2 Phase 5: NO auto-merge. A passing gate + successful
+            # agent leaves the PR open for explicit human approval. The
+            # closed-PR workflow (agent-pr-sync.yml) pushes origin/main to
+            # v2-dev on merge and reports success/rejected back to the brain.
+            OUTCOME="awaiting_approval"
+            MERGE_NOTE="PR open for human approval (auto-merge disabled)"
           fi
           write_stage
 
@@ -297,12 +331,15 @@ jobs:
           JOB_STATUS: ${{ job.status }}
           RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
         run: |
           set -uo pipefail
           if [ -z "${APPS_SCRIPT_URL:-}" ]; then
             echo "Webhook skipped: APPS_SCRIPT_URL secret is not set"
             exit 0
           fi
+
+          bash _shared/progress_emit.sh report 5 5 finalize fast >/dev/null 2>&1 || true
 
           RESULT_JSON="$(python3 - <<'PY'
           import json, os
@@ -326,11 +363,13 @@ jobs:
           gate_state = gate.get("GATE", "")
           branch = gate.get("BRANCH", "")
 
-          # success only when the change really landed (or there was nothing to
-          # land) AND the job itself succeeded; an open PR is a FAILED verdict
-          # that still carries its PR_URL so a human can pick it up.
+          # Batch B2 Phase 5: a passing gate + successful agent leaves the PR
+          # open awaiting a human decision (NON-terminal WAITING_APPROVAL in
+          # the brain). Rejected/gate-failed PRs stay a failure card.
           if job_status == "success" and outcome in ("merged", "no_changes"):
               status = "success"
+          elif job_status == "success" and outcome == "awaiting_approval":
+              status = "awaiting_approval"
           else:
               status = "failure"
 
@@ -350,7 +389,7 @@ jobs:
               message += " [CODE=ERR_AGENT_MERGE_BLOCKED]"
           elif outcome == "pr_create_failed":
               message += " [CODE=ERR_AGENT_PR]"
-          elif status != "success":
+          elif status == "failure":
               code = ""
               try:
                   with open("/tmp/artgen_diag.stage", "r", encoding="utf-8") as fh:
@@ -381,8 +420,32 @@ jobs:
               "run_url": run_url,
               "full_log": log_tail,
           }
+          if pr_url:
+              payload["pr_url"] = pr_url
+          repo_url = os.environ.get("REPO_URL", "").strip()
+          if repo_url:
+              payload["repo_url"] = repo_url
           print(json.dumps(payload))
           PY
           )"
 
           bash _shared/callback.sh post "$RESULT_JSON"
+
+      - name: Stop live watcher (cleanup)
+        if: always()
+        run: |
+          set +e
+          if [ -f /tmp/watch_attach.sh ]; then pkill -f "/tmp/watch_attach.sh" 2>/dev/null || true; fi
+          bash _shared/tunnel_mgr.sh stop watch16 >/dev/null 2>&1 || true
+          if [ -f /tmp/live_watch.pid ]; then
+            PID="$(cat /tmp/live_watch.pid 2>/dev/null || true)"
+            if [ -n "$PID" ]; then
+              kill "$PID" 2>/dev/null || true
+              for i in 1 2 3; do kill -0 "$PID" 2>/dev/null || break; sleep 0.5; done
+              kill -9 "$PID" 2>/dev/null || true
+            fi
+          fi
+          rm -rf /tmp/watch_token /tmp/watch_attach.sh /tmp/live_watch.pid /tmp/live_watch.log \
+            /tmp/watch_attach.log /tmp/watch_tunnel.log /tmp/cf_watch16.* \
+            /tmp/artgen_progress.key /tmp/artgen_progress.ts /tmp/artgen_progress.start
+          echo "LIVE_WATCH_STOPPED"

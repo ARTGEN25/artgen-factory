@@ -1,0 +1,106 @@
+name: Agent PR Sync
+
+# Batch B2 Phase 5 — human approval gate for AGENT PRs.
+#
+# agent.yml no longer auto-merges: a passing gate + successful agent leaves the
+# PR open and reports status=awaiting_approval. This workflow fires only when
+# an agent branch PR (head agent/task-*) targeting main is closed:
+#   * merged     -> push origin/main to v2-dev, report TASK_RESULT success
+#                   (carrying github.run_id + PR URL)
+#   * not merged -> report TASK_RESULT rejected (brain maps to CANCELLED)
+#
+# It never runs for forks (head repo must equal this repo) and never touches
+# runner.yml.
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  contents: write
+  pull-requests: read
+
+jobs:
+  sync:
+    if: >
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.ref == 'main' &&
+      startsWith(github.event.pull_request.head.ref, 'agent/task-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Resolve task id
+        id: meta
+        env:
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -uo pipefail
+          TASK_ID="$(printf '%s\n' "${PR_BODY:-}" | sed -n 's/^ARTGEN_TASK_ID=//p' | head -n 1 | tr -cd 'A-Za-z0-9._:-')"
+          if [ -z "$TASK_ID" ]; then
+            TASK_ID="${HEAD_REF#agent/task-}"
+            TASK_ID="$(printf '%s' "$TASK_ID" | tr -cd 'A-Za-z0-9._:-')"
+          fi
+          [ -n "$TASK_ID" ] || TASK_ID="$(printf '%s' "${HEAD_REF:-}" | tr -cd 'A-Za-z0-9._:-')"
+          echo "TASK_ID=$TASK_ID" >> "$GITHUB_OUTPUT"
+          echo "TASK_RESOLVED=$TASK_ID"
+
+      - name: Sync v2-dev after merge
+        if: github.event.pull_request.merged == true
+        run: |
+          set -euo pipefail
+          git fetch origin '+refs/heads/main:refs/remotes/origin/main' -q
+          git push origin origin/main:refs/heads/v2-dev
+          echo "V2_DEV_SYNCED=1"
+
+      - name: Report PR outcome to ARTGEN Brain
+        env:
+          APPS_SCRIPT_URL: ${{ secrets.APPS_SCRIPT_URL }}
+          APPS_SCRIPT_TOKEN: ${{ secrets.APPS_SCRIPT_TOKEN }}
+          TASK_ID: ${{ steps.meta.outputs.TASK_ID }}
+          MERGED: ${{ github.event.pull_request.merged }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          set -uo pipefail
+          if [ -z "${APPS_SCRIPT_URL:-}" ] || [ -z "${APPS_SCRIPT_TOKEN:-}" ]; then
+            echo "Webhook skipped: APPS_SCRIPT_URL/TOKEN secret is not set"
+            exit 0
+          fi
+          RESULT_JSON="$(python3 - <<'PY'
+          import json, os
+
+          task_id = (os.environ.get("TASK_ID") or "").strip() or "agent-task"
+          merged = str(os.environ.get("MERGED") or "").strip().lower() == "true"
+          pr_url = (os.environ.get("PR_URL") or "").strip()
+          run_id = (os.environ.get("RUN_ID") or "").strip()
+          run_url = (os.environ.get("RUN_URL") or "").strip()
+          repo_url = (os.environ.get("REPO_URL") or "").strip()
+          status = "success" if merged else "rejected"
+          summary = "PR merged to main; v2-dev synced" if merged else "PR closed without merge"
+          if pr_url:
+              summary += "\nPR_URL: " + pr_url
+          payload = {
+              "event_type": "TASK_RESULT",
+              "source": task_id,
+              "task_id": task_id,
+              "run_id": run_id,
+              "mode": "AGENT",
+              "status": status,
+              "summary": summary,
+              "run_url": run_url,
+              "pr_url": pr_url,
+              "repo_url": repo_url,
+          }
+          print(json.dumps(payload))
+          PY
+          )"
+          bash _shared/callback.sh post "$RESULT_JSON" || echo "WARN: TASK_RESULT callback failed"

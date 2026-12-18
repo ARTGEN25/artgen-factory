@@ -38,7 +38,8 @@ MEMORY_DIR="${ARTGEN_MEMORY_DIR:-/tmp/artgen_memory}"
 MEMORY_FILE="$MEMORY_DIR/learnings/mistakes_fixed.md"
 MEMORY_TEXT=""
 if [ -f "$MEMORY_FILE" ]; then
-  MEMORY_TEXT="$(head -c 12000 "$MEMORY_FILE" 2>/dev/null || true)"
+  MEMORY_TEXT="$(python3 "$REPO_ROOT/_shared/learn_select.py" "$MEMORY_FILE" "$TASK_TYPE" --max-bytes 8000 2>/dev/null || true)"
+  [ -n "$MEMORY_TEXT" ] || MEMORY_TEXT="$(head -c 8000 "$MEMORY_FILE" 2>/dev/null || true)"
 fi
 READ_GATE='READ GATE: stay inside this project directory. The skills above, the memory block above, and this project'"'"'s own CONTEXT.md/SPEC.md are the only sources. Never copy code or structure from another project.'
 
@@ -324,6 +325,8 @@ JSON
 }
 
 # run_agent <prompt-file> <stage-label> [1 = load the Context7 docs MCP]
+# Batch B2: Context7 is also enabled for repairs (Repair #1/#2), since AndroidX
+# API drift is a common repair failure. A cold/rate-limited MCP never fails.
 # Delegates to _shared/retry_agent.sh: bounded retries on 429/502/503/timeout,
 # automatic model fallback, and /tmp/artgen_diag.json updated every call.
 run_agent() {
@@ -507,9 +510,9 @@ android_apk() {
     if [ "$try" -gt 0 ]; then
       log "REPAIR ITERATION $try/2"
       failures="$(collect_failures)"
-      python3 "$REPO_ROOT/_shared/learn.py"         --qa-report "$WORK_DIR/qa_report.json"         --build-log "$BUILD_LOG"         --code "$FAIL_CODE" --stage "repair $try"         --out /tmp/artgen_lessons.md >>"$BUILD_LOG" 2>&1 || true
+      python3 "$REPO_ROOT/_shared/learn.py" --qa-report "$WORK_DIR/qa_report.json" --build-log "$BUILD_LOG" --task-type "$TASK_TYPE" --code "$FAIL_CODE" --stage "repair $try" --out /tmp/artgen_lessons.md >>"$BUILD_LOG" 2>&1 || true
       write_repair_prompt "$failures"
-      run_agent "$WORK_DIR/.prompt_repair.txt" "repair $try"
+      run_agent "$WORK_DIR/.prompt_repair.txt" "repair $try" 1
     fi
     log "VERIFY (attempt $((try + 1))/3)"
     if gradle_run testDebugUnitTest assembleDebug; then
