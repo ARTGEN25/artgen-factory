@@ -268,6 +268,32 @@ do_post() {
     return 1
   fi
 
+  # Optional machine-readable summary for callers that need a decision (e.g.
+  # model_tier.sh QUOTA_CHECK). Strictly whitelisted keys, never tokens/URLs.
+  if [ "${CALLBACK_POST_JSON:-0}" = "1" ]; then
+    RESP="$resp" python3 - <<'PY'
+import json, os
+
+try:
+    data = json.loads(os.environ.get("RESP", "") or "{}")
+except Exception:
+    data = {}
+if not isinstance(data, dict):
+    data = {}
+inner = data.get("apps_script", data)
+if not isinstance(inner, dict):
+    inner = {}
+out = {}
+for key in ("status", "event", "event_type", "allowed", "reason",
+            "strong_calls", "strong_blocked", "cap"):
+    if key in inner:
+        out[key] = inner[key]
+    elif key in data:
+        out[key] = data[key]
+print("CALLBACK_JSON=" + json.dumps(out, separators=(",", ":")))
+PY
+  fi
+
   echo "CALLBACK_POST_OK"
 }
 

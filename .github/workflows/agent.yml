@@ -103,7 +103,9 @@ jobs:
         env:
           PAYLOAD: ${{ inputs.payload }}
           TASK_ID: ${{ inputs.task_id }}
-          MODEL: ${{ inputs.model }}
+          INPUT_MODEL: ${{ inputs.model }}
+          APPS_SCRIPT_URL: ${{ secrets.APPS_SCRIPT_URL }}
+          APPS_SCRIPT_TOKEN: ${{ secrets.APPS_SCRIPT_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           # Per-attempt budget. Total = AGENT_TIMEOUT * 2 + ~90s overhead must
           # stay under the 45-minute job cap above.
@@ -114,14 +116,30 @@ jobs:
           git config user.email "artgen-bot@users.noreply.github.com"
           curl -fsSL --max-time 180 https://opencode.ai/v2/install | bash
 
+          # Stakes-aware tiering: default/auto input asks the Brain QUOTA_CHECK
+          # and uses the strong model when allowed (or fast on circuit-breaker /
+          # offline). An explicit non-default model override is honored.
+          # shellcheck source=_shared/model_tier.sh
+          . _shared/model_tier.sh
+          if [ -z "${INPUT_MODEL:-}" ] || [ "${INPUT_MODEL:-}" = "auto" ] \
+             || [ "${INPUT_MODEL:-}" = "$FAST_MODEL" ]; then
+            select_stage_model agent
+            AGENT_MODEL="$SELECTED_MODEL"
+            AGENT_FALLBACK="$SELECTED_FALLBACK"
+          else
+            AGENT_MODEL="$INPUT_MODEL"
+            AGENT_FALLBACK="${FALLBACK_MODEL:-$FAST_FALLBACK}"
+            printf 'TIER_SELECTED stage=agent tier=override model=%s reason=explicit_override\n' "$AGENT_MODEL"
+          fi
+
           printf '%s' "$PAYLOAD" > /tmp/agent_prompt.txt
           # retry_agent.sh bounds each attempt, retries only transient failures
           # and records the outcome in /tmp/artgen_diag.stage as DIAG_CODE.
           RC=0
           OPENCODE_BIN="$HOME/.opencode/bin/opencode" bash _shared/retry_agent.sh \
             --stage agent --prompt /tmp/agent_prompt.txt --dir "$GITHUB_WORKSPACE" \
-            --timeout "$AGENT_TIMEOUT" --max-attempts 2 --model "$MODEL" \
-            --fallback "${FALLBACK_MODEL:-opencode/deepseek-v4.1-flash-free}" \
+            --timeout "$AGENT_TIMEOUT" --max-attempts 2 --model "$AGENT_MODEL" \
+            --fallback "$AGENT_FALLBACK" \
             --log /tmp/artgen_run.log --side /tmp/artgen_diag.stage || RC=$?
           exit "$RC"
 

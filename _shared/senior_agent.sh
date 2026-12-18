@@ -72,6 +72,10 @@ mkdir -p "$WORK_DIR"
 log() { printf '[senior] %s\n' "$*" | tee -a "$BUILD_LOG"; }
 hr()  { log "------------------------------------------------------------"; }
 
+# Stakes-aware model tiers + strong-call circuit breaker (Batch B1 Phase 1).
+# shellcheck source=_shared/model_tier.sh
+. "$REPO_ROOT/_shared/model_tier.sh"
+
 # ---------------------------------------------------------------- skill load
 case "$TASK_TYPE" in
   web_3d)    SKILL_NAME="frontend-3d-design"; EXPECT_CANVAS=1 ;;
@@ -378,6 +382,14 @@ SPEC.md. Requirements:
 
 When finished, stop. Stage 3 will install, build, serve and verify your work.
 STATIC
+    echo
+    echo "REQUIRED WORK LOOP: write files -> run -> inspect failures -> fix -> re-check"
+    echo "Run this bounded local checker from the project directory (no server):"
+    printf '  bash "%s/_shared/local_check.sh" "%s" "%s"\n' \
+      "$REPO_ROOT" "$WORK_DIR" "$TASK_TYPE"
+    echo "Inspect the printed last-60-lines failure summary, fix the root cause, and"
+    echo "re-run until it prints LOCAL_CHECK_OK and exits 0 before you finish."
+    echo "Reminder: never leave a background server or watch process running."
     if [ "$INCREMENTAL_MODE" = "1" ]; then
       cat <<'INCR'
 
@@ -433,6 +445,9 @@ log "PROJECT=$PROJECT_NAME TYPE=$TASK_TYPE WORK_DIR=$WORK_DIR SKILL=$SKILL_NAME"
 
 # --------------------------------------------------------------- Stage 1
 write_oc_cfg
+select_stage_model architect
+MODEL="$SELECTED_MODEL"
+FALLBACK_MODEL="$SELECTED_FALLBACK"
 SPEC_OK=0
 for attempt in 1 2; do
   write_stage1_prompt
@@ -505,6 +520,9 @@ PYGEN
   return 0
 }
 
+select_stage_model builder
+MODEL="$SELECTED_MODEL"
+FALLBACK_MODEL="$SELECTED_FALLBACK"
 write_stage2_prompt
 run_agent "$WORK_DIR/.prompt_stage2.txt" "builder" 1 "$BUILDER_TIMEOUT"
 ensure_preview_contract
@@ -719,6 +737,13 @@ for attempt in 0 1 2; do
     failures="$(collect_failures)"
     # Self-improving loop: one generic, deduped lesson per repair shape.
     python3 "$REPO_ROOT/_shared/learn.py"       --qa-report "$WORK_DIR/qa_report.json"       --build-log "$BUILD_LOG"       --code "$FAIL_CODE" --stage "repair $attempt"       --out /tmp/artgen_lessons.md >>"$BUILD_LOG" 2>&1 || true
+    if [ "$attempt" -eq 1 ]; then
+      select_stage_model repair_1
+    else
+      select_stage_model repair_final
+    fi
+    MODEL="$SELECTED_MODEL"
+    FALLBACK_MODEL="$SELECTED_FALLBACK"
     write_repair_prompt "$failures"
     run_agent "$WORK_DIR/.prompt_repair.txt" "repair $attempt" 0 "$REPAIR_TIMEOUT"
     ensure_preview_contract
