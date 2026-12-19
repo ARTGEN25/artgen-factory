@@ -1423,13 +1423,112 @@ def make_app(state: ControlState):
         status, payload = await _handle_resume(state, data)
         return no_store(web.json_response(payload, status=status))
 
+    async def get_credits(request):
+        if not await auth_ok(request):
+            return unauthorized()
+        site_name = str(request.query.get("site_name") or "").strip()
+        try:
+            from cp_ledger import get_ledger
+            ledger = get_ledger(site_name or None)
+        except Exception:
+            return no_store(web.json_response(
+                {"status": "error", "error": "ledger_unavailable"}, status=502))
+        sites = ledger.get("sites") if isinstance(ledger.get("sites"), list) else []
+        available = ledger.get("available") if isinstance(ledger.get("available"), list) else []
+        exhausted = ledger.get("exhausted") if isinstance(ledger.get("exhausted"), list) else []
+        disabled = ledger.get("disabled") if isinstance(ledger.get("disabled"), list) else []
+        return no_store(web.json_response({
+            "status": "ok",
+            "action": "credits",
+            "sites": sites,
+            "available": available,
+            "exhausted": exhausted,
+            "disabled": disabled,
+            "available_count": len(available),
+            "exhausted_count": len(exhausted),
+            "disabled_count": len(disabled),
+            "task_id": state.task_id,
+            "profile_name": state.profile_name,
+        }))
+
+    async def post_consume_credit(request):
+        if not await auth_ok(request):
+            return unauthorized()
+        try:
+            data = await request.json()
+        except Exception:
+            data = {}
+        if not isinstance(data, dict):
+            return no_store(web.json_response(
+                {"status": "error", "error": "invalid json"}, status=400))
+        site_name = str(data.get("site_name") or "").strip()
+        if not site_name:
+            return no_store(web.json_response(
+                {"status": "error", "error": "site_name is required"}, status=400))
+        try:
+            amount = int(data.get("amount", 1))
+        except Exception:
+            return no_store(web.json_response(
+                {"status": "error", "error": "invalid amount"}, status=400))
+        if amount < 1 or amount > 10000:
+            return no_store(web.json_response(
+                {"status": "error", "error": "invalid amount"}, status=400))
+        try:
+            from cp_ledger import consume_credit
+            allowed, info = consume_credit(site_name, amount)
+            if not isinstance(info, dict):
+                info = {}
+        except Exception:
+            return no_store(web.json_response(
+                {"status": "error", "error": "ledger_unavailable"}, status=502))
+        if str(info.get("reason") or "") == "CALLBACK_ERROR" or \
+                str(info.get("reason") or "") == "INVALID_REQUEST":
+            return no_store(web.json_response(
+                {"status": "error", "error": "ledger_unavailable"}, status=502))
+        allowed = bool(allowed)
+        reason = str(info.get("reason") or "")
+        event = "CREDIT_CONSUMED" if allowed else "CREDIT_EXHAUSTED"
+        state._seq += 1
+        entry = {
+            "seq": state._seq,
+            "action": "consume_credit",
+            "event": event,
+            "code": reason or event,
+            "decision": "ALLOW" if allowed else "BLOCK",
+            "ok": allowed,
+            "site_name": site_name,
+            "amount": amount,
+            "remaining": info.get("remaining"),
+            "state": state.state_name(),
+        }
+        if reason:
+            entry["reason"] = reason
+        state.append_audit(entry)
+        payload = {
+            "status": "ok" if allowed else "error",
+            "action": "consume_credit",
+            "allowed": allowed,
+            "event": event,
+            "site_name": site_name,
+            "amount": amount,
+            "remaining": info.get("remaining"),
+            "site": info.get("site"),
+            "state": state.state_name(),
+        }
+        if not allowed:
+            payload["reason"] = reason or "CREDIT_EXHAUSTED"
+            return no_store(web.json_response(payload, status=409))
+        return no_store(web.json_response(payload, status=200))
+
     app = web.Application()
     app.router.add_get("/cp/state", get_state)
     app.router.add_get("/cp/audit", get_audit)
+    app.router.add_get("/cp/credits", get_credits)
     app.router.add_post("/cp/allow_domain", post_allow_domain)
     app.router.add_post("/cp/action", post_action)
     app.router.add_post("/cp/pause", post_pause)
     app.router.add_post("/cp/resume", post_resume)
+    app.router.add_post("/cp/consume_credit", post_consume_credit)
     return app
 
 

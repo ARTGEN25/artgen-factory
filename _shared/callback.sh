@@ -286,7 +286,9 @@ if not isinstance(inner, dict):
     inner = {}
 out = {}
 for key in ("status", "event", "event_type", "allowed", "reason",
-            "strong_calls", "strong_blocked", "cap"):
+            "strong_calls", "strong_blocked", "cap",
+            "remaining", "site", "site_name", "quota_period",
+            "quota_limit", "quota_used"):
     if key in inner:
         out[key] = inner[key]
     elif key in data:
