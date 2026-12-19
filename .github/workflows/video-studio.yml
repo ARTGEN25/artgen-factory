@@ -55,6 +55,7 @@ jobs:
       FORMAT_IN: ${{ inputs.format }}
       RAW_FOLDER: ${{ inputs.raw_folder }}
       MODEL: opencode/deepseek-v4.1-flash-free
+      VIDEO_ALLOWED_DOMAINS: ${{ vars.VIDEO_ALLOWED_DOMAINS }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -104,13 +105,14 @@ jobs:
 
           have_ffmpeg || { echo "FFMPEG_MISSING"; exit 1; }
 
-          python3 -m pip install --quiet --disable-pip-version-check edge-tts
+          python3 -m pip install --quiet --disable-pip-version-check edge-tts pillow numpy
 
           CHROME="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser || true)"
           echo "CHROME_BIN=$CHROME" >> "$GITHUB_ENV"
 
           ffmpeg -version 2>&1 | head -n 1
           python3 -c "import edge_tts, importlib.metadata as m; print('edge_tts', m.version('edge-tts'))"
+          python3 -c "import PIL, numpy; print('PIL', PIL.__version__, 'numpy', numpy.__version__)"
           echo "TOOLS_OK chrome=${CHROME:-none}"
 
       - name: Prepare work dir
@@ -121,7 +123,22 @@ jobs:
           cp -a _shared/video_template/. /tmp/video_work/
           cp _shared/video_audio.py /tmp/video_work/video_audio.py
           cp _shared/stock_media.py /tmp/video_work/stock_media.py
-          chmod +x /tmp/video_work/video_audio.py /tmp/video_work/stock_media.py
+          cp _shared/asset_sourcing.py /tmp/video_work/asset_sourcing.py
+          cp _shared/hf_visuals.py /tmp/video_work/hf_visuals.py
+          cp _shared/kaggle_visuals.py /tmp/video_work/kaggle_visuals.py
+          cp _shared/kaggle_3d.py /tmp/video_work/kaggle_3d.py
+          cp _shared/visual_check.py /tmp/video_work/visual_check.py
+          cp _shared/procedural_fallback.py /tmp/video_work/procedural_fallback.py
+          cp _shared/video_assemble.py /tmp/video_work/video_assemble.py
+          cp _shared/control_plane.py _shared/cp_ladder.py _shared/cp_ledger.py \
+             _shared/site_guidance.py _shared/vision_fallback.py _shared/domain_policy.py \
+             _shared/diag.py /tmp/video_work/
+          cp _shared/callback.sh /tmp/video_work/callback.sh
+          chmod +x /tmp/video_work/video_audio.py /tmp/video_work/stock_media.py \
+            /tmp/video_work/asset_sourcing.py /tmp/video_work/hf_visuals.py \
+            /tmp/video_work/kaggle_visuals.py /tmp/video_work/kaggle_3d.py \
+            /tmp/video_work/visual_check.py /tmp/video_work/procedural_fallback.py \
+            /tmp/video_work/video_assemble.py /tmp/video_work/callback.sh
 
           # Pristine copy of the template sources: the build job restores it if
           # the agent leaves the TSX in a non-compiling state.
@@ -244,6 +261,60 @@ jobs:
           # TASK_RESULT is reported on a different runner.
           mkdir -p /tmp/video_work
           printf '%s\n' "${DIAG_CODE:-ERR_UNKNOWN}" > /tmp/video_work/agent_diag.txt
+
+      - name: Browser control-plane (local, bounded, best effort)
+        continue-on-error: true
+        timeout-minutes: 12
+        run: |
+          set -uo pipefail
+          # Local-only Control-Plane for Video Studio asset sourcing. It never
+          # emits a session-ready event and never takes over the live browser
+          # session; failure just degrades to the deterministic visual tiers.
+          export PROFILE_NAME="${VIDEO_BROWSER_PROFILE:-default}"
+          export BROWSER_AUDIT_TASK="video_${TASK_ID:-$RUN_ID}"
+          export SESSION_MODE=autonomous
+          export BROWSER_SESSION_TTL=7200
+          export ALLOWED_DOMAINS="${VIDEO_ALLOWED_DOMAINS:-}"
+          export BROWSER_START_URL="${VIDEO_BROWSER_START_URL:-about:blank}"
+          export CP_TOKEN_FILE=/tmp/cp.token
+          export CP_URL=http://127.0.0.1:6081
+          export BROWSER_AUDIT_BASE=/tmp
+          export BROWSER_PROFILE_DIR=/tmp/chrome-profile
+          if timeout -k 10 480 bash _shared/browser_boot.sh > /tmp/video_browser_boot.log 2>&1; then
+            echo "CP_BOOT_OK"
+          else
+            echo "CP_BOOT_SKIPPED: continuing without browser control-plane"
+          fi
+          grep -aE "BOOT_STAGE|BROWSER_BOOT|CONTROL_PLANE|AIOHTTP|PROFILE|CHROME_CDP|STREAM" \
+            /tmp/video_browser_boot.log 2>/dev/null | tail -n 10 || true
+
+      - name: Pre-source visual assets (smart routing, best effort)
+        continue-on-error: true
+        timeout-minutes: 18
+        run: |
+          set -uo pipefail
+          [ -x /tmp/video_work/asset_sourcing.py ] || [ -f /tmp/video_work/asset_sourcing.py ] || {
+            echo "ASSET_PRESOURCE_SKIP: helper missing"; exit 0; }
+          [ -s /tmp/video_work/public/storyboard.json ] || {
+            echo "ASSET_PRESOURCE_SKIP: no storyboard yet"; exit 0; }
+          cd /tmp/video_work
+          export CP_URL="${CP_URL:-http://127.0.0.1:6081}"
+          export CP_TOKEN_FILE="${CP_TOKEN_FILE:-/tmp/cp.token}"
+          export BROWSER_AUDIT_BASE=/tmp
+          export BROWSER_PROFILE_DIR=/tmp/chrome-profile
+          export ARTGEN_DIAG_PATH=/tmp/artgen_diag.json
+          if timeout -k 10 840 python3 asset_sourcing.py \
+               --topic "$TOPIC" --aspect "${FORMAT_IN:-9:16}" \
+               --work-dir /tmp/video_work --out-dir /tmp/video_work/public \
+               --storyboard /tmp/video_work/public/storyboard.json \
+               --result-json /tmp/asset_sourcing_result.json \
+               > /tmp/asset_sourcing.log 2>&1; then
+            :
+          else
+            echo "ASSET_PRESOURCE_WARN: smart routing fell back cleanly"
+          fi
+          grep -aE "ASSET_SOURCING_|HF_|KAGGLE_|STOCK_|PROCEDURAL_|CP_|SITE_TIMEOUT" \
+            /tmp/asset_sourcing.log 2>/dev/null | tail -n 10 || true
 
       - name: Checkpoint
         if: always()
@@ -388,10 +459,18 @@ jobs:
           cp _shared/procedural_fallback.py /tmp/video_work/procedural_fallback.py
           cp _shared/diag.py /tmp/video_work/diag.py
           cp _shared/video_assemble.py /tmp/video_work/video_assemble.py
+          cp _shared/asset_sourcing.py /tmp/video_work/asset_sourcing.py
+          cp _shared/control_plane.py _shared/cp_ladder.py _shared/cp_ledger.py \
+             _shared/site_guidance.py _shared/vision_fallback.py _shared/domain_policy.py \
+             /tmp/video_work/
+          cp _shared/callback.sh /tmp/video_work/callback.sh
+          mkdir -p /tmp/video_work/.opencode/skills/video-studio
+          cp -a .opencode/skills/video-studio/. /tmp/video_work/.opencode/skills/video-studio/
           chmod +x /tmp/video_work/video_audio.py /tmp/video_work/stock_media.py \
             /tmp/video_work/hf_visuals.py /tmp/video_work/kaggle_3d.py \
             /tmp/video_work/kaggle_visuals.py /tmp/video_work/visual_check.py \
-            /tmp/video_work/procedural_fallback.py /tmp/video_work/video_assemble.py
+            /tmp/video_work/procedural_fallback.py /tmp/video_work/video_assemble.py \
+            /tmp/video_work/asset_sourcing.py /tmp/video_work/callback.sh
 
           rm -rf /tmp/video_src_pristine
           cp -a /tmp/video_work/src /tmp/video_src_pristine
@@ -573,13 +652,41 @@ jobs:
             echo "VIDEO_CHECK_FAIL: no valid video+audio pair"
           fi
 
-          # Carry the visual route into the ledger summary (HF_FLUX,
-          # KAGGLE_SDXL_TURBO, KAGGLE_BLENDER, PROCEDURAL...).
-          ROUTE="$(python3 -c "import json;print(json.load(open('/tmp/artgen_diag.json')).get('gpu_route',''))" 2>/dev/null || true)"
+          # Carry the visual route + Step-5 routing telemetry into the ledger
+          # summary and log (asset_sourcing.py owns gpu_route/cache_hits/
+          # web_ai_hits/asset_sources in /tmp/artgen_diag.json).
+          ROUTE=""
+          CACHE_HITS=0
+          WEB_AI_HITS=0
+          ASSET_SOURCES="{}"
+          eval "$(python3 - <<'PY'
+          import json, shlex
+          try:
+              d = json.load(open('/tmp/artgen_diag.json', encoding='utf-8'))
+          except Exception:
+              d = {}
+          if not isinstance(d, dict):
+              d = {}
+          print("ROUTE=%s" % shlex.quote(str(d.get('gpu_route') or '')))
+          try:
+              cache_hits = int(d.get('cache_hits') or 0)
+          except Exception:
+              cache_hits = 0
+          try:
+              web_ai_hits = int(d.get('web_ai_hits') or 0)
+          except Exception:
+              web_ai_hits = 0
+          sources = d.get('asset_sources') if isinstance(d.get('asset_sources'), dict) else {}
+          print("CACHE_HITS=%d" % cache_hits)
+          print("WEB_AI_HITS=%d" % web_ai_hits)
+          print("ASSET_SOURCES=%s" % shlex.quote(json.dumps(sources, sort_keys=True, separators=(',', ':'))))
+          PY
+          )"
           if [ -n "${ROUTE:-}" ]; then
             echo " gpu_route=${ROUTE}" >> /tmp/video_summary
             echo "GPU_ROUTE=${ROUTE}"
           fi
+          echo "CACHE_HITS=${CACHE_HITS} WEB_AI_HITS=${WEB_AI_HITS} ASSET_SOURCES=${ASSET_SOURCES}"
 
       - name: Upload to Drive
         if: always()
@@ -623,13 +730,28 @@ jobs:
               summary = ""
           if not summary:
               summary = "video job finished without a validated render"
+          diag = {}
+          try:
+              with open("/tmp/artgen_diag.json", encoding="utf-8") as fh:
+                  loaded = json.load(fh)
+              if isinstance(loaded, dict):
+                  diag = loaded
+          except Exception:
+              diag = {}
+          gpu_route = str(diag.get("gpu_route") or "").strip()[:120]
+          try:
+              cache_hits = int(diag.get("cache_hits") or 0)
+          except Exception:
+              cache_hits = 0
+          try:
+              web_ai_hits = int(diag.get("web_ai_hits") or 0)
+          except Exception:
+              web_ai_hits = 0
+          asset_sources = diag.get("asset_sources")
+          if not isinstance(asset_sources, dict):
+              asset_sources = {}
           if os.environ.get("STATUS") != "OK":
-              code = ""
-              try:
-                  with open("/tmp/artgen_diag.json", encoding="utf-8") as fh:
-                      code = str(json.load(fh).get("code") or "").strip()
-              except Exception:
-                  code = ""
+              code = str(diag.get("code") or "").strip()
               if not code or code == "OK":
                   try:
                       with open("/tmp/video_work/agent_diag.txt", encoding="utf-8") as fh:
@@ -647,6 +769,12 @@ jobs:
               "source": "video-studio",
               "status": os.environ.get("STATUS", "FAILED"),
               "summary": summary[:900],
+              # Step 5 smart visual routing telemetry (optional top-level
+              # fields forwarded by the gateway and folded into the ledger).
+              "gpu_route": gpu_route,
+              "cache_hits": cache_hits,
+              "web_ai_hits": web_ai_hits,
+              "asset_sources": asset_sources,
               "run_url": "https://github.com/%s/actions/runs/%s" % (
                   os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("RUN_ID", "")),
           }

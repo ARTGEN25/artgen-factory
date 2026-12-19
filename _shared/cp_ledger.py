@@ -480,11 +480,11 @@ def pick_available_site(preferred_sites: Optional[Any] = None,
         status = str(site.get("status") or "").strip().upper()
         if status in ("EXHAUSTED", "DISABLED"):
             continue
-        if status != "AVAILABLE":
-            limit = _int(site.get("quota_limit"), 0)
-            used = _int(site.get("quota_used"), 0)
-            if limit > 0 and used >= limit:
-                continue
+        limit = _int(site.get("quota_limit"), 0)
+        used = _int(site.get("quota_used"), 0)
+        # A full row is unusable even if its stored status is stale AVAILABLE.
+        if limit > 0 and used >= limit:
+            continue
         by_name[name.lower()] = site
 
     preferred: List[str] = []

@@ -16,6 +16,7 @@ set -uo pipefail
 WORKDIR="${WORKDIR:-/tmp/video_work}"
 TOPIC="${TOPIC:-}"
 FORMAT_IN="${FORMAT_IN:-9:16}"
+BUILD_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 log() { echo "VIDEO_BUILD: $*"; }
 fail() { echo "VIDEO_BUILD_FAIL: $*" >&2; exit 1; }
@@ -530,22 +531,17 @@ log "audio bytes=$(wc -c < public/voice.mp3) words=$(python3 -c 'import json;pri
 
 
 # ---------------------------------------------------------------------------
-# 5. Smart visual pipeline: HF first -> validate -> Kaggle T4 fill -> procedural.
-#    HF ZeroGPU answers in ~20-35s. Whatever it still leaves missing (quota,
-#    moderation, timeout) is offered to a single Kaggle T4 kernel, which can do
-#    SDXL-Turbo stills and the Blender shot in the same GPU slot. Only when both
-#    routes deliver nothing does the rich procedural fallback take over.
+# 5. Smart visual pipeline: asset cache -> Credit_Ledger free web-AI ->
+#    HF ZeroGPU -> Kaggle T4 -> stock -> procedural. asset_sourcing.py owns
+#    the tier order, validates every candidate with visual_check.py, consumes
+#    credit only after validation, and persists routing telemetry
+#    (gpu_route/cache_hits/web_ai_hits/asset_sources) into /tmp/artgen_diag.json.
+#    A pre-warmed profile/Control-Plane env (CP_URL/CP_TOKEN_FILE) is used as
+#    inherited; when absent or paused the router fails fast to the GPU/stock/
+#    procedural tiers. Remaining storyboard scenes still get the deterministic
+#    HF/Kaggle fill, and the procedural fallback guarantees a moving frame.
 # ---------------------------------------------------------------------------
-HF_PID=""
-if [ -f hf_visuals.py ]; then
-  log "hf_visuals start"
-  ( python3 hf_visuals.py > /tmp/hf_visuals.log 2>&1 ) &
-  HF_PID=$!
-else
-  echo "HF_VISUALS_SKIP reason=module_missing" > /tmp/hf_visuals.log
-fi
-
-# Typecheck runs while the ZeroGPU call is in flight (unchanged behaviour).
+# Typecheck first: a broken TSX must fail before spending any visual quota.
 if ! npx tsc --noEmit > /tmp/video_tsc.log 2>&1; then
   log "tsc failed; see /tmp/video_tsc.log"
   head -n 20 /tmp/video_tsc.log >&2 || true
@@ -565,25 +561,89 @@ else
   log "tsc ok"
 fi
 
-if [ -n "$HF_PID" ]; then
-  wait "$HF_PID" || log "hf_visuals worker failed (non-fatal)"
+DIAG_PATH="${ARTGEN_DIAG_PATH:-/tmp/artgen_diag.json}"
+ROUTER_RESULT=/tmp/asset_sourcing_result.json
+ROUTER_LOG=/tmp/asset_sourcing.log
+ROUTER_PY=""
+if [ -f asset_sourcing.py ]; then
+  ROUTER_PY="$(pwd)/asset_sourcing.py"
+elif [ -f "$BUILD_SCRIPT_DIR/asset_sourcing.py" ]; then
+  ROUTER_PY="$BUILD_SCRIPT_DIR/asset_sourcing.py"
 fi
-log "hf=$(grep -aE 'HF_FLUX_IMAGES=|HF_I2V_CLIPS=|HF_VISUALS_SKIP' /tmp/hf_visuals.log | tail -n 2 | tr '\n' ' ')"
+ROUTER_ROUTE=""
+ROUTER_GPU_ROUTE=""
+ROUTER_CACHE_HITS=0
+ROUTER_WEB_AI_HITS=0
+ROUTER_ASSET_SOURCES="{}"
+ROUTER_TRIED_HF=0
+ROUTER_TRIED_KAGGLE=0
 
-# Gate every HF still. Black/white/HTML files are deleted here so the assembler
-# can never pick them up; Kaggle then sees those scenes as missing.
+# Pre-warmed profile/CP env is inherited when enabled; never await a paused CP.
+if [ -n "${CP_TOKEN_FILE:-}" ] && [ -f "$CP_TOKEN_FILE" ] && [ -z "${CP_URL:-}" ]; then
+  export CP_URL="http://127.0.0.1:6081"
+fi
+
+if [ -n "$ROUTER_PY" ]; then
+  log "asset_sourcing start"
+  rm -f "$ROUTER_RESULT"
+  if ARTGEN_DIAG_PATH="$DIAG_PATH" \
+     timeout -k 15 "${ASSET_SOURCING_TIMEOUT_SEC:-2400}" \
+     python3 "$ROUTER_PY" \
+       --topic "$TOPIC" --aspect "$FORMAT_IN" \
+       --style "${VISUAL_STYLE:-3D Pixar-style cinematic}" \
+       --work-dir "$WORKDIR" --out-dir "$WORKDIR/public" \
+       --storyboard "$WORKDIR/public/storyboard.json" \
+       --result-json "$ROUTER_RESULT" --diag "$DIAG_PATH" \
+       > "$ROUTER_LOG" 2>&1; then
+    :
+  else
+    log "asset_sourcing failed (non-fatal); continuing fallback pipeline"
+  fi
+  grep -aE "ASSET_SOURCING_|HF_|KAGGLE_|STOCK_|PROCEDURAL_|CP_|SITE_TIMEOUT" \
+    "$ROUTER_LOG" | tail -n 12 || true
+else
+  echo "ASSET_SOURCING_SKIP reason=module_missing" > "$ROUTER_LOG"
+  log "asset_sourcing.py missing; using legacy GPU fill"
+fi
+
+if [ -s "$ROUTER_RESULT" ]; then
+  eval "$(python3 - "$ROUTER_RESULT" <<'PY'
+import json, shlex, sys
+try:
+    r = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    r = {}
+if not isinstance(r, dict):
+    r = {}
+attempts = r.get("attempts") if isinstance(r.get("attempts"), list) else []
+tiers = set()
+for item in attempts:
+    if isinstance(item, dict) and str(item.get("tier") or "").strip():
+        tiers.add(str(item.get("tier")).strip())
+sources = r.get("asset_sources") if isinstance(r.get("asset_sources"), dict) else {}
+print("ROUTER_ROUTE=%s" % shlex.quote(str(r.get("route") or "")))
+print("ROUTER_GPU_ROUTE=%s" % shlex.quote(str(r.get("gpu_route") or r.get("route") or "")))
+print("ROUTER_CACHE_HITS=%d" % int(r.get("cache_hits") or 0))
+print("ROUTER_WEB_AI_HITS=%d" % int(r.get("web_ai_hits") or 0))
+print("ROUTER_ASSET_SOURCES=%s" % shlex.quote(json.dumps(sources, sort_keys=True, separators=(",", ":"))))
+print("ROUTER_TRIED_HF=%d" % (1 if "hf_zerogpu" in tiers else 0))
+print("ROUTER_TRIED_KAGGLE=%d" % (1 if "kaggle_t4" in tiers else 0))
+PY
+)"
+  log "asset_route=${ROUTER_ROUTE:-none} cache_hits=$ROUTER_CACHE_HITS web_ai_hits=$ROUTER_WEB_AI_HITS tried_hf=$ROUTER_TRIED_HF tried_kaggle=$ROUTER_TRIED_KAGGLE sources=$ROUTER_ASSET_SOURCES"
+else
+  log "asset_route none (router result missing)"
+fi
+
+# Gate every HF/legacy still. Black/white/HTML files are deleted here so the
+# assembler can never pick them up; Kaggle then sees those scenes as missing.
 if [ -f visual_check.py ] && [ -d public/assets ]; then
   python3 visual_check.py sweep --kind image --dir public/assets --prefix hf_scene_ \
     > /tmp/visual_check_hf.log 2>&1 || true
-  grep -aE "VISUAL_CHECK=REJECT|VISUAL_CHECK_SWEEP|VISUAL_REMOVED" \
-    /tmp/visual_check_hf.log | tail -n 8 || true
-
-  # I2V clips are media too: a black 3.5 s mp4 would outrank a good still in
-  # the assembler, so it must pass the same pixel-variance gate.
   python3 visual_check.py sweep --kind video --dir public/assets --prefix hf_scene_ \
     > /tmp/visual_check_i2v.log 2>&1 || true
   grep -aE "VISUAL_CHECK=REJECT|VISUAL_CHECK_SWEEP|VISUAL_REMOVED" \
-    /tmp/visual_check_i2v.log | tail -n 4 || true
+    /tmp/visual_check_hf.log /tmp/visual_check_i2v.log | tail -n 8 || true
 fi
 
 vis_plan() {
@@ -596,19 +656,58 @@ except Exception:
 scenes = story.get("scenes") or []
 prompts = [i for i, s in enumerate(scenes)
            if isinstance(s, dict) and str(s.get("visual_prompt") or "").strip()]
-valid = sum(1 for i in prompts
-            if os.path.isfile("public/assets/hf_scene_%d.png" % i))
+
+def scene_ok(i, scene):
+    media = scene.get("media") if isinstance(scene, dict) else None
+    if isinstance(media, dict):
+        src = str(media.get("src") or "").strip().lstrip("/")
+        if src:
+            for base in ("public", "."):
+                if os.path.isfile(os.path.join(base, src)):
+                    return True
+    for name in ("hf_scene_%d.png" % i, "hf_scene_%d.mp4" % i):
+        if os.path.isfile(os.path.join("public", "assets", name)):
+            return True
+    return False
+
+valid = sum(1 for i in prompts if scene_ok(i, scenes[i]))
 blender = 1 if (story.get("blender_3d") is True or any(
     isinstance(s, dict) and s.get("blender_3d") for s in scenes)) else 0
+proc = os.path.join("public", "assets", "proc_fallback.mp4")
+has_proc = 1 if (os.path.isfile(proc) and os.path.getsize(proc) > 4096) else 0
 print("SCENES_WITH_PROMPT=%d" % len(prompts))
 print("HF_VALID_IMAGES=%d" % valid)
 print("MISSING_VISUALS=%d" % max(0, len(prompts) - valid))
 print("BLENDER_WANTED=%d" % blender)
+print("HAS_PROCEDURAL=%d" % has_proc)
 PY
 }
 
 eval "$(vis_plan)"
-log "VIS_PLAN hf_valid=${HF_VALID_IMAGES} missing=${MISSING_VISUALS} blender=${BLENDER_WANTED}"
+log "VIS_PLAN valid=${HF_VALID_IMAGES} missing=${MISSING_VISUALS} blender=${BLENDER_WANTED} router=${ROUTER_ROUTE:-none}"
+
+# Fill remaining storyboard scenes with HF ZeroGPU unless the router already
+# attempted HF for this build.
+if [ "${MISSING_VISUALS:-0}" -gt 0 ] && [ "$ROUTER_TRIED_HF" -eq 0 ] && [ -f hf_visuals.py ]; then
+  log "hf_visuals fill start (valid=${HF_VALID_IMAGES} missing=${MISSING_VISUALS})"
+  timeout -k 10 "${HF_FILL_TIMEOUT_SEC:-420}" python3 hf_visuals.py > /tmp/hf_visuals.log 2>&1 \
+    || log "hf_visuals worker failed (non-fatal)"
+  grep -aE 'HF_FLUX_IMAGES=|HF_I2V_CLIPS=|HF_VISUALS_SKIP|HF_SCENE_SKIP|HF_IMAGE_KEEP' \
+    /tmp/hf_visuals.log | tail -n 3 || true
+  if [ -f visual_check.py ] && [ -d public/assets ]; then
+    python3 visual_check.py sweep --kind image --dir public/assets --prefix hf_scene_ \
+      > /tmp/visual_check_hf.log 2>&1 || true
+    python3 visual_check.py sweep --kind video --dir public/assets --prefix hf_scene_ \
+      > /tmp/visual_check_i2v.log 2>&1 || true
+    grep -aE "VISUAL_CHECK=REJECT|VISUAL_CHECK_SWEEP|VISUAL_REMOVED" \
+      /tmp/visual_check_hf.log /tmp/visual_check_i2v.log | tail -n 8 || true
+  fi
+  eval "$(vis_plan)"
+elif [ "$ROUTER_TRIED_HF" -eq 1 ]; then
+  log "hf_visuals fill skip reason=already_ran"
+else
+  log "hf_visuals fill skip reason=no_missing_images valid=${HF_VALID_IMAGES}"
+fi
 
 KAGGLE_ROUTE="NONE"
 NEED_KAGGLE=0
@@ -616,9 +715,16 @@ NEED_KAGGLE=0
 [ "${HF_VALID_IMAGES:-0}" -lt 2 ] && [ "${MISSING_VISUALS:-0}" -gt 0 ] && NEED_KAGGLE=1
 [ "${BLENDER_WANTED:-0}" -eq 1 ] && NEED_KAGGLE=1
 
+if [ "$ROUTER_TRIED_KAGGLE" -eq 1 ]; then
+  NEED_KAGGLE=0
+  KAGGLE_ROUTE="$(head -n 1 /tmp/gpu_route_kaggle.txt 2>/dev/null || echo NONE)"
+  [ -n "$KAGGLE_ROUTE" ] || KAGGLE_ROUTE="NONE"
+  log "kaggle_visuals skip reason=already_ran route=$KAGGLE_ROUTE"
+fi
+
 if [ "$NEED_KAGGLE" -eq 1 ] && [ -f kaggle_visuals.py ]; then
-  log "kaggle_visuals start (hf_valid=${HF_VALID_IMAGES} missing=${MISSING_VISUALS} blender=${BLENDER_WANTED})"
-  python3 kaggle_visuals.py > /tmp/kaggle_visuals.log 2>&1 \
+  log "kaggle_visuals start (valid=${HF_VALID_IMAGES} missing=${MISSING_VISUALS} blender=${BLENDER_WANTED})"
+  timeout -k 10 "${KAGGLE_FILL_TIMEOUT_SEC:-1140}" python3 kaggle_visuals.py > /tmp/kaggle_visuals.log 2>&1 \
     || log "kaggle_visuals failed (non-fatal)"
   grep -aE "KAGGLE_VISUALS|GPU_ROUTE|KAGGLE_3D_CLEANED|SDXL_|BLENDER_" \
     /tmp/kaggle_visuals.log | tail -n 14 || true
@@ -626,8 +732,8 @@ if [ "$NEED_KAGGLE" -eq 1 ] && [ -f kaggle_visuals.py ]; then
   [ -n "$KAGGLE_ROUTE" ] || KAGGLE_ROUTE="NONE"
 elif [ "$NEED_KAGGLE" -eq 1 ]; then
   log "kaggle_visuals.py missing; skipping GPU fill"
-else
-  log "kaggle_visuals skip reason=enough_hf_images hf_valid=${HF_VALID_IMAGES}"
+elif [ "$ROUTER_TRIED_KAGGLE" -eq 0 ]; then
+  log "kaggle_visuals skip reason=enough_images valid=${HF_VALID_IMAGES}"
 fi
 
 # Re-gate everything (HF + Kaggle share the hf_scene_<i>.png naming).
@@ -641,18 +747,19 @@ if [ -f visual_check.py ] && [ -d public/assets ]; then
 fi
 
 eval "$(vis_plan)"
-log "VIS_FINAL hf_valid=${HF_VALID_IMAGES} missing=${MISSING_VISUALS} kaggle=${KAGGLE_ROUTE}"
+log "VIS_FINAL valid=${HF_VALID_IMAGES} missing=${MISSING_VISUALS} kaggle=${KAGGLE_ROUTE}"
 
 KAGGLE_BLENDER=0
 case "$KAGGLE_ROUTE" in
   *BLENDER*) KAGGLE_BLENDER=1 ;;
 esac
 
-# Last resort: both AI routes delivered nothing. Never ship a flat dark frame.
-if [ "${HF_VALID_IMAGES:-0}" -eq 0 ] && [ "$KAGGLE_BLENDER" -eq 0 ]; then
+# Last resort: every upstream route delivered nothing. Never ship a flat frame.
+if [ "${HF_VALID_IMAGES:-0}" -eq 0 ] && [ "$KAGGLE_BLENDER" -eq 0 ] && [ "${HAS_PROCEDURAL:-0}" -eq 0 ]; then
   if [ -f procedural_fallback.py ]; then
     log "visual fallback: procedural animated starfield"
-    python3 procedural_fallback.py --out public/assets/proc_fallback.mp4 \
+    timeout -k 10 "${PROCEDURAL_TIMEOUT_SEC:-300}" python3 procedural_fallback.py \
+      --out public/assets/proc_fallback.mp4 \
       > /tmp/procedural_fallback.log 2>&1 || true
     grep -aE "PROCEDURAL_" /tmp/procedural_fallback.log | tail -n 3 || true
   else
@@ -660,19 +767,28 @@ if [ "${HF_VALID_IMAGES:-0}" -eq 0 ] && [ "$KAGGLE_BLENDER" -eq 0 ]; then
   fi
 fi
 
-GPU_ROUTE="PROCEDURAL"
-if [ "${HF_VALID_IMAGES:-0}" -gt 0 ]; then
+GPU_ROUTE=""
+if [ -n "${ROUTER_GPU_ROUTE:-}" ] && [ -n "${ROUTER_ROUTE:-}" ]; then
+  GPU_ROUTE="$ROUTER_GPU_ROUTE"
+elif [ "${HF_VALID_IMAGES:-0}" -gt 0 ]; then
   case "$KAGGLE_ROUTE" in
     KAGGLE_*) GPU_ROUTE="HF_FLUX+$KAGGLE_ROUTE" ;;
     *) GPU_ROUTE="HF_FLUX" ;;
   esac
 elif [ "$KAGGLE_ROUTE" != "NONE" ] && [ "$KAGGLE_ROUTE" != "GONE" ]; then
   GPU_ROUTE="$KAGGLE_ROUTE"
+else
+  GPU_ROUTE="PROCEDURAL"
 fi
-log "VISUAL_ROUTE=$GPU_ROUTE hf_valid=${HF_VALID_IMAGES} kaggle=$KAGGLE_ROUTE"
+log "VISUAL_ROUTE=$GPU_ROUTE cache_hits=${ROUTER_CACHE_HITS:-0} web_ai_hits=${ROUTER_WEB_AI_HITS:-0} sources=$ROUTER_ASSET_SOURCES"
 
-# Persist the route next to the failure code without overwriting it.
-GPU_ROUTE="$GPU_ROUTE" python3 - <<'PY' || true
+# Persist the route next to the failure code without overwriting it, and
+# guarantee the optional Step-5 telemetry keys exist for TASK_RESULT.
+GPU_ROUTE="$GPU_ROUTE" \
+ROUTER_CACHE_HITS="$ROUTER_CACHE_HITS" \
+ROUTER_WEB_AI_HITS="$ROUTER_WEB_AI_HITS" \
+ROUTER_ASSET_SOURCES="$ROUTER_ASSET_SOURCES" \
+ARTGEN_DIAG_PATH="$DIAG_PATH" python3 - <<'PY' || true
 import json, os, time
 path = os.environ.get("ARTGEN_DIAG_PATH", "/tmp/artgen_diag.json")
 try:
@@ -683,6 +799,26 @@ if not isinstance(data, dict):
     data = {}
 data["gpu_route"] = os.environ.get("GPU_ROUTE", "UNKNOWN")
 data["gpu_route_final_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+try:
+    cache_hits = int(os.environ.get("ROUTER_CACHE_HITS", "0") or 0)
+except Exception:
+    cache_hits = 0
+try:
+    web_ai_hits = int(os.environ.get("ROUTER_WEB_AI_HITS", "0") or 0)
+except Exception:
+    web_ai_hits = 0
+try:
+    sources = json.loads(os.environ.get("ROUTER_ASSET_SOURCES", "{}") or "{}")
+except Exception:
+    sources = {}
+if not isinstance(sources, dict):
+    sources = {}
+if not isinstance(data.get("cache_hits"), int):
+    data["cache_hits"] = cache_hits
+if not isinstance(data.get("web_ai_hits"), int):
+    data["web_ai_hits"] = web_ai_hits
+if not isinstance(data.get("asset_sources"), dict):
+    data["asset_sources"] = sources
 tmp = path + ".tmp"
 with open(tmp, "w", encoding="utf-8") as fh:
     json.dump(data, fh, indent=2, sort_keys=True)

@@ -122,6 +122,45 @@ def ffprobe_video_ok(path):
     return max(durations) > 1.0
 
 
+def existing_still_ok(path):
+    """True when a prior run already left a valid hf_scene_<i>.png."""
+    if not os.path.isfile(path):
+        return False
+    try:
+        if os.path.getsize(path) < 5120:
+            return False
+    except OSError:
+        return False
+    try:
+        import visual_check
+        ok, reason = visual_check.check_image(path)
+        if ok:
+            return True
+        # Without Pillow locally only the size stub gate is knowable.
+        if "pillow_missing" in str(reason):
+            return True
+        return False
+    except Exception:
+        return True
+
+
+def scene_has_valid_media(scene, story_dir):
+    """True when the storyboard scene already points at an existing asset."""
+    media = scene.get("media") if isinstance(scene, dict) else None
+    if not isinstance(media, dict):
+        return False
+    src = str(media.get("src") or "").strip().lstrip("/")
+    if not src:
+        return False
+    for base in (story_dir, os.getcwd()):
+        try:
+            if base and os.path.isfile(os.path.join(base, src)):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def load_scenes():
     try:
         with open(STORYBOARD, "r", encoding="utf-8") as fh:
@@ -270,14 +309,24 @@ def main():
     # Pass 1: stills. They are the backbone of the reel, so they get the quota
     # first; a hero clip must never starve a scene of its artwork.
     stills = []
+    story_dir = os.path.dirname(os.path.abspath(STORYBOARD))
     for index, scene in enumerate(scenes):
         prompt = str(scene.get("visual_prompt") or "").strip()
         if not prompt:
             continue
+        png = os.path.join(OUT_DIR, "hf_scene_%d.png" % index)
+        if scene_has_valid_media(scene, story_dir):
+            log("HF_SCENE_SKIP scene=%d reason=media" % index)
+            continue
+        if existing_still_ok(png):
+            images += 1
+            manifest["images"].append({"scene": index, "file": png,
+                                       "kept": True, "prompt": prompt[:200]})
+            log("HF_IMAGE_KEEP scene=%d bytes=%d" % (index, os.path.getsize(png)))
+            continue
         width, height = sizes[0] if index % 2 == 0 else sizes[1]
         full_prompt = "%s. %s" % (prompt, STYLE)
 
-        png = os.path.join(OUT_DIR, "hf_scene_%d.png" % index)
         if not make_image(client, full_prompt, width, height, png, index):
             log("HF_IMAGE_FAIL scene=%d" % index)
             continue
