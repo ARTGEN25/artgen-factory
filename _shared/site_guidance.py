@@ -150,6 +150,9 @@ def empty_guidance(site: Any = "") -> Dict[str, Any]:
             "download": [],
         },
         "typical_flow": [],
+        "sensitive_actions": [],
+        "sensitive_intents": [],
+        "sensitive_selectors": [],
         "rate_limit_notes": {
             "free_tier_limit": "",
             "reset_cadence": "",
@@ -206,6 +209,24 @@ def _merge_into(base: Dict[str, Any], raw: Any) -> Dict[str, Any]:
 
     if "typical_flow" in raw:
         out["typical_flow"] = _bounded_list(raw.get("typical_flow"), 20, 200)
+    if "sensitive_actions" in raw:
+        out["sensitive_actions"] = [
+            item.lower() for item in _bounded_list(raw.get("sensitive_actions"), 20, 40)
+        ]
+    if "sensitive_intents" in raw:
+        out["sensitive_intents"] = [
+            item.lower() for item in _bounded_list(raw.get("sensitive_intents"), 20, 120)
+        ]
+    if "sensitive_selectors" in raw:
+        out["sensitive_selectors"] = _bounded_selector_list(
+            raw.get("sensitive_selectors"))
+        # Keep guidance-tagged sensitive selectors in lower-case for matching.
+        out["sensitive_selectors"] = [s.lower() for s in out["sensitive_selectors"]]
+    if "sensitive" in raw:
+        out["sensitive"] = _bounded_list(raw.get("sensitive"), 20, 120)
+    if "requires_approval" in raw:
+        val = raw.get("requires_approval")
+        out["requires_approval"] = bool(val) if isinstance(val, bool) else str(val).strip().lower() in ("1", "true", "yes")
     if "known_failure_patterns" in raw:
         out["known_failure_patterns"] = _bounded_list(raw.get("known_failure_patterns"), LIST_MAX, NOTE_MAX)
     if "fallback_notes" in raw:
@@ -394,6 +415,26 @@ def record_fallback(site: Any, action: Any, intent: Any, tier: int,
     label = "%s/%s" % (key, act)
     return {"updated": True, "site_name": key, "label": label,
             "guidance": guidance}
+
+
+def action_sensitivity_detail(action: Any, intent: Any = "", selector: Any = "",
+                              url: Any = "", site_guidance: Any = None,
+                              requires_approval: bool = False) -> Dict[str, Any]:
+    """Step 7: classify sensitivity using site guidance tags as well as the
+    static policy in domain_policy.py. Kept as a local import so neither
+    module imports the other at load time."""
+    from domain_policy import action_sensitivity_detail as _detail
+    return _detail(action, intent, selector, url, site_guidance or {},
+                   requires_approval)
+
+
+def classify_action_sensitivity(action: Any, intent: Any = "", selector: Any = "",
+                                url: Any = "", site_guidance: Any = None,
+                                requires_approval: bool = False) -> bool:
+    """Step 7: True when a co-pilot action needs a human-approved proposal."""
+    return bool(action_sensitivity_detail(
+        action, intent, selector, url, site_guidance, requires_approval
+    ).get("sensitive"))
 
 
 # Small CLI for diagnostics / manual seed verification.

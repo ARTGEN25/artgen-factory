@@ -295,6 +295,12 @@ jobs:
           echo "OPENCODE_INSTALL_OK version=$("$HOME/.opencode/bin/opencode" --version 2>&1 | head -n 1)"
 
           PROMPT_TEXT="Use the browser-agent skill. The playwright MCP server is already attached to the visible Chrome over CDP; never launch another browser. Task: ${PROMPT}"
+          if [ "${SESSION_MODE:-autonomous}" = "co-pilot" ]; then
+            COPILOT_GUIDE="$(cat .opencode/skills/browser-agent/system_prompts/04_COPILOT_PROPOSAL_SYSTEM_PROMPT.md 2>/dev/null || true)"
+            if [ -n "$COPILOT_GUIDE" ]; then
+              PROMPT_TEXT="$(printf '%s\n\n%s\n%s\n%s' "$PROMPT_TEXT" "## Co-Pilot Session Mode (active)" "session_mode=co-pilot. Sensitive actions must be proposed via POST /cp/action and approved in the Co-Pilot Proposal Card before execution; routine actions run normally. Follow this directive:" "$COPILOT_GUIDE")"
+            fi
+          fi
 
           RC=0
           printf '%s' "$PROMPT_TEXT" > /tmp/browser_prompt.txt
@@ -421,6 +427,10 @@ jobs:
           AUDIT_TIER3="$(PACK_JSON="$AUDIT_PACK_JSON" python3 -c 'import json,os; d=json.loads(os.environ.get("PACK_JSON") or "{}"); print(int(d.get("tier3_hits") or 0) if isinstance(d, dict) else 0)' 2>/dev/null || echo 0)"
           AUDIT_LADDER_FAIL="$(PACK_JSON="$AUDIT_PACK_JSON" python3 -c 'import json,os; d=json.loads(os.environ.get("PACK_JSON") or "{}"); print(int(d.get("ladder_failures") or 0) if isinstance(d, dict) else 0)' 2>/dev/null || echo 0)"
           AUDIT_GUIDANCE_JSON="$(PACK_JSON="$AUDIT_PACK_JSON" python3 -c 'import json,os; d=json.loads(os.environ.get("PACK_JSON") or "{}"); print(json.dumps(d.get("guidance_updates") or [] if isinstance(d, dict) else []))' 2>/dev/null || echo '[]')"
+          AUDIT_PROPS_TOTAL="$(PACK_JSON="$AUDIT_PACK_JSON" python3 -c 'import json,os; d=json.loads(os.environ.get("PACK_JSON") or "{}"); print(int(d.get("proposals_total") or 0) if isinstance(d, dict) else 0)' 2>/dev/null || echo 0)"
+          AUDIT_PROPS_APPROVED="$(PACK_JSON="$AUDIT_PACK_JSON" python3 -c 'import json,os; d=json.loads(os.environ.get("PACK_JSON") or "{}"); print(int(d.get("proposals_approved") or 0) if isinstance(d, dict) else 0)' 2>/dev/null || echo 0)"
+          AUDIT_PROPS_REJECTED="$(PACK_JSON="$AUDIT_PACK_JSON" python3 -c 'import json,os; d=json.loads(os.environ.get("PACK_JSON") or "{}"); print(int(d.get("proposals_rejected") or 0) if isinstance(d, dict) else 0)' 2>/dev/null || echo 0)"
+          AUDIT_PROP_PENDING="$(PACK_JSON="$AUDIT_PACK_JSON" python3 -c 'import json,os; d=json.loads(os.environ.get("PACK_JSON") or "{}"); print("true" if isinstance(d, dict) and d.get("proposal_pending") else "false")' 2>/dev/null || echo false)"
 
           AUDIT_FILE_ID=""
           if [ -s "$AUDIT_OUT" ]; then
@@ -441,6 +451,10 @@ jobs:
             AUDIT_TIER1="$AUDIT_TIER1" AUDIT_TIER2="$AUDIT_TIER2" \
             AUDIT_TIER3="$AUDIT_TIER3" AUDIT_LADDER_FAIL="$AUDIT_LADDER_FAIL" \
             AUDIT_GUIDANCE_JSON="$AUDIT_GUIDANCE_JSON" \
+            AUDIT_PROPS_TOTAL="$AUDIT_PROPS_TOTAL" \
+            AUDIT_PROPS_APPROVED="$AUDIT_PROPS_APPROVED" \
+            AUDIT_PROPS_REJECTED="$AUDIT_PROPS_REJECTED" \
+            AUDIT_PROP_PENDING="$AUDIT_PROP_PENDING" \
             AUDIT_FILE_ID="$AUDIT_FILE_ID" AUDIT_STATUS="$AUDIT_STATUS" \
             python3 - <<'PY'
           import json, os
@@ -482,6 +496,10 @@ jobs:
               "tier3_hits": count("AUDIT_TIER3"),
               "ladder_failures": count("AUDIT_LADDER_FAIL"),
               "guidance_updates": labels(),
+              "proposals_total": count("AUDIT_PROPS_TOTAL"),
+              "proposals_approved": count("AUDIT_PROPS_APPROVED"),
+              "proposals_rejected": count("AUDIT_PROPS_REJECTED"),
+              "proposal_pending": str(os.environ.get("AUDIT_PROP_PENDING", "false")).lower() == "true",
               "audit_file_id": file_id,
               "audit_url": ("https://drive.google.com/file/d/%s/view" % file_id)
                            if file_id and file_id != "unknown" else "",

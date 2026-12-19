@@ -36,7 +36,18 @@ const STREAM_URL = "";
     cpPause: document.getElementById("cp_pause"),
     cpResumeTrust: document.getElementById("cp_resume_trust"),
     cpResumeOnly: document.getElementById("cp_resume_only"),
+    cpMode: document.getElementById("cp_mode"),
+    cpCard: document.getElementById("cp_card"),
+    cpCardAction: document.getElementById("cp_card_action"),
+    cpCardTarget: document.getElementById("cp_card_target"),
+    cpCardDomain: document.getElementById("cp_card_domain"),
+    cpCardReason: document.getElementById("cp_card_reason"),
+    cpCardShot: document.getElementById("cp_card_shot"),
+    cpCardApprove: document.getElementById("cp_card_approve"),
+    cpCardReject: document.getElementById("cp_card_reject"),
+    cpCardMsg: document.getElementById("cp_card_msg"),
   };
+  let currentProposalId = "";
 
   function wsURL() {
     if (STREAM_URL) {
@@ -240,6 +251,43 @@ const STREAM_URL = "";
     if (state !== "RUNNING") el.cpState.classList.add(state);
     el.cpReason.textContent = info.pause_reason ? "⏸ " + info.pause_reason : "";
     el.cpDomain.textContent = info.current_domain ? "@ " + info.current_domain : "";
+
+    // Step 7: session-mode badge (autonomous | co-pilot | manual).
+    const modeRaw = String(
+      info.session_mode || (info.session && info.session.session_mode) || "autonomous"
+    ).trim().toLowerCase();
+    const mode = modeRaw === "co-pilot" || modeRaw === "copilot" ? "CO-PILOT"
+      : (modeRaw === "manual" ? "MANUAL" : "AUTONOMOUS");
+    el.cpMode.textContent = mode;
+    el.cpMode.className = mode === "CO-PILOT" ? "COPILOT"
+      : (mode === "MANUAL" ? "MANUAL" : "");
+
+    // Step 7: conditional Co-Pilot Proposal Card.
+    const prop = info.proposal && typeof info.proposal === "object"
+      ? info.proposal : null;
+    if (info.proposal_pending === true && prop) {
+      const pid = String(prop.proposal_id || "");
+      el.cpCard.classList.add("show");
+      el.cpCardAction.textContent = String(prop.action || "");
+      el.cpCardTarget.textContent = String(prop.target || prop.selector || "");
+      el.cpCardDomain.textContent = prop.domain ? "@ " + String(prop.domain) : "";
+      el.cpCardReason.textContent = String(prop.reason || "");
+      if (pid !== currentProposalId) {
+        currentProposalId = pid;
+        el.cpCardMsg.textContent = "";
+        el.cpCardShot.src = pid
+          ? "/cp_proposal_shot?t=" + encodeURIComponent(token) +
+            "&p=" + encodeURIComponent(pid)
+          : "";
+      }
+    } else {
+      el.cpCard.classList.remove("show");
+      if (currentProposalId) {
+        currentProposalId = "";
+        el.cpCardMsg.textContent = "";
+        el.cpCardShot.removeAttribute("src");
+      }
+    }
   }
 
   async function refreshCP() {
@@ -288,6 +336,36 @@ const STREAM_URL = "";
     allow_current_domain: false,
     note: "resume only",
   }));
+
+  async function cpDecide(decision) {
+    if (!token || !currentProposalId) return;
+    el.cpCardMsg.textContent = "…";
+    try {
+      const res = await fetch("/cp_proposal_decide?t=" + encodeURIComponent(token), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ proposal_id: currentProposalId, decision: decision }),
+      });
+      let data = null;
+      try { data = await res.json(); } catch (_) {}
+      if (res.ok && data && data.status !== "error") {
+        el.cpCardMsg.textContent = decision === "approve"
+          ? "approved — executing" : "rejected — blocked";
+        if (decision === "approve" && data.state) {
+          paintCP(data);
+        }
+      } else {
+        el.cpCardMsg.textContent = (data && (data.error || data.code)) ||
+          ("HTTP " + res.status);
+      }
+      refreshCP();
+    } catch (err) {
+      el.cpCardMsg.textContent = "control plane unreachable";
+    }
+  }
+
+  el.cpCardApprove.addEventListener("click", () => cpDecide("approve"));
+  el.cpCardReject.addEventListener("click", () => cpDecide("reject"));
   refreshCP();
   setInterval(refreshCP, 2000);
 

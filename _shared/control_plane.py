@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import hashlib
 import hmac
 import json
 import os
@@ -56,6 +57,7 @@ if str(HERE) not in sys.path:
 
 from domain_policy import (  # noqa: E402
     DomainPolicy,
+    action_sensitivity_detail,
     normalize_domain,
     normalize_domain_list,
     parse_url,
@@ -312,6 +314,14 @@ class ControlState:
                 merged.append(dom)
         self.session["allowed_domains"] = merged
         self._seq = len(read_audit(self.audit_dir))
+        # Step 7 (co-pilot): one pending proposal at most; rejected action
+        # fingerprints block identical retries. Only metadata is persisted
+        # (the exact approved payload stays in process memory so typed text
+        # never lands in the audit tarball).
+        self.pending_proposal: Optional[Dict[str, Any]] = None
+        self._pending_payload: Optional[Dict[str, Any]] = None
+        self.rejected_proposals: List[str] = []
+        self._load_proposal_state()
 
     def _ensure_audit_dir(self) -> None:
         self.audit_dir.mkdir(parents=True, exist_ok=True)
@@ -339,6 +349,53 @@ class ControlState:
                 atomic_write_json(meta_path, base_meta)
             except OSError:
                 pass
+
+    def _proposal_state_path(self) -> Path:
+        return self.audit_dir / "proposal_state.json"
+
+    def _load_proposal_state(self) -> None:
+        data = read_json_file(self._proposal_state_path(), {})
+        if not isinstance(data, dict):
+            return
+        pending = data.get("pending")
+        if isinstance(pending, dict) and str(pending.get("status") or "").upper() == "PENDING":
+            self.pending_proposal = pending
+        rej = data.get("rejected_fingerprints")
+        if isinstance(rej, list):
+            cleaned = [str(item).strip()[:64] for item in rej if str(item).strip()]
+            self.rejected_proposals = cleaned[-100:]
+
+    def _save_proposal_state(self) -> None:
+        try:
+            atomic_write_json(self._proposal_state_path(), {
+                "pending": self.public_proposal(),
+                "rejected_fingerprints": self.rejected_proposals[-100:],
+                "updated_at_ms": int(time.time() * 1000),
+            })
+        except OSError:
+            pass
+
+    def public_proposal(self) -> Optional[Dict[str, Any]]:
+        if not isinstance(self.pending_proposal, dict):
+            return None
+        return {
+            k: v for k, v in self.pending_proposal.items()
+            if not str(k).startswith("_") and k != "fingerprint"
+        }
+
+    def proposal_payload(self) -> Dict[str, Any]:
+        metrics = proposal_metrics(self.audit_entries())
+        pending = self.public_proposal()
+        return {
+            "status": "ok",
+            "session_mode": normalize_session_mode(self.session.get("session_mode")),
+            "proposal_pending": bool(pending),
+            "proposal": pending,
+            "proposal_id": str((pending or {}).get("proposal_id") or ""),
+            "proposals_total": metrics["proposals_total"],
+            "proposals_approved": metrics["proposals_approved"],
+            "proposals_rejected": metrics["proposals_rejected"],
+        }
 
     def state_name(self) -> str:
         return session_state_name(self.session)
@@ -480,10 +537,17 @@ class ControlState:
         ladder = ladder_metrics(entries)
         st = self.state_name()
         current_domain = self.current_domain()
+        props = proposal_metrics(entries)
+        pending_prop = self.public_proposal()
         return {
             "status": "ok",
             "state": st,
             "cp_state": st,
+            "proposal_pending": bool(pending_prop),
+            "proposals_total": props["proposals_total"],
+            "proposals_approved": props["proposals_approved"],
+            "proposals_rejected": props["proposals_rejected"],
+            "proposal": pending_prop,
             "active_session_count": 1 if self.session.get("active", True) else 0,
             "session": {
                 "task_id": self.task_id,
@@ -517,8 +581,20 @@ class ControlState:
                 "tier3_hits": ladder["tier3_hits"],
                 "ladder_failures": ladder["ladder_failures"],
                 "guidance_updates": ladder["guidance_updates"],
+                "proposals_total": props["proposals_total"],
+                "proposals_approved": props["proposals_approved"],
+                "proposals_rejected": props["proposals_rejected"],
+                "proposal_pending": bool(pending_prop),
             },
             "ladder": ladder,
+            "proposals": {
+                "total": props["proposals_total"],
+                "approved": props["proposals_approved"],
+                "rejected": props["proposals_rejected"],
+                "pending": bool(pending_prop),
+                "current": pending_prop,
+                "lineage": props["proposal_lineage"],
+            },
         }
 
 
@@ -580,6 +656,89 @@ def ladder_metrics(entries: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
+def proposal_metrics(entries: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Aggregate Step-7 co-pilot proposal counters + lineage from audit rows.
+
+    Counters are derived from the append-only audit log (never a separate
+    mutable counter) so summary.json and pack_audit always agree with the
+    PROPOSAL -> DECISION -> ACTION trail a human can inspect.
+    """
+    created: List[str] = []
+    approved: set = set()
+    rejected: set = set()
+    lineage: Dict[str, Dict[str, Any]] = {}
+    order: List[str] = []
+    for e in entries:
+        if not isinstance(e, dict):
+            continue
+        event = str(e.get("event") or "").strip().upper()
+        pid = str(e.get("proposal_id") or "").strip()
+        if not pid:
+            continue
+        if event == "PROPOSAL_CREATED":
+            if pid not in lineage:
+                order.append(pid)
+                created.append(pid)
+                lineage[pid] = {
+                    "proposal_id": pid,
+                    "action": str(e.get("action") or ""),
+                    "target": str(e.get("target") or "")[:200],
+                    "domain": str(e.get("domain") or "")[:253],
+                    "created_seq": e.get("seq"),
+                    "decision": "",
+                    "decision_seq": None,
+                    "action_event": "",
+                    "action_seq": None,
+                    "action_ok": None,
+                    "executed": False,
+                    "executed_seq": None,
+                }
+            continue
+        if pid not in lineage:
+            # Defensive: a decision/action without a local creation row still
+            # counts, so a truncated audit cannot hide a proposal outcome.
+            order.append(pid)
+            created.append(pid)
+            lineage[pid] = {
+                "proposal_id": pid, "action": str(e.get("action") or ""),
+                "target": str(e.get("target") or "")[:200],
+                "domain": str(e.get("domain") or "")[:253],
+                "created_seq": None, "decision": "", "decision_seq": None,
+                "action_event": "", "action_seq": None, "action_ok": None,
+                "executed": False, "executed_seq": None,
+            }
+        item = lineage[pid]
+        if event == "PROPOSAL_APPROVED":
+            approved.add(pid)
+            item["decision"] = "approve"
+            item["decision_seq"] = e.get("seq")
+        elif event == "PROPOSAL_REJECTED":
+            rejected.add(pid)
+            item["decision"] = "reject"
+            item["decision_seq"] = e.get("seq")
+        elif event == "PROPOSAL_EXECUTED":
+            item["executed"] = True
+            item["executed_seq"] = e.get("seq")
+            if item.get("action_event"):
+                item["action_ok"] = e.get("ok")
+        elif event not in ("PROPOSAL_CREATED",) and not event.startswith("PROPOSAL_"):
+            # The exact action audit row written after approval, tagged with
+            # proposal_id by _perform_action.
+            if item.get("decision") == "approve" and not item.get("action_event"):
+                item["action_event"] = event or str(e.get("action") or "action")
+                item["action_seq"] = e.get("seq")
+                item["action_ok"] = e.get("ok")
+    pending_ids = [pid for pid in order if pid not in approved and pid not in rejected]
+    return {
+        "proposals_total": len(created),
+        "proposals_approved": len(approved),
+        "proposals_rejected": len(rejected),
+        "proposal_pending": bool(pending_ids),
+        "pending_proposal_ids": pending_ids,
+        "proposal_lineage": [lineage[pid] for pid in order][:50],
+    }
+
+
 def build_summary(audit_dir: Any, meta: Optional[Dict[str, Any]] = None,
                   policy_dir: Optional[str] = None) -> Dict[str, Any]:
     folder = Path(audit_dir)
@@ -623,13 +782,18 @@ def build_summary(audit_dir: Any, meta: Optional[Dict[str, Any]] = None,
 
     task_id = safe_task_id(meta.get("task_id") or folder.name.replace("browser_audit_", "", 1) or "manual")
     ladder = ladder_metrics(entries)
+    proposals = proposal_metrics(entries)
     summary_text = (
         "actions=%d allowed=%d blocked=%d visited=%d errors=%d "
-        "tier1=%d tier2=%d tier3=%d ladder_failures=%d guidance=%d"
+        "tier1=%d tier2=%d tier3=%d ladder_failures=%d guidance=%d "
+        "proposals=%d approved=%d rejected=%d proposal_pending=%s"
     ) % (
         len(entries), allowed_count, blocked_count, len(visited), error_count,
         ladder["tier1_hits"], ladder["tier2_hits"], ladder["tier3_hits"],
         ladder["ladder_failures"], len(ladder["guidance_updates"]),
+        proposals["proposals_total"], proposals["proposals_approved"],
+        proposals["proposals_rejected"],
+        "true" if proposals["proposal_pending"] else "false",
     )
     return {
         "task_id": task_id,
@@ -648,6 +812,11 @@ def build_summary(audit_dir: Any, meta: Optional[Dict[str, Any]] = None,
         "tier3_hits": ladder["tier3_hits"],
         "ladder_failures": ladder["ladder_failures"],
         "guidance_updates": ladder["guidance_updates"],
+        "proposals_total": proposals["proposals_total"],
+        "proposals_approved": proposals["proposals_approved"],
+        "proposals_rejected": proposals["proposals_rejected"],
+        "proposal_pending": proposals["proposal_pending"],
+        "proposal_lineage": proposals["proposal_lineage"],
         "summary": summary_text,
     }
 
@@ -770,6 +939,10 @@ def pack_audit(out_tar: Optional[str] = None, audit_dir: Optional[str] = None,
         "tier3_hits": summary["tier3_hits"],
         "ladder_failures": summary["ladder_failures"],
         "guidance_updates": summary["guidance_updates"],
+        "proposals_total": summary.get("proposals_total", 0),
+        "proposals_approved": summary.get("proposals_approved", 0),
+        "proposals_rejected": summary.get("proposals_rejected", 0),
+        "proposal_pending": bool(summary.get("proposal_pending", False)),
         "summary": summary["summary"],
     }
 
@@ -1182,7 +1355,8 @@ def _ladder_domain_target(state: ControlState, data: Dict[str, Any]) -> str:
 
 
 async def _perform_ladder_action(state: ControlState, data: Dict[str, Any],
-                                 action: str, intent: str):
+                                 action: str, intent: str,
+                                 approved_proposal: Optional[Dict[str, Any]] = None):
     # Domain policy is evaluated strictly BEFORE any ladder tier runs.
     target_url = _ladder_domain_target(state, data)
     if target_url:
@@ -1202,6 +1376,10 @@ async def _perform_ladder_action(state: ControlState, data: Dict[str, Any],
     def log(entry: Dict[str, Any]) -> None:
         record = {"seq": seq, "action": action}
         record.update(entry)
+        if approved_proposal:
+            record.setdefault(
+                "proposal_id", str(approved_proposal.get("proposal_id") or ""))
+            record.setdefault("proposal_approved", True)
         state.append_audit(record)
 
     if dec != "ALLOW":
@@ -1348,7 +1526,319 @@ async def _perform_ladder_action(state: ControlState, data: Dict[str, Any],
     return status_code, base
 
 
-async def _perform_action(state: ControlState, data: Dict[str, Any]):
+def _proposal_fingerprint(state: ControlState, data: Dict[str, Any],
+                          action: str, intent: str) -> str:
+    """Stable hash of the exact action scope (never stores typed text)."""
+    def norm_num(value: Any) -> Any:
+        try:
+            return round(float(value), 3)
+        except (TypeError, ValueError):
+            return None
+
+    canonical = {
+        "action": action,
+        "intent": str(intent or "").lower(),
+        "selector": str(data.get("selector") or "").strip(),
+        "url": sanitize_url(data.get("url") or "") or sanitize_url(
+            state.session.get("current_url") or ""),
+        "x": norm_num(data.get("x")),
+        "y": norm_num(data.get("y")),
+        "text_sha": (
+            hashlib.sha256(str(data.get("text")).encode("utf-8")).hexdigest()[:16]
+            if data.get("text") is not None else ""
+        ),
+        "requires_approval": _as_bool(data.get("requires_approval")),
+        "domain": state.current_domain(),
+    }
+    raw = json.dumps(canonical, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+async def _proposal_highlight(state: ControlState, data: Dict[str, Any],
+                              selector: str) -> Dict[str, Any]:
+    info: Dict[str, Any] = {"mode": "page", "selector": selector[:200]}
+    x, y = data.get("x"), data.get("y")
+    if selector:
+        info["mode"] = "selector"
+        if aiohttp is not None and state.cdp_url:
+            expr = (
+                "(() => { try { const el = document.querySelector(%s); if (!el) return null;"
+                " const r = el.getBoundingClientRect(); return {x:r.x, y:r.y,"
+                " width:r.width, height:r.height}; } catch (e) { return null; } })()"
+                % json.dumps(selector)
+            )
+            try:
+                res = await cdp_command(state.cdp_url, "Runtime.evaluate", {
+                    "expression": expr, "returnByValue": True,
+                }, timeout=3.0)
+                val = (res.get("result") or {}).get("value")
+                if isinstance(val, dict):
+                    found = False
+                    for key in ("x", "y", "width", "height"):
+                        raw = val.get(key)
+                        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                            info[key] = round(float(raw), 2)
+                            found = True
+                    if found:
+                        info["mode"] = "element"
+            except Exception:
+                pass
+    elif x is not None and y is not None:
+        try:
+            info.update({
+                "mode": "coords",
+                "x": round(float(x), 2), "y": round(float(y), 2),
+                "width": 0, "height": 0,
+            })
+        except (TypeError, ValueError):
+            info["mode"] = "coords_missing"
+    elif data.get("url"):
+        info["mode"] = "url"
+    return info
+
+
+async def _capture_proposal_shot(state: ControlState, proposal: Dict[str, Any],
+                                 data: Dict[str, Any]) -> str:
+    try:
+        res = await cdp_command(state.cdp_url, "Page.captureScreenshot",
+                                {"format": "png"}, timeout=5.0)
+        b64 = str(res.get("data") or "")
+        if not b64:
+            return ""
+        blob = base64.b64decode(b64)
+        if not blob:
+            return ""
+        shots = state.audit_dir / "shots"
+        shots.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(shots, 0o700)
+        except OSError:
+            pass
+        pid = "".join(
+            ch for ch in str(proposal.get("proposal_id") or "proposal")
+            if ch.isalnum() or ch in "_-"
+        )[:60] or "proposal"
+        target = shots / ("proposal_%s.png" % pid)
+        # Optional highlight rectangle when Pillow is available on the runner;
+        # the metadata (highlight bbox) is always returned for a UI overlay.
+        try:
+            from PIL import Image, ImageDraw  # type: ignore
+            import io
+            img = Image.open(io.BytesIO(blob)).convert("RGB")
+            hl = proposal.get("highlight") if isinstance(
+                proposal.get("highlight"), dict) else {}
+            hx, hy = hl.get("x"), hl.get("y")
+            hw, hh = hl.get("width"), hl.get("height")
+            if (isinstance(hx, (int, float)) and isinstance(hy, (int, float))
+                    and isinstance(hw, (int, float)) and isinstance(hh, (int, float))
+                    and hw > 0 and hh > 0):
+                draw = ImageDraw.Draw(img)
+                box = [
+                    max(0, float(hx) - 4), max(0, float(hy) - 4),
+                    min(img.width - 1, float(hx) + float(hw) + 4),
+                    min(img.height - 1, float(hy) + float(hh) + 4),
+                ]
+                draw.rectangle(box, outline=(255, 64, 64), width=4)
+                out = io.BytesIO()
+                img.save(out, format="PNG")
+                blob = out.getvalue()
+        except Exception:
+            pass
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(blob)
+        return "shots/" + target.name
+    except Exception:
+        return ""
+
+
+async def _build_pending_proposal(state: ControlState, data: Dict[str, Any],
+                                   action: str, intent: str,
+                                   detail: Dict[str, Any], fp: str,
+                                   seq: int):
+    domain = state.current_domain()
+    if not domain and data.get("url"):
+        domain = normalize_domain(data.get("url"))
+    selector = str(data.get("selector") or "").strip()[:200]
+    x, y = data.get("x"), data.get("y")
+    if selector:
+        target = selector
+    elif x is not None and y is not None:
+        target = "x=%s,y=%s" % (x, y)
+    elif data.get("url"):
+        target = sanitize_url(data.get("url"))[:300]
+    else:
+        target = domain or state.task_id
+    reason = _clean_note(
+        data.get("reason") or intent or "sensitive action requires approval", 200)
+    pid = "prop_%04d_%d" % (seq, int(time.time() * 1000) % 1000000)
+    highlight = await _proposal_highlight(state, data, selector)
+    proposal: Dict[str, Any] = {
+        "proposal_id": pid,
+        "status": "PENDING",
+        "action": action,
+        "intent": intent[:200],
+        "target": target[:300],
+        "selector": selector,
+        "url": sanitize_url(data.get("url") or state.session.get("current_url") or ""),
+        "domain": domain,
+        "reason": reason or "sensitive action requires approval",
+        "highlight": highlight,
+        "screenshot_path": "",
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "created_at_ms": int(time.time() * 1000),
+        "sensitivity": str(detail.get("reason") or "")[:120],
+        "category": str(detail.get("category") or "")[:40],
+        "fingerprint": fp,
+    }
+    proposal["screenshot_path"] = await _capture_proposal_shot(
+        state, proposal, data)
+    state.pending_proposal = proposal
+    state._pending_payload = {
+        k: v for k, v in data.items()
+        if not str(k).startswith("_") and k != "token"
+    }
+    state._save_proposal_state()
+    return proposal
+
+
+def _safe_proposal_shot(state: ControlState, rel: Any) -> Optional[Path]:
+    raw = str(rel or "").strip()
+    if not raw or raw.startswith("/") or "\\" in raw or ".." in Path(raw).parts:
+        return None
+    try:
+        base = (state.audit_dir / "shots").resolve()
+        target = (state.audit_dir / raw).resolve()
+        target.relative_to(base)
+    except Exception:
+        return None
+    if target.suffix.lower() not in (".png", ".jpg", ".jpeg"):
+        return None
+    try:
+        if not target.is_file() or target.stat().st_size > 8 * 1024 * 1024:
+            return None
+    except OSError:
+        return None
+    return target
+
+
+async def _handle_proposal_decide(state: ControlState, data: Dict[str, Any]):
+    raw_decision = str(data.get("decision") or data.get("action") or "").strip().lower()
+    decision = {
+        "approve": "approve", "approved": "approve", "allow": "approve",
+        "reject": "reject", "rejected": "reject", "deny": "reject",
+    }.get(raw_decision, "")
+    if not decision:
+        return 400, {
+            "status": "error", "error": "invalid decision",
+            "code": "INVALID_DECISION", "allowed": ["approve", "reject"],
+        }
+    pid = str(data.get("proposal_id") or "").strip()
+    note = _clean_note(data.get("note"), 200)
+    pending = state.pending_proposal
+    if not isinstance(pending, dict) or not str(
+            pending.get("proposal_id") or "").strip():
+        return 404, {
+            "status": "error", "error": "proposal_not_found",
+            "code": "PROPOSAL_NOT_FOUND", "proposal_pending": False,
+        }
+    pending_id = str(pending.get("proposal_id") or "").strip()
+    if pid and pid != pending_id:
+        return 404, {
+            "status": "error", "error": "proposal_not_found",
+            "code": "PROPOSAL_NOT_FOUND", "proposal_id": pending_id,
+            "proposal_pending": True,
+        }
+    if decision == "reject":
+        state.pending_proposal = None
+        state._pending_payload = None
+        fp = str(pending.get("fingerprint") or "")
+        if fp and fp not in state.rejected_proposals:
+            state.rejected_proposals.append(fp)
+        state.rejected_proposals = state.rejected_proposals[-100:]
+        state._save_proposal_state()
+        state._seq += 1
+        state.append_audit({
+            "seq": state._seq, "action": "proposal_decision",
+            "event": "PROPOSAL_REJECTED", "code": "COPILOT_REJECTED",
+            "decision": "REJECT", "ok": True, "rejected": True,
+            "proposal_id": pending_id,
+            "action_name": str(pending.get("action") or ""),
+            "target": str(pending.get("target") or ""),
+            "domain": str(pending.get("domain") or ""),
+            "fingerprint": fp, "note": note, "state": state.state_name(),
+        })
+        metrics = proposal_metrics(state.audit_entries())
+        return 200, {
+            "status": "rejected", "decision": "reject",
+            "code": "COPILOT_REJECTED", "proposal_id": pending_id,
+            "proposal_pending": False, "rejected": True,
+            "proposals_total": metrics["proposals_total"],
+            "proposals_approved": metrics["proposals_approved"],
+            "proposals_rejected": metrics["proposals_rejected"],
+        }
+    # Approve: execute the exact stored payload once (never scope-expanded by
+    # the decision request).
+    payload = state._pending_payload
+    state.pending_proposal = None
+    state._pending_payload = None
+    state._save_proposal_state()
+    if not isinstance(payload, dict):
+        payload = {
+            "action": pending.get("action"),
+            "intent": pending.get("intent") or "",
+            "selector": pending.get("selector") or "",
+            "url": pending.get("url") or "",
+            "reason": pending.get("reason") or "",
+        }
+        hl = pending.get("highlight") if isinstance(
+            pending.get("highlight"), dict) else {}
+        if hl.get("x") is not None and hl.get("y") is not None:
+            payload["x"] = hl.get("x")
+            payload["y"] = hl.get("y")
+    state._seq += 1
+    state.append_audit({
+        "seq": state._seq, "action": "proposal_decision",
+        "event": "PROPOSAL_APPROVED", "code": "PROPOSAL_APPROVED",
+        "decision": "APPROVE", "ok": True, "proposal_id": pending_id,
+        "action_name": str(pending.get("action") or ""),
+        "target": str(pending.get("target") or ""),
+        "domain": str(pending.get("domain") or ""),
+        "note": note, "state": state.state_name(),
+    })
+    action_status, action_body = await _perform_action(
+        state, dict(payload), approved_proposal=pending)
+    ok = action_status < 400 and (action_body.get("ok") is not False)
+    state._seq += 1
+    state.append_audit({
+        "seq": state._seq, "action": "proposal_executed",
+        "event": "PROPOSAL_EXECUTED", "code": "PROPOSAL_EXECUTED",
+        "decision": "EXECUTE", "ok": bool(ok), "proposal_id": pending_id,
+        "action_name": str(pending.get("action") or ""),
+        "target": str(pending.get("target") or ""),
+        "domain": str(pending.get("domain") or ""),
+        "http_status": action_status,
+        "action_ok": bool(action_body.get("ok", ok)),
+        "state": state.state_name(),
+    })
+    metrics = proposal_metrics(state.audit_entries())
+    out = dict(action_body) if isinstance(action_body, dict) else {
+        "status": "ok" if ok else "error"}
+    out.update({
+        "proposal_id": pending_id,
+        "proposal_approved": True,
+        "proposal_executed": True,
+        "decision": "approve",
+        "proposal_pending": False,
+        "proposals_total": metrics["proposals_total"],
+        "proposals_approved": metrics["proposals_approved"],
+        "proposals_rejected": metrics["proposals_rejected"],
+    })
+    return action_status, out
+
+
+async def _perform_action(state: ControlState, data: Dict[str, Any],
+                          approved_proposal: Optional[Dict[str, Any]] = None):
     action = str(data.get("action") or "").strip().lower()
     # Step 2 enforced pause gate: while paused (PAUSED_HARD or HUMAN_TAKEOVER)
     # EVERY agent action is refused here, before validation or policy eval.
@@ -1385,20 +1875,137 @@ async def _perform_action(state: ControlState, data: Dict[str, Any]):
     if action not in ACTIONS:
         return 400, {"status": "error", "error": "invalid action",
                      "allowed": list(ACTIONS), "action": action[:40]}
+    mode = normalize_session_mode(state.session.get("session_mode"))
+    if mode == "manual" and action not in ("read_dom", "screenshot"):
+        state._seq += 1
+        state.append_audit({
+            "seq": state._seq, "action": action, "event": "CP_MANUAL_MODE",
+            "code": "CP_MANUAL_MODE", "decision": "BLOCK", "ok": False,
+            "error": "CP_MANUAL_MODE", "session_mode": mode,
+            "reason": "manual session mode blocks agent mutations",
+            "state": state.state_name(),
+        })
+        return 403, {
+            "status": "blocked", "action": action, "decision": "BLOCK",
+            "code": "CP_MANUAL_MODE", "error": "CP_MANUAL_MODE",
+            "session_mode": mode, "paused": False,
+            "state": state.state_name(),
+        }
     state._seq += 1
     seq = state._seq
 
     def log(entry: Dict[str, Any]) -> None:
         record = {"seq": seq, "action": action}
         record.update(entry)
+        if approved_proposal:
+            record.setdefault(
+                "proposal_id", str(approved_proposal.get("proposal_id") or ""))
+            record.setdefault("proposal_approved", True)
         state.append_audit(record)
 
     intent = _clean_note(data.get("intent") or data.get("instruction") or "", 200)
     use_ladder = (_as_bool(data.get("ladder")) or _as_bool(data.get("use_ladder"))
                   or bool(intent))
+    # Step 7 co-pilot proposal gate: routine actions run unchanged; sensitive
+    # actions hold as a PENDING proposal until a human approves or rejects.
+    # Pause (423) and domain-policy hard pauses (409) still take precedence.
+    if mode == "co-pilot" and not approved_proposal:
+        policy_ok = True
+        probe_action = action
+        if probe_action in ("navigate", "download") and str(
+                data.get("url") or "").strip():
+            probe = state.policy.evaluate(str(data.get("url") or "").strip(),
+                                          record=False)
+            if str(probe.get("decision") or "").upper() != "ALLOW":
+                policy_ok = False
+        elif use_ladder and probe_action in cp_ladder.LADDER_ACTIONS:
+            target_url = _ladder_domain_target(state, data)
+            if target_url:
+                probe = state.policy.evaluate(target_url, record=False)
+            else:
+                probe = {"decision": "HARD_PAUSE"}
+            if str(probe.get("decision") or "").upper() != "ALLOW":
+                policy_ok = False
+        if policy_ok:
+            fp = _proposal_fingerprint(state, data, action, intent)
+            site = normalize_domain(
+                state.current_domain() or data.get("site_name") or
+                state.profile_name)
+            site_key = site_guidance.sanitize_site_name(site or "default")
+            try:
+                guidance = site_guidance.load_guidance(
+                    site_key, str(state.profile_dir))
+            except Exception:
+                guidance = {}
+            detail = action_sensitivity_detail(
+                action=action, intent=intent,
+                selector=str(data.get("selector") or ""),
+                url=str(data.get("url") or state.session.get("current_url") or ""),
+                site_guidance=guidance,
+                requires_approval=_as_bool(data.get("requires_approval")),
+            )
+            if bool(detail.get("sensitive")):
+                if fp and fp in state.rejected_proposals:
+                    log({
+                        "event": "COPILOT_REJECTED_REPEAT",
+                        "code": "COPILOT_REJECTED_REPEAT",
+                        "decision": "BLOCK", "ok": False,
+                        "error": "COPILOT_REJECTED_REPEAT",
+                        "selector": str(data.get("selector") or "")[:200],
+                        "intent": intent[:200],
+                    })
+                    return 403, {
+                        "status": "blocked", "action": action,
+                        "decision": "BLOCK",
+                        "code": "COPILOT_REJECTED_REPEAT",
+                        "error": "COPILOT_REJECTED_REPEAT",
+                        "proposal_pending": False,
+                        "state": state.state_name(),
+                    }
+                if state.pending_proposal:
+                    existing = state.public_proposal() or {}
+                    return 202, {
+                        "status": "pending", "action": action,
+                        "decision": "PENDING",
+                        "code": "COPILOT_PROPOSAL_PENDING",
+                        "proposal_pending": True,
+                        "proposal_id": str(existing.get("proposal_id") or ""),
+                        "proposal": existing,
+                        "state": state.state_name(),
+                    }
+                proposal = await _build_pending_proposal(
+                    state, data, action, intent, detail, fp, seq)
+                log({
+                    "event": "PROPOSAL_CREATED",
+                    "code": "COPILOT_PROPOSAL_CREATED",
+                    "decision": "PENDING", "ok": True,
+                    "proposal_id": proposal["proposal_id"],
+                    "proposal_pending": True,
+                    "selector": proposal.get("selector") or "",
+                    "domain": proposal.get("domain") or "",
+                    "url": proposal.get("url") or "",
+                    "intent": intent[:200],
+                    "reason": proposal.get("reason") or "",
+                    "sensitivity": detail.get("reason") or "",
+                    "category": detail.get("category") or "",
+                    "target": proposal.get("target") or "",
+                    "highlight": proposal.get("highlight") or {},
+                    "screenshot_path": proposal.get("screenshot_path") or "",
+                })
+                return 202, {
+                    "status": "pending", "action": action,
+                    "decision": "PENDING",
+                    "code": "COPILOT_PROPOSAL_PENDING",
+                    "proposal_pending": True,
+                    "proposal_id": proposal["proposal_id"],
+                    "proposal": state.public_proposal(),
+                    "reason": proposal.get("reason") or "",
+                    "state": state.state_name(),
+                }
     if (use_ladder and action in cp_ladder.LADDER_ACTIONS
             and not (action == "download" and str(data.get("url") or "").strip())):
-        return await _perform_ladder_action(state, data, action, intent)
+        return await _perform_ladder_action(
+            state, data, action, intent, approved_proposal=approved_proposal)
 
     if action in ("navigate", "download"):
         url = str(data.get("url") or "").strip()
@@ -1861,6 +2468,49 @@ def make_app(state: ControlState):
             "profile_name": state.profile_name,
         }))
 
+    async def get_proposal(request):
+        if not await auth_ok(request):
+            return unauthorized()
+        return no_store(web.json_response(state.proposal_payload()))
+
+    async def get_proposal_screenshot(request):
+        if not await auth_ok(request):
+            return unauthorized()
+        pending = state.pending_proposal if isinstance(
+            state.pending_proposal, dict) else {}
+        target = _safe_proposal_shot(state, pending.get("screenshot_path"))
+        if target is None:
+            return no_store(web.json_response({
+                "status": "error", "error": "proposal_screenshot_missing",
+                "code": "PROPOSAL_SCREENSHOT_MISSING",
+                "proposal_pending": bool(pending),
+            }, status=404))
+        try:
+            blob = target.read_bytes()
+        except OSError:
+            return no_store(web.json_response({
+                "status": "error", "error": "proposal_screenshot_missing",
+                "code": "PROPOSAL_SCREENSHOT_MISSING",
+                "proposal_pending": bool(pending),
+            }, status=404))
+        return no_store(web.Response(body=blob, status=200,
+                                    content_type="image/png",
+                                    headers={"Cache-Control": "no-store"}))
+
+    async def post_proposal_decide(request):
+        if not await auth_ok(request):
+            return unauthorized()
+        try:
+            data = await request.json()
+        except Exception:
+            return no_store(web.json_response(
+                {"status": "error", "error": "invalid json"}, status=400))
+        if not isinstance(data, dict):
+            return no_store(web.json_response(
+                {"status": "error", "error": "invalid json"}, status=400))
+        status, payload = await _handle_proposal_decide(state, data)
+        return no_store(web.json_response(payload, status=status))
+
     async def post_consume_credit(request):
         if not await auth_ok(request):
             return unauthorized()
@@ -1935,7 +2585,10 @@ def make_app(state: ControlState):
     app.router.add_get("/cp/audit", get_audit)
     app.router.add_get("/cp/screenshot", get_screenshot)
     app.router.add_get("/cp/credits", get_credits)
+    app.router.add_get("/cp/proposal", get_proposal)
+    app.router.add_get("/cp/proposal/screenshot", get_proposal_screenshot)
     app.router.add_post("/cp/allow_domain", post_allow_domain)
+    app.router.add_post("/cp/proposal/decide", post_proposal_decide)
     app.router.add_post("/cp/action", post_action)
     app.router.add_post("/cp/pause", post_pause)
     app.router.add_post("/cp/resume", post_resume)

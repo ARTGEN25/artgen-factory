@@ -44,6 +44,175 @@ def safe_profile_name(value: Any) -> str:
     return cleaned or "default"
 
 
+# Step 7 (co-pilot): routine vs sensitive classification. The classifier is
+# pure/deterministic and never calls the network: control_plane.py uses it to
+# decide whether a co-pilot action may auto-run or must become a human-approved
+# PROPOSAL. Short words are matched on word boundaries ("payload" is not
+# "pay"; "author" is not "auth").
+_ROUTINE_ACTIONS = ("read_dom", "screenshot")
+_ALWAYS_SENSITIVE_ACTIONS = (
+    "submit", "payment", "checkout", "purchase", "delete", "publish",
+    "login", "logout", "signin", "sign-in", "signup", "sign-up", "auth",
+    "pay", "buy", "order", "transfer", "register",
+)
+_SENSITIVE_MARKERS = (
+    r"submit", r"payment", r"checkout", r"purchase", r"delete", r"remove",
+    r"destroy", r"publish", r"login", r"log[ -]?in", r"signin", r"sign[ -]?in",
+    r"signup", r"sign[ -]?up", r"logout", r"log[ -]?out", r"auth(?:enticate|orize)?",
+    r"password", r"passwd", r"credential", r"transfer", r"confirm", r"billing",
+    r"checkout", r"credit[ -]?card", r"personal[ -]?data", r"bank", r"invoice",
+    r"pay", r"buy", r"order", r"card", r"cvv", r"ssn",
+)
+_PERSONAL_DATA_MARKERS = (
+    r"e-?mail", r"password", r"passwd", r"phone", r"mobile", r"address",
+    r"zip", r"postal", r"credit[ -]?card", r"card", r"cvv", r"ssn",
+    r"social security", r"birth", r"dob", r"passport", r"iban", r"bank",
+    r"routing", r"billing", r"personal", r"full[ -]?name", r"first[ -]?name",
+    r"last[ -]?name", r"username", r"login", r"sign[ -]?in", r"credential",
+    r"secret", r"pin",
+)
+_SENSITIVE_SELECTOR_MARKERS = (
+    r"submit", r"pay", r"payment", r"checkout", r"purchase", r"buy", r"order",
+    r"delete", r"remove", r"destroy", r"publish", r"login", r"signin",
+    r"sign[ -]?in", r"logout", r"auth", r"password", r"passwd", r"credential",
+    r"account", r"billing", r"credit", r"card", r"cvv", r"confirm", r"transfer",
+    r"register", r"signup", r"email", r"phone", r"address",
+)
+
+
+def _sensitivity_text(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    if not text:
+        return ""
+    # Selectors use -/_ separators (#submit-btn, .checkout_button); turn them
+    # into spaces so word-boundary markers still match.
+    return re.sub(r"[-_]+", " ", text)
+
+
+def _matches_any(text: str, patterns: Iterable[str]) -> str:
+    if not text:
+        return ""
+    for raw in patterns:
+        try:
+            if re.search(r"(?:^|[^a-z0-9])" + raw + r"(?:$|[^a-z0-9])", text):
+                return raw.replace("\\", "")
+        except re.error:
+            continue
+    return ""
+
+
+def action_sensitivity_detail(action: Any, intent: Any = "", selector: Any = "",
+                              url: Any = "", site_guidance: Any = None,
+                              requires_approval: bool = False) -> Dict[str, Any]:
+    """Explain whether an action is sensitive under co-pilot mode.
+
+    Returns ``{"sensitive": bool, "reason": str, "category": str}``.
+    Routine actions (read_dom, screenshot, non-sensitive navigate/click/type/
+    download) are False; submit/payment/checkout/purchase/delete/publish/
+    login/auth, personal-data forms, guidance-tagged sensitive intents or
+    selectors, and explicit ``requires_approval=True`` are True.
+    """
+    act = str(action or "").strip().lower().replace("_", "_")
+    act_norm = act.replace("-", "_")
+    intent_text = _sensitivity_text(intent)
+    selector_l = str(selector or "").strip().lower()
+    selector_text = _sensitivity_text(selector)
+    url_text = _sensitivity_text(url)
+    guidance = site_guidance if isinstance(site_guidance, dict) else {}
+
+    if requires_approval:
+        return {"sensitive": True, "reason": "requires_approval", "category": "explicit"}
+
+    if guidance.get("requires_approval") is True:
+        return {"sensitive": True, "reason": "guidance_requires_approval",
+                "category": "guidance"}
+
+    def _as_list(key: str) -> List[str]:
+        raw = guidance.get(key)
+        if isinstance(raw, str):
+            raw = [raw]
+        if not isinstance(raw, (list, tuple)):
+            return []
+        return [str(item or "").strip().lower() for item in raw if str(item or "").strip()]
+
+    g_actions = _as_list("sensitive_actions")
+    if act and any(act == item or act.replace("-", "_") == item.replace("-", "_")
+                   for item in g_actions):
+        return {"sensitive": True, "reason": "guidance_sensitive_action:" + act,
+                "category": "guidance"}
+
+    g_intents = _as_list("sensitive_intents")
+    for item in g_intents:
+        if item and (item in intent_text or _matches_any(intent_text, (re.escape(item),))):
+            return {"sensitive": True, "reason": "guidance_sensitive_intent",
+                    "category": "guidance"}
+
+    g_selectors = _as_list("sensitive_selectors")
+    for item in g_selectors:
+        if not item:
+            continue
+        item_text = _sensitivity_text(item)
+        if selector_l and (item == selector_l or item in selector_l or
+                           selector_l in item or
+                           (item_text and item_text in selector_text)):
+            return {"sensitive": True, "reason": "guidance_sensitive_selector",
+                    "category": "guidance"}
+
+    g_sensitive = _as_list("sensitive")
+    for item in g_sensitive:
+        if not item:
+            continue
+        if (item in (act, act_norm) or item in intent_text or item == selector_l or
+                (selector_l and item in selector_l) or item in url_text):
+            return {"sensitive": True, "reason": "guidance_tagged_sensitive",
+                    "category": "guidance"}
+
+    if act in _ROUTINE_ACTIONS or act_norm in _ROUTINE_ACTIONS:
+        return {"sensitive": False, "reason": "routine_read_only", "category": "routine"}
+
+    if act in _ALWAYS_SENSITIVE_ACTIONS or act_norm in _ALWAYS_SENSITIVE_ACTIONS:
+        return {"sensitive": True, "reason": "sensitive_action:" + (act or "unknown"),
+                "category": "action"}
+
+    marker = _matches_any(act.replace("_", " "), _SENSITIVE_MARKERS)
+    if marker:
+        return {"sensitive": True, "reason": "sensitive_action:" + marker,
+                "category": "action"}
+
+    marker = _matches_any(intent_text, _SENSITIVE_MARKERS)
+    if marker:
+        return {"sensitive": True, "reason": "sensitive_intent:" + marker,
+                "category": "intent"}
+
+    marker = _matches_any(selector_text, _SENSITIVE_SELECTOR_MARKERS)
+    if marker:
+        return {"sensitive": True, "reason": "sensitive_selector:" + marker,
+                "category": "selector"}
+
+    if act in ("type", "click", "submit", "navigate"):
+        marker = _matches_any(selector_text, _PERSONAL_DATA_MARKERS) or \
+            _matches_any(intent_text, _PERSONAL_DATA_MARKERS)
+        if marker:
+            return {"sensitive": True, "reason": "personal_data:" + marker,
+                    "category": "personal_data"}
+
+    # Navigation/download on an allowed or visited domain is routine by
+    # itself; only a sensitive intent/selector/guidance tag above promotes it.
+    # (A login *page* URL is not a login action — Step 2's trusted-domain
+    # retry must stay a plain 7a navigation.)
+
+    return {"sensitive": False, "reason": "routine", "category": "routine"}
+
+
+def classify_action_sensitivity(action: Any, intent: Any = "", selector: Any = "",
+                                url: Any = "", site_guidance: Any = None,
+                                requires_approval: bool = False) -> bool:
+    """Boolean wrapper around action_sensitivity_detail (Step 7 co-pilot)."""
+    return bool(action_sensitivity_detail(
+        action, intent, selector, url, site_guidance, requires_approval
+    ).get("sensitive"))
+
+
 def normalize_domain(value: Any) -> str:
     """Normalize a hostname / URL / wildcard entry to a bare lowercase domain."""
     raw = str(value or "").strip().lower()

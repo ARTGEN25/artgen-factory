@@ -78,6 +78,35 @@
   #cp_reason { color: var(--warn); }
   #cp_domain { color: var(--dim); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
   #cp_msg { color: var(--dim); margin-left: auto; }
+  #cp_mode {
+    font-weight: 700; letter-spacing: .04em; padding: 2px 8px; border-radius: 999px;
+    background: rgba(77,163,255,.16); color: var(--accent);
+  }
+  #cp_mode.MANUAL { background: rgba(255,176,32,.16); color: var(--warn); }
+  #cp_mode.COPILOT { background: rgba(61,220,132,.16); color: var(--ok); }
+
+  /* ---- Step 7: co-pilot proposal card ---- */
+  #cp_card {
+    display: none; flex-direction: column; gap: 8px; padding: 10px 12px;
+    background: #101521; border-bottom: 1px solid var(--line); flex: 0 0 auto;
+  }
+  #cp_card.show { display: flex; }
+  #cp_card_head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  #cp_card_title { font-weight: 700; color: var(--warn); letter-spacing: .04em; }
+  #cp_card_action, #cp_card_target, #cp_card_domain {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+    background: #1d2534; border-radius: 6px; padding: 2px 7px;
+  }
+  #cp_card_target { color: var(--accent); }
+  #cp_card_domain { color: var(--dim); }
+  #cp_card_reason { font-size: 12px; color: var(--text); }
+  #cp_card_body { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-start; }
+  #cp_card_shot {
+    max-width: 320px; max-height: 180px; border: 2px solid rgba(255,92,92,.55);
+    border-radius: 8px; background: #0b0f18; object-fit: contain;
+  }
+  #cp_card_actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  #cp_card_msg { font-size: 12px; color: var(--dim); }
 
   /* ---- bottom bar ---- */
   footer {
@@ -120,9 +149,28 @@
 
   <div id="cpbanner" title="Browser control-plane status">
     <span id="cp_state">RUNNING</span>
+    <span id="cp_mode" title="Session mode">AUTONOMOUS</span>
     <span id="cp_reason"></span>
     <span id="cp_domain"></span>
     <span id="cp_msg"></span>
+  </div>
+
+  <div id="cp_card" title="Co-Pilot proposal awaiting decision">
+    <div id="cp_card_head">
+      <span id="cp_card_title">CO-PILOT PROPOSAL</span>
+      <span id="cp_card_action"></span>
+      <span id="cp_card_target"></span>
+      <span id="cp_card_domain"></span>
+    </div>
+    <div id="cp_card_reason"></div>
+    <div id="cp_card_body">
+      <img id="cp_card_shot" alt="proposed action highlight">
+      <div id="cp_card_actions">
+        <button id="cp_card_approve" class="primary" title="Approve and execute this exact action">Approve &amp; Execute</button>
+        <button id="cp_card_reject" class="danger" title="Reject and block this action">Reject &amp; Block</button>
+        <span id="cp_card_msg"></span>
+      </div>
+    </div>
   </div>
 
   <div id="stage">

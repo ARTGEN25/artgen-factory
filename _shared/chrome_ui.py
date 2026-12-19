@@ -28,6 +28,10 @@ plane: ``/cp_pause`` (human takeover) and ``/cp_resume`` (safe resume, with an
 optional current-domain trust and a non-blocking live profile snapshot).
 Step 4 adds a token-protected ``/cp_screenshot`` GET proxy (vision fallback /
 diagnostics) and exposes ladder counters in ``/cp_status``.
+Step 7 adds token-protected ``/cp_proposal`` (pending proposal metadata),
+``/cp_proposal_shot`` (highlighted screenshot PNG) and ``/cp_proposal_decide``
+(approve/reject proxy) plus ``session_mode`` / ``proposal_pending`` in
+``/cp_status`` for the UI's session-mode badge and co-pilot proposal card.
 
 Auth: shared 16-char token in /tmp/stream.token (0600). `/ws`, `/`, `/cp_status`,
 `/cp_pause`, `/cp_resume` and `/cp_screenshot` require `?t=<token>` (or
@@ -218,6 +222,23 @@ async def cp_proxy_get(path):
                     "status": "error", "error": "invalid_cp_response"}
     except Exception:
         return 502, {"status": "error", "error": "control_plane_unavailable"}
+
+
+async def cp_proxy_get_raw(path):
+    token = cp_token_from_disk()
+    headers = {}
+    if token:
+        headers["x-artgen-cp-token"] = token
+    try:
+        async with ClientSession() as http:
+            async with http.get(CP_URL + path, headers=headers,
+                                timeout=10) as resp:
+                body = await resp.read()
+                ctype = str(resp.headers.get("Content-Type") or "")
+                return resp.status, body, ctype
+    except Exception:
+        return 502, b'{"status":"error","error":"control_plane_unavailable"}', \
+            "application/json"
 
 
 async def run_snapshot():
@@ -584,6 +605,9 @@ def make_app(streamer):
         blocked = 0
         tier1 = tier2 = tier3 = failures = 0
         guidance_updates = []
+        proposal_created = set()
+        proposal_approved = set()
+        proposal_rejected = set()
         try:
             for line in (audit_dir / "audit.jsonl").read_text(
                     encoding="utf-8", errors="replace").splitlines():
@@ -598,6 +622,17 @@ def make_app(streamer):
                     continue
                 if str(item.get("decision") or "").upper() in ("BLOCK", "HARD_PAUSE"):
                     blocked += 1
+                evt = str(item.get("event") or "").upper()
+                if evt in ("PROPOSAL_CREATED", "PROPOSAL_APPROVED",
+                           "PROPOSAL_REJECTED"):
+                    pid = str(item.get("proposal_id") or "").strip()
+                    if pid:
+                        if evt == "PROPOSAL_CREATED":
+                            proposal_created.add(pid)
+                        elif evt == "PROPOSAL_APPROVED":
+                            proposal_approved.add(pid)
+                        else:
+                            proposal_rejected.add(pid)
                 if item.get("event") == "LADDER_TIER":
                     if item.get("ok") is True:
                         try:
@@ -632,6 +667,27 @@ def make_app(streamer):
         allowed = session.get("allowed_domains") or []
         if not isinstance(allowed, list):
             allowed = []
+        mode_raw = str(session.get("session_mode") or "autonomous").strip().lower()
+        if mode_raw == "copilot":
+            mode_raw = "co-pilot"
+        if mode_raw not in ("autonomous", "co-pilot", "manual"):
+            mode_raw = "autonomous"
+        proposal_pending = bool(proposal_created - proposal_approved - proposal_rejected)
+        proposal_total = len(proposal_created)
+        proposal_ok = len(proposal_approved)
+        proposal_bad = len(proposal_rejected)
+        proposal = None
+        p_status, p_body = await cp_proxy_get("/cp/proposal")
+        if p_status == 200 and isinstance(p_body, dict):
+            proposal_pending = bool(p_body.get("proposal_pending"))
+            raw_prop = p_body.get("proposal")
+            proposal = raw_prop if isinstance(raw_prop, dict) else None
+            try:
+                proposal_total = int(p_body.get("proposals_total") or 0)
+                proposal_ok = int(p_body.get("proposals_approved") or 0)
+                proposal_bad = int(p_body.get("proposals_rejected") or 0)
+            except (TypeError, ValueError):
+                pass
         return web.json_response({
             "status": "ok",
             "state": info["state"],
@@ -641,10 +697,16 @@ def make_app(streamer):
             "paused_by": info["paused_by"],
             "current_domain": info["current_domain"],
             "current_url": info["current_url"],
+            "session_mode": mode_raw,
+            "proposal_pending": proposal_pending,
+            "proposal": proposal,
+            "proposals_total": proposal_total,
+            "proposals_approved": proposal_ok,
+            "proposals_rejected": proposal_bad,
             "session": {
                 "task_id": task,
                 "profile_name": str(session.get("profile_name") or "default")[:40],
-                "session_mode": str(session.get("session_mode") or "autonomous")[:20],
+                "session_mode": mode_raw,
                 "paused": info["paused"],
                 "state": info["state"],
                 "pause_reason": info["pause_reason"],
@@ -657,6 +719,10 @@ def make_app(streamer):
                 "tier1_hits": tier1, "tier2_hits": tier2,
                 "tier3_hits": tier3, "ladder_failures": failures,
                 "guidance_updates": guidance_updates,
+                "proposals_total": proposal_total,
+                "proposals_approved": proposal_ok,
+                "proposals_rejected": proposal_bad,
+                "proposal_pending": proposal_pending,
             },
             "ladder": ladder,
         })
@@ -708,6 +774,48 @@ def make_app(streamer):
         if not authorized(request):
             return web.Response(status=403, text="forbidden\n")
         status, body = await cp_proxy_get("/cp/screenshot")
+        return web.json_response(body, status=status,
+                                 headers={"Cache-Control": "no-store"})
+
+    async def cp_proposal(request):
+        if not authorized(request):
+            return web.Response(status=403, text="forbidden\n")
+        status, body = await cp_proxy_get("/cp/proposal")
+        return web.json_response(body, status=status,
+                                 headers={"Cache-Control": "no-store"})
+
+    async def cp_proposal_shot(request):
+        if not authorized(request):
+            return web.Response(status=403, text="forbidden\n")
+        status, body, ctype = await cp_proxy_get_raw("/cp/proposal/screenshot")
+        if status == 200 and ctype.lower().startswith("image/"):
+            return web.Response(body=body, status=200, content_type=ctype.split(";")[0],
+                                headers={"Cache-Control": "no-store"})
+        try:
+            parsed = json.loads(body.decode("utf-8", errors="replace"))
+        except Exception:
+            parsed = {"status": "error", "error": "proposal_screenshot_missing",
+                      "code": "PROPOSAL_SCREENSHOT_MISSING"}
+        if not isinstance(parsed, dict):
+            parsed = {"status": "error", "error": "proposal_screenshot_missing",
+                      "code": "PROPOSAL_SCREENSHOT_MISSING"}
+        return web.json_response(parsed, status=status,
+                                 headers={"Cache-Control": "no-store"})
+
+    async def cp_proposal_decide(request):
+        if not authorized(request):
+            return web.Response(status=403, text="forbidden\n")
+        try:
+            data = await request.json()
+        except Exception:
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        payload = {}
+        for key in ("proposal_id", "decision", "note"):
+            if data.get(key) is not None:
+                payload[key] = str(data.get(key))[:200]
+        status, body = await cp_proxy("/cp/proposal/decide", payload)
         return web.json_response(body, status=status,
                                  headers={"Cache-Control": "no-store"})
 
@@ -786,6 +894,9 @@ def make_app(streamer):
     app.router.add_post("/cp_pause", cp_pause)
     app.router.add_post("/cp_resume", cp_resume)
     app.router.add_get("/cp_screenshot", cp_screenshot)
+    app.router.add_get("/cp_proposal", cp_proposal)
+    app.router.add_get("/cp_proposal_shot", cp_proposal_shot)
+    app.router.add_post("/cp_proposal_decide", cp_proposal_decide)
     app.router.add_get("/", index)
     app.router.add_get("/stream.js", stream_js)
     app.router.add_get("/ws", ws_handler)
