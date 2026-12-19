@@ -12,17 +12,18 @@ link) and can act in it. The UI badge mirrors `/tmp/ai_state.txt`
 
 ## Reference files (Step 1 Control-Plane live; later phases planning)
 
-- `context/` — environment/world facts (`01` environment, `03` site-guidance template, `04` action execution ladder, `05` interrupt tier policy, `06` credit ledger schema).
+- `context/` — environment/world facts (`01` environment, `03` site-guidance template, `04` action execution ladder, `05` interrupt tier policy, `06` credit ledger schema); `context/sites/` holds static per-site guidance templates (`_template.json`, `generic.json`).
 - `system_prompts/` — role directives (`01` control agent, `03` vision fallback, `04` co-pilot proposal).
-- **Status:** Step 1 (Browser Control-Plane MVP + 7a domain/profile sandboxing + 7e baseline audit) and Step 2 (pause / human takeover inside the single live session) are live on the runner: loopback `127.0.0.1:6081`, per-profile domain policy, local audit tarball. Credit Ledger (Step 3), action tier ladder (Step 4), Video Studio (Steps 5–6) and co-pilot propose/approve (Step 7) are still planned.
+- **Status:** Steps 1–4 are live on the runner: loopback `127.0.0.1:6081` Control-Plane + per-profile domain policy + local audit tarball, pause/human takeover, Credit Ledger, and the 3-tier action execution ladder with runtime site guidance learning. Steps 5–6 (Video Studio smart routing/async storyboard) and Step 7 (session mode UI + co-pilot propose/approve) are still planned.
 
-## Control-Plane (Steps 1–2)
+## Control-Plane (Steps 1–4)
 
 - Endpoints on `127.0.0.1:6081`: `GET /cp/state`, `GET /cp/audit`,
-  `POST /cp/allow_domain`, `POST /cp/action`
+  `GET /cp/screenshot`, `GET /cp/credits`, `POST /cp/allow_domain`,
+  `POST /cp/action`
   (`navigate|read_dom|click|type|submit|screenshot|download`),
   `POST /cp/pause` (`reason`, `paused_by: human|policy`), `POST /cp/resume`
-  (`allow_current_domain`, `note`).
+  (`allow_current_domain`, `note`), `POST /cp/consume_credit`.
 - Auth: `x-artgen-cp-token` header with the per-session token from
   `/tmp/cp.token` (0600). Never print or log the token or run URLs.
 - State machine: `RUNNING | PAUSED_HARD | HUMAN_TAKEOVER`. While
@@ -36,7 +37,30 @@ link) and can act in it. The UI badge mirrors `/tmp/ai_state.txt`
   `HARD_PAUSE` (`UNVISITED_DOMAIN`) and must not be bypassed.
 - Audit: every action appends locally to `/tmp/browser_audit_<task>/audit.jsonl`
   (screenshots in `shots/`); there are no per-click Brain POSTs. Cleanup packs
-  one `<task>_browser_audit.tar.gz` to `artifacts` and reports `BROWSER_AUDIT`.
+  one `<task>_browser_audit.tar.gz` to `artifacts` and reports `BROWSER_AUDIT`
+  (including `tier1_hits`, `tier2_hits`, `tier3_hits`, `ladder_failures`,
+  `guidance_updates`). `LADDER_TIER` telemetry is best-effort per ladder action.
+
+## Action execution ladder (Step 4)
+
+- `POST /cp/action` with `ladder: true` / `use_ladder: true` or an `intent`
+  string runs the ordered ladder for `click|type|submit|download|read_dom|screenshot`.
+  `CP_PAUSED` (HTTP 423) and domain policy (`HARD_PAUSE` `409`) are always
+  enforced **before** any tier runs.
+- **Tier 1 — DOM/CDP direct:** tries explicit/known selectors from site guidance
+  (static templates in `context/sites/` + runtime learned guidance at
+  `<profile>/site_guidance/<site>.json`). Zero model and zero quota cost.
+- **Tier 2 — DOM-text fallback:** only after Tier 1 misses; streams page text
+  to `FAST_MODEL` (never strong quota, no screenshot) to identify a selector.
+  A successful selector is learned into the profile's site guidance file.
+- **Tier 3 — vision fallback:** only after Tier 1 **and** Tier 2 fail. The
+  control plane first calls Brain `QUOTA_CHECK` with
+  `stage='browser_vision_tier3'`; if denied it returns
+  `{ok:false, code:'VISION_QUOTA_EXHAUSTED'}` with **no** screenshot capture and
+  **no** vision model call. On allow, vision locates the element and the
+  learned selector is persisted for future Tier-1 hits.
+- `GET /cp/audit` / `GET /cp/status` expose ladder counters and learned guidance
+  labels; treat `VISION_QUOTA_EXHAUSTED` as a hard stop for vision, not a retry.
 
 ## Ground rules
 
