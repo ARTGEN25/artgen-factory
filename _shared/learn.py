@@ -48,6 +48,22 @@ SIGNATURES = [
      "**A pipeline step hangs until timeout** → an unbounded network/wait loop → time-box it and degrade gracefully with a fallback artifact."),
 ]
 
+VIDEO_SIGNATURES = [
+    (r"assemble_fail|ffmpeg|x264|xfade|concat",
+     "**FFmpeg assembly fails** → a segment/codec or transition filter rejected the graph → validate every scene source and keep the plain concat fallback."),
+    (r"tts failed|edge.?tts|voice\.mp3|words\.json",
+     "**Narration/TTS step fails** → network or voice synthesis returned no audio → retry bounded three times and never render an uncaptioned silent reel."),
+    (r"tsc|typecheck|remotion|tsx",
+     "**Remotion typecheck fails** → authored TSX or template drift broke compilation → restore the pristine template source before rendering."),
+    (r"storyboard_fallback|storyboard_warn|invalid.*storyboard",
+     "**Agent storyboard invalid** → schema or scene text broke validation → validate storyboard.json and synthesize a deterministic fallback from the topic."),
+    (r"hf_visuals|kaggle_visuals|asset_sourcing|procedural_fallback",
+     "**Visual route degrades to fallback** → GPU/web-AI tier was unavailable or returned an invalid asset → keep the bounded chain cache → web-AI → HF → Kaggle → stock → procedural."),
+]
+
+VIDEO_DEFAULT_LESSON = ("**Video build needed a correction** → the first storyboard/render pass missed a check → "
+                        "validate the storyboard schema, voice timings, and visual route before the final render.")
+
 CODE_LESSONS = {
     "ERR_RATE_LIMIT": "**Agent stage fails on a rate limit** → primary model quota exhausted → retry with backoff and a secondary model before giving up.",
     "ERR_AUTH": "**Agent stage fails with auth** → token missing/expired in the runner env → fail fast with a clear message; never retry an auth error.",
@@ -100,9 +116,10 @@ def build_signals(path, tail=120):
         return ""
 
 
-def pick_lessons(text, code):
+def pick_lessons(text, code, domain="builder"):
     out = []
-    for pattern, lesson in SIGNATURES:
+    signatures = VIDEO_SIGNATURES if domain == "video" else SIGNATURES
+    for pattern, lesson in signatures:
         if re.search(pattern, text, re.IGNORECASE):
             out.append(lesson)
             if len(out) >= 3:
@@ -110,7 +127,10 @@ def pick_lessons(text, code):
     if code and code in CODE_LESSONS and CODE_LESSONS[code] not in out:
         out.append(CODE_LESSONS[code])
     if not out:
-        out.append("**QA repair was required** → the first implementation missed the verification plan → make the architect's verification plan executable and have QA run it verbatim.")
+        if domain == "video":
+            out.append(VIDEO_DEFAULT_LESSON)
+        else:
+            out.append("**QA repair was required** → the first implementation missed the verification plan → make the architect's verification plan executable and have QA run it verbatim.")
     return out
 
 
@@ -143,20 +163,51 @@ def _tag_value(raw, default):
     return clean[:32] or default
 
 
-def tag_lessons(lessons, task_type, code):
+def _video_tag_value(raw, default):
+    clean = re.sub(r"[^A-Za-z0-9_.:-]+", "_", str(raw or "").strip()).strip("_")
+    return clean[:40] or default
+
+
+def tag_lessons(lessons, task_type, code, domain="builder", tags=None):
     ttag = _tag_value(task_type, "generic")
     ctag = _tag_value(str(code or "").upper(), "NONE")
-    return ["[type:%s] [code:%s] %s" % (ttag, ctag, lesson) for lesson in lessons]
+    if domain != "video":
+        return ["[type:%s] [code:%s] %s" % (ttag, ctag, lesson) for lesson in lessons]
+    tags = tags or {}
+    head = [
+        "[domain:video]",
+        "[type:%s]" % ttag,
+        "[code:%s]" % ctag,
+        "[format:%s]" % _video_tag_value(tags.get("format"), "9:16"),
+        "[style:%s]" % _video_tag_value(tags.get("style"), "cinematic"),
+        "[route:%s]" % _video_tag_value(tags.get("route"), "UNKNOWN"),
+        "[caption:%s]" % _video_tag_value(tags.get("caption"), "burned_karaoke"),
+        "[pacing:%s]" % _video_tag_value(tags.get("pacing"), "hook_first"),
+    ]
+    mistake = _video_tag_value(tags.get("mistake"), "")
+    if mistake:
+        head.append("[mistake:%s]" % mistake)
+    prefix = " ".join(head)
+    return ["%s %s" % (prefix, lesson) for lesson in lessons]
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="generic QA lessons")
+    ap.add_argument("--domain", choices=["builder", "video"], default="builder",
+                    help="lesson domain: builder (default) or video")
     ap.add_argument("--qa-report", default="")
     ap.add_argument("--build-log", default="")
     ap.add_argument("--task-type", default="generic")
     ap.add_argument("--code", default="")
     ap.add_argument("--stage", default="repair")
     ap.add_argument("--out", default="/tmp/artgen_lessons.md")
+    # Video-domain context tags (ignored by the builder domain).
+    ap.add_argument("--format", "--aspect", dest="format", default="")
+    ap.add_argument("--style", default="")
+    ap.add_argument("--route", "--gpu-route", dest="route", default="")
+    ap.add_argument("--caption", default="")
+    ap.add_argument("--pacing", default="")
+    ap.add_argument("--mistake", default="")
     args = ap.parse_args(argv)
 
     text = " ".join(filter(None, [
@@ -164,8 +215,17 @@ def main(argv=None):
         build_signals(args.build_log),
     ]))
     code = args.code.strip().upper()
-    lessons = pick_lessons(text, code)
-    write_lessons(args.out, tag_lessons(lessons, args.task_type, code))
+    lessons = pick_lessons(text, code, args.domain)
+    tags = {
+        "format": args.format,
+        "style": args.style,
+        "route": args.route,
+        "caption": args.caption,
+        "pacing": args.pacing,
+        "mistake": args.mistake,
+    }
+    write_lessons(args.out, tag_lessons(lessons, args.task_type, code,
+                                        domain=args.domain, tags=tags))
     return 0
 
 

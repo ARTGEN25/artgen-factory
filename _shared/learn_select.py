@@ -25,21 +25,29 @@ DEFAULT_MAX_BYTES = 8000
 _RE_TYPE = re.compile(r"\[type:([^\]]+)\]", re.I)
 _RE_CODE = re.compile(r"\[code:([^\]]+)\]", re.I)
 _RE_SKILL = re.compile(r"\[skill:([^\]]+)\]", re.I)
+_RE_DOMAIN = re.compile(r"\[domain:([^\]]+)\]", re.I)
 
 
 def _norm(value):
     return re.sub(r"[^a-z0-9_]+", "_", str(value or "").strip().lower()).strip("_")
 
 
-def score_line(line, line_no, total, task_type):
+def score_line(line, line_no, total, task_type, domain="builder"):
     """Higher is better. Relevance first, recency second."""
     want = _norm(task_type) or "generic"
     type_match = _RE_TYPE.search(line)
     line_type = _norm(type_match.group(1)) if type_match else ""
     skill_match = _RE_SKILL.search(line)
     line_skill = _norm(skill_match.group(1)) if skill_match else ""
+    domain_match = _RE_DOMAIN.search(line)
+    line_domain = _norm(domain_match.group(1)) if domain_match else ""
 
     score = 0.0
+    if line_domain:
+        if line_domain == _norm(domain):
+            score += 30.0
+        else:
+            score -= 30.0
     if line_type:
         if line_type == want:
             score += 100.0
@@ -73,14 +81,26 @@ def score_line(line, line_no, total, task_type):
     return score
 
 
-def select_lines(text, task_type, max_bytes=DEFAULT_MAX_BYTES):
+def select_lines(text, task_type, max_bytes=DEFAULT_MAX_BYTES, domain="builder"):
     raw_lines = [ln.strip() for ln in str(text or "").splitlines() if ln.strip()]
     if not raw_lines:
         return []
+    domains = [_norm((_RE_DOMAIN.search(ln).group(1) if _RE_DOMAIN.search(ln) else ""))
+               for ln in raw_lines]
+    if _norm(domain) == "video":
+        video_lines = [ln for ln, d in zip(raw_lines, domains) if d == "video"]
+        if video_lines:
+            raw_lines = video_lines
+            domains = ["video"] * len(raw_lines)
+    else:
+        builder_lines = [ln for ln, d in zip(raw_lines, domains) if d != "video"]
+        if builder_lines:
+            raw_lines = builder_lines
+            domains = [d for d in domains if d != "video"]
     total = len(raw_lines)
     scored = []
     for idx, line in enumerate(raw_lines):
-        scored.append((score_line(line, idx, total, task_type), idx, line))
+        scored.append((score_line(line, idx, total, task_type, domain=domain), idx, line))
     # Highest score first; ties prefer the newer line.
     scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
 
@@ -111,6 +131,8 @@ def main(argv=None):
     ap.add_argument("mistakes_file")
     ap.add_argument("task_type", nargs="?", default="generic")
     ap.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BYTES)
+    ap.add_argument("--domain", choices=["builder", "video"], default="builder",
+                    help="select lessons for the builder (default) or video domain")
     args = ap.parse_args(argv)
 
     try:
@@ -119,7 +141,7 @@ def main(argv=None):
     except OSError:
         return 0
 
-    lines = select_lines(text, args.task_type, args.max_bytes)
+    lines = select_lines(text, args.task_type, args.max_bytes, domain=args.domain)
     for line in lines:
         sys.stdout.write(line + "\n")
     return 0

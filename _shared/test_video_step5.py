@@ -664,13 +664,16 @@ def test_proof4d_static_contracts():
                 "actions/setup-python@v4", "actions/setup-python@v5"):
         assert old not in wf, old
 
-    # Workflow inputs stay exactly the original four.
+    # Step 6 added stage/resume_ckpt/auto_approve; nothing else may appear.
     try:
         import yaml  # type: ignore
         data = yaml.safe_load(wf)
         on = data.get("on", data.get(True))
         inputs = on["workflow_dispatch"]["inputs"]
-        assert sorted(inputs.keys()) == ["format", "raw_folder", "task_id", "topic"], inputs
+        assert sorted(inputs.keys()) == [
+            "auto_approve", "format", "raw_folder", "resume_ckpt", "stage",
+            "task_id", "topic",
+        ], inputs
     except ImportError:
         pass
 

@@ -10,6 +10,10 @@
 # A stalled or unhelpful agent can therefore never leave out/ empty.
 #
 # Env: TOPIC, FORMAT_IN (9:16|16:9), WORKDIR (default /tmp/video_work), CHROME_BIN.
+# Step 6: PREVIEW_ONLY=1 stops after a fast low-res out/preview.mp4 and exits 0;
+# STAGE=edit_only|build_only|all tags learnings. Learnings flow through
+# learn.py --domain video, learn_select.py --domain video and
+# learn_sync.py --domain video.
 
 set -uo pipefail
 
@@ -21,6 +25,19 @@ BUILD_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 log() { echo "VIDEO_BUILD: $*"; }
 fail() { echo "VIDEO_BUILD_FAIL: $*" >&2; exit 1; }
 
+# Throttled structured progress (best effort; never prints secrets/URLs).
+progress_emit() {
+  local stage="$1" idx="$2" total="$3" label="$4" tier="${5:-fast}"
+  local helper="$BUILD_SCRIPT_DIR/progress_emit.sh"
+  [ -f "$helper" ] || return 0
+  TASK_ID="${TASK_ID:-}" APPS_SCRIPT_URL="${APPS_SCRIPT_URL:-}" \
+    APPS_SCRIPT_TOKEN="${APPS_SCRIPT_TOKEN:-}" \
+    bash "$helper" "$stage" "$idx" "$total" "$label" "$tier" >/dev/null 2>&1 || true
+}
+
+STAGE="${STAGE:-edit_only}"
+PREVIEW_ONLY="${PREVIEW_ONLY:-0}"
+
 [ -d "$WORKDIR" ] || fail "work dir missing: $WORKDIR"
 cd "$WORKDIR" || fail "cannot cd $WORKDIR"
 mkdir -p public out
@@ -28,7 +45,8 @@ mkdir -p public out
 [ -s video_audio.py ] || fail "video_audio.py missing in $WORKDIR"
 [ -f src/index.ts ] || fail "Remotion entry src/index.ts missing"
 
-log "start topic_len=${#TOPIC} format=${FORMAT_IN}"
+log "start topic_len=${#TOPIC} format=${FORMAT_IN} stage=${STAGE} preview_only=${PREVIEW_ONLY}"
+progress_emit asset_sourcing 1 4 asset_sourcing fast
 
 # ---------------------------------------------------------------------------
 # 1. Storyboard: validate, sanitize media, or synthesize a fallback from TOPIC.
@@ -826,6 +844,8 @@ with open(tmp, "w", encoding="utf-8") as fh:
 os.replace(tmp, path)
 PY
 
+progress_emit storyboard_preview 2 4 storyboard_preview fast
+
 # ---------------------------------------------------------------------------
 # 6. Transparent Remotion HUD cards (max three stills, one per distinct card).
 # ---------------------------------------------------------------------------
@@ -864,10 +884,23 @@ while [ "$i" -lt "$HUD_COUNT" ]; do
 done
 log "REMOTION_HUD_CARDS=${HUD_OK}"
 
+# Step 6 edit stage: stop after the low-res preview (storyboard approval gate).
+if [ "${PREVIEW_ONLY:-0}" = "1" ]; then
+  progress_emit assemble_preview 3 4 assemble_preview fast
+  python3 video_assemble.py assemble --preview --preview-out out/preview.mp4 \
+    || fail "ffmpeg preview assembly"
+  [ -s out/preview.mp4 ] || fail "out/preview.mp4 missing after preview assembly"
+  PREVIEW_BYTES="$(wc -c < out/preview.mp4 | tr -d ' ')"
+  log "preview done preview.mp4 bytes=${PREVIEW_BYTES}"
+  echo "VIDEO_PREVIEW_OK bytes=${PREVIEW_BYTES}"
+  exit 0
+fi
+
 # ---------------------------------------------------------------------------
 # 7. Fast FFmpeg master: per-scene segments -> 0.25s xfade -> HUD overlay ->
 #    burned .ass karaoke captions -> narration mux. No full Remotion render.
 # ---------------------------------------------------------------------------
+progress_emit final_render 4 4 final_render fast
 python3 video_assemble.py assemble || fail "ffmpeg master assembly"
 [ -s out/final.mp4 ] || fail "out/final.mp4 missing after assembly"
 
@@ -896,5 +929,20 @@ PY
 
 BYTES="$(wc -c < out/final.mp4 | tr -d ' ')"
 [ "${BYTES:-0}" -gt 0 ] || fail "final.mp4 is empty"
+
+# 9. Video-domain lesson capture (best effort; workflow publishes video.md with
+#    learn_select.py / learn_sync.py --domain video).
+if [ -f "$BUILD_SCRIPT_DIR/learn.py" ]; then
+  python3 "$BUILD_SCRIPT_DIR/learn.py" --domain video \
+    --build-log "${VIDEO_BUILD_LOG:-/tmp/video_build.log}" \
+    --task-type video_studio --code "${VIDEO_CODE:-OK}" \
+    --stage "${STAGE:-edit_only}" \
+    --format "$FORMAT_IN" --style "${VISUAL_STYLE:-3D Pixar-style cinematic}" \
+    --route "${GPU_ROUTE:-UNKNOWN}" --caption "burned_karaoke" \
+    --pacing "hook_first" --mistake "${STAGE:-edit_only}" \
+    --out "${ARTGEN_LESSONS_OUT:-/tmp/artgen_lessons.md}" \
+    >/tmp/video_learn_build.log 2>&1 || true
+fi
+
 log "done final.mp4 bytes=${BYTES}"
 echo "VIDEO_BUILD_OK bytes=${BYTES}"

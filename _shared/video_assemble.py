@@ -21,6 +21,12 @@ import sys
 
 FPS = 30
 XFADE = 0.25
+# Step 6: fast low-res draft preview (storyboard approval gate) before the
+# heavy 1080x1920 final render. Same timeline/captions, ~5x fewer pixels.
+PREVIEW_FPS = 24
+PREVIEW_PRESET = "ultrafast"
+PREVIEW_CRF = 30
+PREVIEW_DIMS = {"9:16": (480, 854), "16:9": (640, 360)}
 
 
 def ffprobe_duration(path):
@@ -40,8 +46,14 @@ def load_story():
         return json.load(fh)
 
 
-def dims(fmt):
+def dims(fmt, preview=False):
+    if preview:
+        return PREVIEW_DIMS.get(str(fmt or "9:16"), PREVIEW_DIMS["9:16"])
     return (1080, 1920) if fmt != "16:9" else (1920, 1080)
+
+
+def preview_dims(fmt):
+    return dims(fmt, preview=True)
 
 
 def accents(story):
@@ -150,7 +162,7 @@ def pick_sources(scenes):
 
 
 def build_segment(index, kind, src, duration, hud_png, w, h, c0, c1,
-                  zoom_in=False):
+                  zoom_in=False, fps=FPS, preset="veryfast", crf=20):
     out = "out/seg/seg_%02d.mp4" % index
     cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
 
@@ -159,7 +171,7 @@ def build_segment(index, kind, src, duration, hud_png, w, h, c0, c1,
     zoom = "min(1.0+0.0024*on,1.20)" if zoom_in else "min(1.0+0.0010*on,1.12)"
     zoom_flt = (
         "zoompan=z='%s':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
-        "d=1:s=%dx%d:fps=%d,setsar=1" % (zoom, w, h, FPS)
+        "d=1:s=%dx%d:fps=%d,setsar=1" % (zoom, w, h, fps)
     )
 
     if kind == "image":
@@ -178,7 +190,7 @@ def build_segment(index, kind, src, duration, hud_png, w, h, c0, c1,
         else:
             base = (
                 "scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,"
-                "fps=%d,setsar=1" % (w, h, w, h, FPS)
+                "fps=%d,setsar=1" % (w, h, w, h, fps)
             )
     else:
         cmd += ["-f", "lavfi", "-i",
@@ -199,8 +211,8 @@ def build_segment(index, kind, src, duration, hud_png, w, h, c0, c1,
         fc = "[0:v]%s,format=yuv420p[v]" % base
 
     cmd += ["-filter_complex", fc, "-map", "[v]", "-t", "%.3f" % duration,
-            "-r", str(FPS), "-c:v", "libx264", "-preset", "veryfast",
-            "-crf", "20", "-pix_fmt", "yuv420p", "-an", out]
+            "-r", str(fps), "-c:v", "libx264", "-preset", preset,
+            "-crf", str(crf), "-pix_fmt", "yuv420p", "-an", out]
 
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode == 0 and os.path.isfile(out) and os.path.getsize(out) > 2048:
@@ -220,8 +232,8 @@ def build_segment(index, kind, src, duration, hud_png, w, h, c0, c1,
     else:
         fc = "[0:v]format=yuv420p[v]"
     cmd += ["-filter_complex", fc, "-map", "[v]", "-t", "%.3f" % duration,
-            "-r", str(FPS), "-c:v", "libx264", "-preset", "veryfast",
-            "-crf", "20", "-pix_fmt", "yuv420p", "-an", out]
+            "-r", str(fps), "-c:v", "libx264", "-preset", preset,
+            "-crf", str(crf), "-pix_fmt", "yuv420p", "-an", out]
     subprocess.run(cmd, capture_output=True, text=True)
     return out
 
@@ -242,12 +254,14 @@ def ass_time(ms):
     return "%d:%02d:%02d.%02d" % (hours, minutes, seconds, int(ms / 10))
 
 
-def write_ass(words, accent, fmt, total_ms):
+def write_ass(words, accent, fmt, total_ms, preview=False):
     accent_hex = ass_color(accent)
     white = "&H00FFFFFF"
-    font_size = 66 if fmt != "16:9" else 54
-    margin_v = 420 if fmt != "16:9" else 96
-    play_w, play_h = dims(fmt)
+    base_w, base_h = dims(fmt)
+    play_w, play_h = dims(fmt, preview=preview)
+    scale = float(play_h) / float(base_h)
+    font_size = max(12, int(round((66 if fmt != "16:9" else 54) * scale)))
+    margin_v = max(12, int(round((420 if fmt != "16:9" else 96) * scale)))
 
     # Group words into 1-4 word caption lines.
     lines = []
@@ -311,11 +325,15 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     return events
 
 
-def assemble():
+def assemble(preview=False, out_path=None):
     story = load_story()
     scenes = story.get("scenes") or []
     fmt = os.environ.get("FORMAT_IN", "9:16")
-    w, h = dims(fmt)
+    w, h = dims(fmt, preview=preview)
+    fps = PREVIEW_FPS if preview else FPS
+    preset = PREVIEW_PRESET if preview else "veryfast"
+    crf = PREVIEW_CRF if preview else 20
+    output = out_path or ("out/preview.mp4" if preview else "out/final.mp4")
     accent, _accent2, c0, c1 = accents(story)
 
     total = ffprobe_duration("public/voice.mp3")
@@ -358,10 +376,10 @@ def assemble():
     for index, ((kind, src, origin), length) in enumerate(zip(sources, lengths)):
         hud_png = "out/hud/hud_%s.png" % hud_map.get(str(index), 0)
         build_segment(index, kind, src, length, hud_png, w, h, c0, c1,
-                      zoom_in=(index == 0))
+                      zoom_in=(index == 0), fps=fps, preset=preset, crf=crf)
         print("SCENE_SRC=%d %s %s %.2fs" % (index, origin, os.path.basename(src) or "-", length))
 
-    write_ass(words, accent, fmt, int(total * 1000))
+    write_ass(words, accent, fmt, int(total * 1000), preview=preview)
 
     inputs = []
     for index in range(n):
@@ -379,14 +397,17 @@ def assemble():
     parts.append("%sass=captions.ass[vout]" % prev)
     graph = ";".join(parts)
 
+    parent = os.path.dirname(output)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"] + inputs + [
         "-filter_complex", graph, "-map", "[vout]", "-map", "%d:a" % n,
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+        "-c:v", "libx264", "-preset", preset, "-crf", str(crf),
         "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
-        "-movflags", "+faststart", "-t", "%.3f" % duration, "out/final.mp4",
+        "-movflags", "+faststart", "-t", "%.3f" % duration, output,
     ]
     result = subprocess.run(cmd, capture_output=True, text=True)
-    ok = result.returncode == 0 and os.path.isfile("out/final.mp4")
+    ok = result.returncode == 0 and os.path.isfile(output)
     if not ok:
         print("XFADE_FAIL %s" % " | ".join((result.stderr or "").strip().splitlines()[-2:])[:300])
         # Plain concat fallback: no transitions, same captions/audio.
@@ -397,27 +418,63 @@ def assemble():
                "-f", "concat", "-safe", "0", "-i", "/tmp/segs.txt",
                "-i", "public/voice.mp3",
                "-vf", "ass=captions.ass", "-map", "0:v", "-map", "1:a",
-               "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+               "-c:v", "libx264", "-preset", preset, "-crf", str(crf),
                "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
                "-ar", "48000", "-movflags", "+faststart",
-               "-t", "%.3f" % duration, "out/final.mp4"]
+               "-t", "%.3f" % duration, output]
         result = subprocess.run(cmd, capture_output=True, text=True)
         if result.returncode != 0:
             print("ASSEMBLE_FAIL %s" % " | ".join((result.stderr or "").strip().splitlines()[-2:])[:300],
                   file=sys.stderr)
             return 1
 
-    print("ASSEMBLE_OK duration=%.2fs scenes=%d" % (duration, n))
+    print("ASSEMBLE_OK mode=%s duration=%.2fs scenes=%d out=%s"
+          % ("preview" if preview else "final", duration, n, output))
     return 0
 
 
-def main():
-    mode = sys.argv[1] if len(sys.argv) > 1 else ""
+def _parse_cli(argv):
+    args = list(argv or [])
+    mode = ""
+    if args and not args[0].startswith("-"):
+        mode = args.pop(0)
+    preview = mode == "preview"
+    out_path = None
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--preview":
+            preview = True
+        elif arg == "--preview-out":
+            i += 1
+            if i >= len(args):
+                raise ValueError("--preview-out requires a path")
+            out_path = args[i]
+            preview = True
+        elif arg.startswith("--preview-out="):
+            out_path = arg.split("=", 1)[1]
+            preview = True
+        else:
+            raise ValueError("unknown option: %s" % arg)
+        i += 1
+    if mode == "preview":
+        mode = "assemble"
+    return mode, preview, out_path
+
+
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    try:
+        mode, preview, out_path = _parse_cli(args)
+    except ValueError as exc:
+        print("video_assemble.py: %s" % exc, file=sys.stderr)
+        return 2
     if mode == "hud-specs":
         return hud_specs()
-    if mode == "assemble":
-        return assemble()
-    print("usage: video_assemble.py hud-specs|assemble", file=sys.stderr)
+    if mode == "assemble" or (mode == "" and preview):
+        return assemble(preview=preview, out_path=out_path)
+    print("usage: video_assemble.py hud-specs|assemble [--preview] [--preview-out PATH]",
+          file=sys.stderr)
     return 2
 
 

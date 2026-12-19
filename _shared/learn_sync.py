@@ -6,7 +6,10 @@ appends only the new ones to `ARTGEN25/artgen-memory`, then adds one light
 session row for a verified build. Never writes project code, paths, or secrets.
 
     python3 _shared/learn_sync.py <project> <task_type> <task_id> <status> \
-        <run_url> [archive_url] [apk_url]
+        <run_url> [archive_url] [apk_url] [--domain builder|video]
+
+With `--domain video` the lessons go to `learnings/video.md`; the default
+builder domain keeps `learnings/mistakes_fixed.md`.
 
 Requires `ARTGEN_PAT` in the environment. Exit is always 0: memory is
 best-effort and must never fail a build.
@@ -33,12 +36,35 @@ def run(cmd, env, check=False):
 
 
 def main(argv):
-    if len(argv) < 5:
-        print("LEARN_SYNC: usage: project task_type task_id status run_url [archive] [apk]")
+    args = list(argv)
+    domain = "builder"
+    filtered = []
+    i = 0
+    while i < len(args):
+        item = str(args[i])
+        if item == "--domain":
+            if i + 1 >= len(args):
+                print("LEARN_SYNC: --domain requires builder|video")
+                return 0
+            domain = str(args[i + 1]).strip().lower()
+            i += 2
+            continue
+        if item.startswith("--domain="):
+            domain = item.split("=", 1)[1].strip().lower()
+            i += 1
+            continue
+        filtered.append(args[i])
+        i += 1
+    if domain not in ("builder", "video"):
+        print("LEARN_SYNC: invalid --domain (builder|video)")
         return 0
-    project, ttype, task_id, status, run_url = argv[:5]
-    archive_url = argv[5] if len(argv) > 5 else ""
-    apk_url = argv[6] if len(argv) > 6 else ""
+    args = filtered
+    if len(args) < 5:
+        print("LEARN_SYNC: usage: project task_type task_id status run_url [archive] [apk] [--domain builder|video]")
+        return 0
+    project, ttype, task_id, status, run_url = args[:5]
+    archive_url = args[5] if len(args) > 5 else ""
+    apk_url = args[6] if len(args) > 6 else ""
 
     token = os.environ.get("ARTGEN_PAT", "").strip()
     if not token:
@@ -49,6 +75,12 @@ def main(argv):
     if os.path.isfile(LESSONS):
         with open(LESSONS, encoding="utf-8") as fh:
             lessons = [ln.rstrip() for ln in fh if ln.strip()]
+    if domain == "video":
+        video_only = [ln for ln in lessons if "[domain:video]" in ln.lower()]
+        if video_only:
+            lessons = video_only
+    else:
+        lessons = [ln for ln in lessons if "[domain:video]" not in ln.lower()]
 
     if not lessons and status != "VERIFIED":
         print("LEARN_SYNC: nothing to sync")
@@ -67,7 +99,16 @@ def main(argv):
             return 0
 
         if lessons:
-            target = os.path.join(repo, "learnings", "mistakes_fixed.md")
+            if domain == "video":
+                target = os.path.join(repo, "learnings", "video.md")
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                if not os.path.isfile(target):
+                    with open(target, "w", encoding="utf-8") as fh:
+                        fh.write("# Video learnings\n\nAppend-only. One line per lesson.\n")
+                label = "video lessons"
+            else:
+                target = os.path.join(repo, "learnings", "mistakes_fixed.md")
+                label = "generic lessons"
             with open(target, encoding="utf-8") as fh:
                 text = fh.read()
             seen = set(ln.strip() for ln in text.splitlines() if ln.strip())
@@ -76,7 +117,7 @@ def main(argv):
                 with open(target, "a", encoding="utf-8") as fh:
                     fh.write("\n" + "\n".join(fresh) + "\n")
                 changed.append("learnings +%d" % len(fresh))
-                print("LEARN_SYNC: added %d generic lesson(s)" % len(fresh))
+                print("LEARN_SYNC: added %d %s" % (len(fresh), label))
 
         if status == "VERIFIED" and run_url:
             sess = os.path.join(repo, "sessions", "README.md")

@@ -5,13 +5,19 @@ name: Video Studio
 # TASK_RESULT on the way out.
 #
 # Two jobs, two budgets:
-#   edit  — the agent writes script/storyboard/look. Gets ~6h (GitHub's per-job
-#           ceiling) because editing is the slow, creative part.
+#   edit  — the agent writes script/storyboard/look, then the deterministic
+#           preview pass uploads a low-res preview plus the checkpoint and
+#           exits. Gets ~6h (GitHub's per-job ceiling) because editing is the
+#           slow, creative part.
 #   build — deterministic audio/tsc/render/verify/upload. Capped at 2h.
 # The jobs share state through a Drive checkpoint (ckpt_<task>.tar.gz), so a
 # timed-out edit still hands a usable storyboard/script/audio to the build.
 #
-# Contract with artgen-gateway/api/dispatch.js: these exact four inputs.
+# Step 6 storyboard gate: edit_only stops at WAITING_APPROVAL with a low-res
+# preview and 0 idle runner minutes; build_only resumes one approved storyboard
+# from its checkpoint; all (or auto_approve=true) is the legacy single run.
+#
+# Contract with artgen-gateway/api/dispatch.js: these exact seven inputs.
 
 on:
   workflow_dispatch:
@@ -35,6 +41,21 @@ on:
         required: false
         default: ''
         type: string
+      stage:
+        description: 'edit_only (preview + approval), build_only (resume ckpt) or all'
+        required: false
+        default: 'edit_only'
+        type: string
+      resume_ckpt:
+        description: Optional checkpoint filename from a prior edit stage
+        required: false
+        default: ''
+        type: string
+      auto_approve:
+        description: 'Skip the storyboard approval gate (true|false)'
+        required: false
+        default: 'false'
+        type: string
 
 permissions:
   contents: read
@@ -42,6 +63,7 @@ permissions:
 jobs:
   edit:
     name: VIDEO_EDIT
+    if: ${{ inputs.stage != 'build_only' }}
     runs-on: ubuntu-latest
     # 6h platform ceiling; leaves ~9 min for setup + checkpoint upload.
     timeout-minutes: 359
@@ -54,6 +76,8 @@ jobs:
       TOPIC: ${{ inputs.topic }}
       FORMAT_IN: ${{ inputs.format }}
       RAW_FOLDER: ${{ inputs.raw_folder }}
+      STAGE: ${{ inputs.stage }}
+      AUTO_APPROVE: ${{ inputs.auto_approve }}
       MODEL: opencode/deepseek-v4.1-flash-free
       VIDEO_ALLOWED_DOMAINS: ${{ vars.VIDEO_ALLOWED_DOMAINS }}
     steps:
@@ -72,6 +96,28 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: '3.11'
+
+      - name: Mount video learnings (read gate)
+        continue-on-error: true
+        env:
+          ARTGEN_PAT: ${{ secrets.ARTGEN_PAT }}
+        run: |
+          set -uo pipefail
+          rm -rf /tmp/artgen_memory /tmp/video_lessons.md
+          if [ -z "${ARTGEN_PAT:-}" ]; then
+            echo "VIDEO_MEMORY_SKIP: ARTGEN_PAT missing (editing without past lessons)"
+            exit 0
+          fi
+          echo "::add-mask::$ARTGEN_PAT"
+          git clone --quiet --depth 1 \
+            "https://x-access-token:${ARTGEN_PAT}@github.com/ARTGEN25/artgen-memory.git" \
+            /tmp/artgen_memory 2>&1 | sed "s/${ARTGEN_PAT}/***/g" || \
+            echo "VIDEO_MEMORY_WARN: clone failed (editing without past lessons)"
+          if [ -f /tmp/artgen_memory/learnings/video.md ]; then
+            python3 _shared/learn_select.py /tmp/artgen_memory/learnings/video.md video_studio \
+              --domain video --max-bytes 8000 > /tmp/video_lessons.md 2>/dev/null || true
+            echo "VIDEO_MEMORY_LESSONS=$(wc -l < /tmp/video_lessons.md | tr -d ' ')"
+          fi
 
       - name: Cache Remotion deps
         id: depcache
@@ -236,6 +282,9 @@ jobs:
           if [ -n "${RAW_FOLDER:-}" ]; then
             PROMPT_TEXT="$PROMPT_TEXT Raw footage/stills are already in /tmp/video_work/public/assets/ from Drive folder ${RAW_FOLDER}. Reference them only through storyboard media {type:image|video, src:'assets/<file>'} for files that actually exist there."
           fi
+          if [ -s /tmp/video_lessons.md ]; then
+            PROMPT_TEXT="$PROMPT_TEXT Past video lessons (avoid repeating these): $(tr '\n' ' ' < /tmp/video_lessons.md | cut -c1-2400)"
+          fi
 
           RC=0
           printf '%s' "$PROMPT_TEXT" > /tmp/video_prompt.txt
@@ -316,6 +365,21 @@ jobs:
           grep -aE "ASSET_SOURCING_|HF_|KAGGLE_|STOCK_|PROCEDURAL_|CP_|SITE_TIMEOUT" \
             /tmp/asset_sourcing.log 2>/dev/null | tail -n 10 || true
 
+      - name: Storyboard preview (deterministic, low-res)
+        timeout-minutes: 40
+        run: |
+          set -uo pipefail
+          rc=0
+          WORKDIR=/tmp/video_work \
+          TOPIC="$TOPIC" \
+          FORMAT_IN="${FORMAT_IN:-9:16}" \
+          PRISTINE_SRC=/tmp/video_src_pristine \
+          CHROME_BIN="${CHROME_BIN:-}" \
+          STAGE="${STAGE:-edit_only}" \
+          PREVIEW_ONLY=1 \
+          bash _shared/video_build.sh 2>&1 | tee /tmp/video_preview_build.log || rc=$?
+          exit "$rc"
+
       - name: Checkpoint
         if: always()
         run: |
@@ -329,6 +393,7 @@ jobs:
           [ -f script.txt ] && FILES+=(script.txt)
           [ -f public/voice.mp3 ] && FILES+=(public/voice.mp3)
           [ -f public/words.json ] && FILES+=(public/words.json)
+          [ -d public/assets ] && FILES+=(public/assets)
           [ -d src ] && FILES+=(src)
           [ -f agent_diag.txt ] && FILES+=(agent_diag.txt)
           if [ "${#FILES[@]}" -eq 0 ]; then
@@ -350,10 +415,85 @@ jobs:
             tail -n 5 /tmp/ckpt_upload.log 2>/dev/null || true
           fi
 
+          # Step 6: publish the low-res preview + storyboard so the approval
+          # card can link to both before the build job ever starts.
+          if [ -s out/preview.mp4 ]; then
+            PREVIEW_NAME="preview_${TASK_ID:-$RUN_ID}.mp4"
+            if bash "$REPO_ROOT/_shared/callback.sh" upload video_renders \
+                 "/tmp/video_work/out/preview.mp4" "$PREVIEW_NAME" video/mp4 \
+                 >/tmp/preview_upload.log 2>&1; then
+              echo "PREVIEW_UPLOADED $PREVIEW_NAME"
+              PREVIEW_ID="$(grep -oE 'DRIVE_FILE_ID=[A-Za-z0-9_-]+' /tmp/preview_upload.log | head -n 1 | cut -d= -f2)"
+              if [ -n "$PREVIEW_ID" ] && [ "$PREVIEW_ID" != "unknown" ]; then
+                echo "https://drive.google.com/file/d/${PREVIEW_ID}/view" > /tmp/preview_url.txt
+              fi
+            else
+              echo "PREVIEW_UPLOAD_FAIL"
+              tail -n 5 /tmp/preview_upload.log 2>/dev/null || true
+            fi
+          else
+            echo "PREVIEW_MISSING: no out/preview.mp4 to upload"
+          fi
+          if [ -f public/storyboard.json ]; then
+            STORY_NAME="storyboard_${TASK_ID:-$RUN_ID}.json"
+            if bash "$REPO_ROOT/_shared/callback.sh" upload video_assets \
+                 "/tmp/video_work/public/storyboard.json" "$STORY_NAME" application/json \
+                 >/tmp/storyboard_upload.log 2>&1; then
+              echo "STORYBOARD_UPLOADED $STORY_NAME"
+              STORY_ID="$(grep -oE 'DRIVE_FILE_ID=[A-Za-z0-9_-]+' /tmp/storyboard_upload.log | head -n 1 | cut -d= -f2)"
+              if [ -n "$STORY_ID" ] && [ "$STORY_ID" != "unknown" ]; then
+                echo "https://drive.google.com/file/d/${STORY_ID}/view" > /tmp/storyboard_url.txt
+              fi
+            else
+              echo "STORYBOARD_UPLOAD_FAIL"
+            fi
+          fi
+
+      - name: Report storyboard awaiting approval
+        if: ${{ success() && inputs.auto_approve != 'true' && inputs.stage != 'all' }}
+        run: |
+          set -uo pipefail
+          [ -n "${TASK_ID:-}" ] || { echo "APPROVAL_SKIP: no task_id"; exit 0; }
+          CKPT="ckpt_${TASK_ID}.tar.gz"
+          STORYBOARD_URL="$(cat /tmp/storyboard_url.txt 2>/dev/null || true)"
+          PREVIEW_URL="$(cat /tmp/preview_url.txt 2>/dev/null || true)"
+          RESULT_JSON="$(TASK_ID="$TASK_ID" RUN_ID="${RUN_ID:-}" TOPIC="${TOPIC:-}" \
+            FORMAT_IN="${FORMAT_IN:-9:16}" RAW_FOLDER="${RAW_FOLDER:-}" \
+            CKPT="$CKPT" STORYBOARD_URL="$STORYBOARD_URL" PREVIEW_URL="$PREVIEW_URL" \
+            python3 - <<'PY'
+          import json, os
+          task_id = os.environ.get("TASK_ID", "")
+          summary = "storyboard ready for approval"
+          if os.environ.get("PREVIEW_URL"):
+              summary += " lowres_preview=" + os.environ["PREVIEW_URL"]
+          payload = {
+              "event_type": "TASK_RESULT",
+              "task_id": task_id,
+              "run_id": os.environ.get("RUN_ID", ""),
+              "run_url": "https://github.com/%s/actions/runs/%s" % (
+                  os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("RUN_ID", "")),
+              "mode": "VIDEO_STUDIO",
+              "source": "video-studio",
+              "status": "awaiting_approval",
+              "summary": summary[:900],
+              "approval_id": "apr_" + task_id,
+              "ckpt_name": os.environ.get("CKPT", ""),
+              "topic": os.environ.get("TOPIC", ""),
+              "format": os.environ.get("FORMAT_IN", "9:16"),
+              "raw_folder": os.environ.get("RAW_FOLDER", ""),
+              "storyboard_url": os.environ.get("STORYBOARD_URL", ""),
+              "lowres_preview_url": os.environ.get("PREVIEW_URL", ""),
+          }
+          print(json.dumps(payload))
+          PY
+          )"
+          bash _shared/callback.sh post "$RESULT_JSON" || true
+          echo "STORYBOARD_AWAITING_APPROVAL task=${TASK_ID} ckpt=${CKPT}"
+
   build:
     name: VIDEO_BUILD
     needs: edit
-    if: always()
+    if: ${{ always() && (inputs.stage == 'build_only' || inputs.stage == 'all' || inputs.auto_approve == 'true') }}
     runs-on: ubuntu-latest
     # Render + verify + upload is minutes; two hours is a generous ceiling.
     timeout-minutes: 115
@@ -366,6 +506,11 @@ jobs:
       TOPIC: ${{ inputs.topic }}
       FORMAT_IN: ${{ inputs.format }}
       RAW_FOLDER: ${{ inputs.raw_folder }}
+      STAGE: ${{ inputs.stage }}
+      RESUME_CKPT: ${{ inputs.resume_ckpt }}
+      AUTO_APPROVE: ${{ inputs.auto_approve }}
+      ARTGEN_PAT: ${{ secrets.ARTGEN_PAT }}
+      VISUAL_STYLE: 3D Pixar-style cinematic
       MODEL: opencode/deepseek-v4.1-flash-free
       PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
       PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
@@ -490,7 +635,10 @@ jobs:
       - name: Restore checkpoint
         run: |
           set -uo pipefail
-          NAME="ckpt_${TASK_ID:-$RUN_ID}.tar.gz"
+          NAME="${RESUME_CKPT:-ckpt_${TASK_ID:-$RUN_ID}.tar.gz}"
+          case "$NAME" in
+            ''|*[!A-Za-z0-9_.-]*) NAME="ckpt_${TASK_ID:-$RUN_ID}.tar.gz" ;;
+          esac
           DEST=/tmp/ckpt_download
           mkdir -p "$DEST"
           if bash _shared/callback.sh download_chunked video_assets "$NAME" "$DEST/$NAME" >/tmp/ckpt_dl.log 2>&1 \
@@ -503,6 +651,24 @@ jobs:
             fi
           else
             echo "CHECKPOINT_NONE: building from topic fallback"
+          fi
+
+      - name: Reuse preview (best effort)
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          OUT=/tmp/video_work/out/preview.mp4
+          if [ -s "$OUT" ]; then
+            echo "PREVIEW_REUSE source=checkpoint bytes=$(wc -c < "$OUT")"
+            exit 0
+          fi
+          mkdir -p /tmp/video_work/out
+          NAME="preview_${TASK_ID:-$RUN_ID}.mp4"
+          if bash _shared/callback.sh download_chunked video_renders "$NAME" "$OUT" \
+               >/tmp/preview_dl.log 2>&1 && [ -s "$OUT" ]; then
+            echo "PREVIEW_REUSE source=drive name=$NAME bytes=$(wc -c < "$OUT")"
+          else
+            echo "PREVIEW_REUSE none"
           fi
 
       - name: Fetch raw assets
@@ -549,12 +715,16 @@ jobs:
       - name: Build video (deterministic)
         run: |
           set -uo pipefail
+          rc=0
           WORKDIR=/tmp/video_work \
           TOPIC="$TOPIC" \
           FORMAT_IN="${FORMAT_IN:-9:16}" \
           PRISTINE_SRC=/tmp/video_src_pristine \
           CHROME_BIN="${CHROME_BIN:-}" \
-          bash _shared/video_build.sh
+          STAGE="${STAGE:-build_only}" \
+          PREVIEW_ONLY=0 \
+          bash _shared/video_build.sh 2>&1 | tee /tmp/video_build.log || rc=$?
+          exit "$rc"
 
       - name: Evidence
         if: always()
@@ -710,6 +880,43 @@ jobs:
             echo "UPLOAD_FAILED" >> /tmp/video_summary
             echo "UPLOAD_FAIL"
           fi
+
+      - name: Video learnings (best effort)
+        if: always()
+        env:
+          ARTGEN_PAT: ${{ secrets.ARTGEN_PAT }}
+        run: |
+          set -uo pipefail
+          if [ -z "${ARTGEN_PAT:-}" ]; then
+            echo "VIDEO_LEARN_SKIP: ARTGEN_PAT missing"
+            exit 0
+          fi
+          echo "::add-mask::$ARTGEN_PAT"
+          ROUTE="$(python3 - <<'PY'
+          import json
+          try:
+              data = json.load(open("/tmp/artgen_diag.json", encoding="utf-8"))
+          except Exception:
+              data = {}
+          print(str((data or {}).get("gpu_route") or ""))
+          PY
+          )"
+          STATUS="FAILED"
+          [ "$(cat /tmp/video_status 2>/dev/null)" = "OK" ] && STATUS="VERIFIED"
+          CODE="ERR_VIDEO"
+          [ "$STATUS" = "VERIFIED" ] && CODE="OK"
+          python3 _shared/learn.py --domain video --build-log /tmp/video_build.log \
+            --task-type video_studio --code "$CODE" --stage "${STAGE:-build_only}" \
+            --format "${FORMAT_IN:-9:16}" --style "${VISUAL_STYLE:-3D Pixar-style cinematic}" \
+            --route "$ROUTE" --caption "burned_karaoke" --pacing "hook_first" \
+            --mistake "${STAGE:-build_only}" --out /tmp/artgen_lessons.md \
+            >>/tmp/video_learn.log 2>&1 || true
+          python3 _shared/learn_select.py /tmp/artgen_lessons.md video_studio \
+            --domain video --max-bytes 8000 >/dev/null 2>>/tmp/video_learn.log || true
+          RUN_URL="https://github.com/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}"
+          python3 _shared/learn_sync.py "video-studio" "video_studio" "${TASK_ID:-$RUN_ID}" \
+            "$STATUS" "$RUN_URL" "" "" --domain video >>/tmp/video_learn.log 2>&1 || true
+          grep -E "LEARN|LEARN_SYNC" /tmp/video_learn.log | tail -n 4 || true
 
       - name: Report task result
         if: always()
