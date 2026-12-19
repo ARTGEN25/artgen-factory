@@ -47,3 +47,7 @@ Read this file first, then open only the matching file.
 - `../_shared/procedural_fallback.py` — animated starfield/light-sweep clip for the both-GPU-routes-failed case.
 - `../_shared/retry_agent.sh` — one agent call with 3 attempts (5s→12s), model fallback on 429/502/503/timeout, diag side file (`DIAG_CODE`, `DIAG_ATTEMPTS`, `DIAG_MODEL`).
 - `../artgen.run.json` contract — `{install,build,start,port}` (+ optional `serve:"static"|"dev"`); synthesised by `senior_agent.sh` when absent; documented in `frontend-3d-design`.
+- `../.opencode/skills/browser-agent/SKILL.md` — live Chrome over Playwright MCP (CDP 127.0.0.1:9222) + human takeover via `/tmp/takeover.flag`.
+- `../.opencode/skills/browser-agent/context/` — planning reference (Control-Plane not yet built): environment facts, site-guidance template, action execution ladder, interrupt tier policy, credit ledger schema.
+- `../.opencode/skills/browser-agent/system_prompts/` — planning reference: control agent, vision fallback (Tier-3), co-pilot proposal.
+- `../.opencode/skills/video-studio/context/02_VIDEO_ASSET_SOURCING_CONTEXT.md` + `../.opencode/skills/video-studio/system_prompts/02_VIDEO_ASSET_SOURCING_SYSTEM_PROMPT.md` — planning reference: cache → credit ledger → free web AI → stock → procedural sourcing order.

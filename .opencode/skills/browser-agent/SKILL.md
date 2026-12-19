@@ -10,6 +10,12 @@ A human may be watching the same screen through the CDP stream UI (one-tap
 link) and can act in it. The UI badge mirrors `/tmp/ai_state.txt`
 (IDLE / COUNTDOWN / AI_RUNNING / DONE).
 
+## Reference files (planning — Control-Plane not yet built)
+
+- `context/` — environment/world facts (`01` environment, `03` site-guidance template, `04` action execution ladder, `05` interrupt tier policy, `06` credit ledger schema).
+- `system_prompts/` — role directives (`01` control agent, `03` vision fallback, `04` co-pilot proposal).
+- **Status:** these describe the planned Browser Control-Plane layer (Phase 7). The live `browser-live.yml` path still drives Chrome directly through the Playwright MCP above; nothing here overrides the ground rules or the takeover flow.
+
 ## Ground rules
 
 - The Playwright MCP is already attached to Chrome over CDP at

@@ -209,3 +209,10 @@ PY
 ```
 
 Then stop. The build step narrates, renders, verifies and uploads the MP4.
+
+## Reference files (planning — asset sourcing not yet built)
+
+- `context/02_VIDEO_ASSET_SOURCING_CONTEXT.md` — decision order: cache → credit ledger → free web AI via Browser Agent → stock → procedural.
+- `system_prompts/02_VIDEO_ASSET_SOURCING_SYSTEM_PROMPT.md` — sourcing sub-agent role.
+- Credit ledger schema shared with the browser side: `../browser-agent/context/06_CREDIT_LEDGER_SCHEMA_CONTEXT.md`.
+- **Status:** these describe the planned Phase 6/7 sourcing path. The live pipeline still routes visuals as HF ZeroGPU → Kaggle T4 → procedural (with optional stock `broll_query`); nothing here changes the hard boundaries above.
