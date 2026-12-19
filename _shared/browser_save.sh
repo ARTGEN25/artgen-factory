@@ -5,9 +5,8 @@
 # files, encrypted with the Apps Script token and uploaded to the
 # `browser_profiles` Drive subfolder as profile_<name>.tar.gz.enc.
 #
-# The upload has to stay under the brain's 2.5MB asset cap, so the copy is
-# pruned in stages: known junk first, then everything that is not needed to keep
-# a browser signed in.
+# Upload uses callback.sh upload_chunked (resumable Content-Range slices), so
+# profiles larger than the old 2.2MB single-PUT ceiling are saved intact.
 #
 # Env: PROFILE_NAME (default "default"), APPS_SCRIPT_URL, APPS_SCRIPT_TOKEN.
 
@@ -19,9 +18,6 @@ WORK="/tmp/prof_clean"
 TAR="/tmp/prof.tar.gz"
 OUT="/tmp/prof_out.enc"
 REMOTE="profile_${PROFILE}.tar.gz.enc"
-
-# Leave headroom below the 2.5MB cap for transport overhead.
-LIMIT=$((2200 * 1024))
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -64,7 +60,7 @@ rm -rf "$WORK"/Crashpad "$WORK"/Default/Crashpad "$WORK"/BrowserMetrics 2>/dev/n
 find "$WORK" -maxdepth 3 -name '*.log' -delete 2>/dev/null || true
 
 # --------------------------------------------------------------------------
-# 2. stage 1 pruning: caches and throwaway stores
+# 2. pruning: caches and throwaway stores (no size-based abort)
 # --------------------------------------------------------------------------
 STAGE1=(
   "Default/Cache" "Cache" "Default/Code Cache" "Code Cache"
@@ -94,89 +90,14 @@ for rel in "${STAGE1[@]}"; do
 done
 
 # --------------------------------------------------------------------------
-# 3. stage 2 pruning: still too big -> drop anything not needed to stay signed in
+# 3. pack + encrypt
 # --------------------------------------------------------------------------
-pack() {
-  rm -f "$TAR"
-  tar czf "$TAR" -C "$WORK" . 2>/dev/null || return 1
-  [ -s "$TAR" ]
-}
-
-if ! pack; then
+rm -f "$TAR"
+if ! tar czf "$TAR" -C "$WORK" . 2>/dev/null || [ ! -s "$TAR" ]; then
   echo "PROFILE_SAVE_FAIL: could not pack profile"
   exit 1
 fi
 
-CUR="$(size_of "$TAR")"
-if [ "${CUR:-0}" -gt "$LIMIT" ]; then
-  KEEP=(
-    "Local State" "First Run" "Default/Preferences" "Default/Secure Preferences"
-    "Default/Cookies" "Default/Cookies-journal" "Default/Network"
-    "Default/Local Storage" "Default/Login Data" "Default/Login Data For Account"
-    "Default/Web Data" "Default/Bookmarks" "Default/History-journal"
-  )
-  PRUNED="$WORK.essential"
-  rm -rf "$PRUNED"
-  mkdir -p "$PRUNED"
-  for rel in "${KEEP[@]}"; do
-    if [ -e "$WORK/$rel" ]; then
-      mkdir -p "$PRUNED/$(dirname "$rel")"
-      cp -a "$WORK/$rel" "$PRUNED/$rel" 2>/dev/null || true
-    fi
-  done
-  rm -rf "$WORK"
-  mv "$PRUNED" "$WORK" 2>/dev/null || true
-  pack || { echo "PROFILE_SAVE_FAIL: could not pack trimmed profile"; exit 1; }
-  CUR="$(size_of "$TAR")"
-  echo "PROFILE_TRIMMED: ${CUR} bytes"
-fi
-
-# Still too big: drop expired cookies and compact the database. Live session
-# cookies (expires_utc = 0) and every unexpired cookie survive.
-prune_cookie_db() {
-  python3 - "$1" <<'PY' 2>/dev/null
-import sqlite3, sys, time
-
-path = sys.argv[1]
-try:
-    con = sqlite3.connect(path)
-    now = int((time.time() + 11644473600) * 1000000)
-    con.execute("DELETE FROM cookies WHERE expires_utc != 0 AND expires_utc < ?", (now,))
-    con.commit()
-    con.execute("VACUUM")
-    con.commit()
-    con.close()
-except Exception:
-    sys.exit(1)
-PY
-}
-
-if [ "${CUR:-0}" -gt "$LIMIT" ]; then
-  while IFS= read -r db; do
-    [ -n "$db" ] || continue
-    prune_cookie_db "$db" || true
-  done < <(find "$WORK" -type f -name 'Cookies' 2>/dev/null)
-  pack || { echo "PROFILE_SAVE_FAIL: could not repack"; exit 1; }
-  CUR="$(size_of "$TAR")"
-  echo "PROFILE_COMPACTED: ${CUR} bytes"
-fi
-
-# Last resort: shave the local-storage journals, never the cookies.
-if [ "${CUR:-0}" -gt "$LIMIT" ]; then
-  find "$WORK" -name '*.ldb' -size +64k -delete 2>/dev/null || true
-  find "$WORK" -name '*.old' -delete 2>/dev/null || true
-  pack || { echo "PROFILE_SAVE_FAIL: could not repack"; exit 1; }
-  CUR="$(size_of "$TAR")"
-fi
-
-if [ "${CUR:-0}" -gt "$LIMIT" ]; then
-  echo "PROFILE_SAVE_FAIL: profile still ${CUR} bytes, over limit"
-  exit 1
-fi
-
-# --------------------------------------------------------------------------
-# 4. encrypt + upload
-# --------------------------------------------------------------------------
 if ! openssl enc -aes-256-cbc -pbkdf2 -pass env:APPS_SCRIPT_TOKEN \
        -in "$TAR" -out "$OUT" 2>/dev/null; then
   echo "PROFILE_SAVE_FAIL: encryption failed"
@@ -184,7 +105,10 @@ if ! openssl enc -aes-256-cbc -pbkdf2 -pass env:APPS_SCRIPT_TOKEN \
 fi
 chmod 600 "$OUT" 2>/dev/null || true
 
-if ! bash "${SCRIPT_DIR}/callback.sh" upload browser_profiles \
+# --------------------------------------------------------------------------
+# 4. resumable chunked upload (no 2.2MB abort)
+# --------------------------------------------------------------------------
+if ! bash "${SCRIPT_DIR}/callback.sh" upload_chunked browser_profiles \
        "$OUT" "$REMOTE" application/octet-stream; then
   echo "PROFILE_SAVE_FAIL: upload failed"
   exit 1

@@ -93,7 +93,7 @@ say "BOOT_STAGE: profile"
 mkdir -p /tmp/chrome-profile
 rm -f /tmp/prof.enc /tmp/prof.tar.gz
 
-if bash "${SCRIPT_DIR}/callback.sh" download_small browser_profiles \
+if bash "${SCRIPT_DIR}/callback.sh" download_chunked browser_profiles \
       "profile_${PROFILE}.tar.gz.enc" /tmp/prof.enc >/dev/null 2>&1; then
   if [ -s /tmp/prof.enc ] && \
      timeout 90 openssl enc -d -aes-256-cbc -pbkdf2 -pass env:APPS_SCRIPT_TOKEN \
@@ -193,6 +193,82 @@ if [ "$STREAM_OK" -ne 1 ]; then
   exit 1
 fi
 say "STREAM_LOCAL_OK"
+
+# --------------------------------------------------------------------------
+# 6. Browser control plane (Loopback 127.0.0.1:6081, bearer token 0600)
+# --------------------------------------------------------------------------
+say "BOOT_STAGE: control_plane"
+SESSION_MODE="$(printf '%s' "${SESSION_MODE:-autonomous}" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9-')"
+case "$SESSION_MODE" in
+  autonomous|co-pilot|manual) ;;
+  *) SESSION_MODE="autonomous" ;;
+esac
+ALLOWED_DOMAINS="$(printf '%s' "${ALLOWED_DOMAINS:-}" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9.,*-' | cut -c1-500)"
+AUDIT_TASK="$(printf '%s' "${BROWSER_AUDIT_TASK:-${TASK_ID:-}}" | tr -cd 'A-Za-z0-9_-' | cut -c1-60)"
+if [ -z "$AUDIT_TASK" ]; then
+  AUDIT_TASK="$(printf '%s' "${RUN_ID:-manual}" | tr -cd 'A-Za-z0-9_-' | cut -c1-60)"
+fi
+[ -n "$AUDIT_TASK" ] || AUDIT_TASK="manual"
+
+CP_TOKEN="$(head -c 512 /dev/urandom | tr -dc 'A-Za-z0-9' | cut -c1-32)"
+if [ "${#CP_TOKEN}" -ne 32 ]; then
+  CP_TOKEN="$(openssl rand -hex 16)"
+fi
+echo "::add-mask::${CP_TOKEN}"
+( umask 077; printf '%s\n' "$CP_TOKEN" > /tmp/cp.token )
+chmod 600 /tmp/cp.token
+
+SESSION_MODE="$SESSION_MODE" ALLOWED_DOMAINS="$ALLOWED_DOMAINS" AUDIT_TASK="$AUDIT_TASK" \
+PROFILE="$PROFILE" python3 - <<'PY'
+import json, os, time
+
+session = {
+    "task_id": os.environ["AUDIT_TASK"],
+    "run_id": os.environ.get("RUN_ID", ""),
+    "profile_name": os.environ["PROFILE"],
+    "session_mode": os.environ["SESSION_MODE"],
+    "allowed_domains": [d for d in os.environ.get("ALLOWED_DOMAINS", "").split(",") if d],
+    "paused": False,
+    "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+}
+fd = os.open("/tmp/cp_session.json", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    json.dump(session, fh)
+PY
+chmod 600 /tmp/cp_session.json
+
+rm -rf "/tmp/browser_audit_${AUDIT_TASK}"
+mkdir -p "/tmp/browser_audit_${AUDIT_TASK}"
+chmod 700 "/tmp/browser_audit_${AUDIT_TASK}"
+
+DOMAIN_POLICY_DIR="${DOMAIN_POLICY_DIR:-/tmp/artgen_domain_policy}" \
+nohup python3 "${SCRIPT_DIR}/control_plane.py" serve \
+  --host 127.0.0.1 --port 6081 \
+  --token-file /tmp/cp.token \
+  --session-file /tmp/cp_session.json \
+  --policy-dir "${DOMAIN_POLICY_DIR:-/tmp/artgen_domain_policy}" \
+  --audit-base /tmp \
+  >/tmp/control_plane.log 2>&1 &
+CP_PID=$!
+echo "$CP_PID" > /tmp/control_plane.pid
+say "CONTROL_PLANE_PID: ${CP_PID}"
+
+CP_OK=0
+for _ in $(seq 1 40); do
+  if curl -fsS --max-time 2 -H "x-artgen-cp-token: ${CP_TOKEN}" \
+       "http://127.0.0.1:6081/cp/state" >/dev/null 2>&1; then
+    CP_OK=1
+    break
+  fi
+  sleep 1
+done
+unset CP_TOKEN
+if [ "$CP_OK" -ne 1 ]; then
+  say "BROWSER_BOOT_FAIL: control_plane /cp/state not reachable"
+  tail -8 /tmp/control_plane.log 2>/dev/null || true
+  exit 1
+fi
+say "CONTROL_PLANE_OK"
 
 say "BROWSER_BOOT_OK"
 ( umask 077; printf '%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > /tmp/browser_ready )

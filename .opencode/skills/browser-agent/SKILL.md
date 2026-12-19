@@ -10,11 +10,26 @@ A human may be watching the same screen through the CDP stream UI (one-tap
 link) and can act in it. The UI badge mirrors `/tmp/ai_state.txt`
 (IDLE / COUNTDOWN / AI_RUNNING / DONE).
 
-## Reference files (planning — Control-Plane not yet built)
+## Reference files (Step 1 Control-Plane live; later phases planning)
 
 - `context/` — environment/world facts (`01` environment, `03` site-guidance template, `04` action execution ladder, `05` interrupt tier policy, `06` credit ledger schema).
 - `system_prompts/` — role directives (`01` control agent, `03` vision fallback, `04` co-pilot proposal).
-- **Status:** these describe the planned Browser Control-Plane layer (Phase 7). The live `browser-live.yml` path still drives Chrome directly through the Playwright MCP above; nothing here overrides the ground rules or the takeover flow.
+- **Status:** Step 1 (Browser Control-Plane MVP + 7a domain/profile sandboxing + 7e baseline audit) is live on the runner: loopback `127.0.0.1:6081`, per-profile domain policy, local audit tarball. Pause/takeover UI (Step 2), Credit Ledger (Step 3), action tier ladder (Step 4), Video Studio (Steps 5–6) and co-pilot propose/approve (Step 7) are still planned.
+
+## Control-Plane (Step 1)
+
+- Endpoints on `127.0.0.1:6081`: `GET /cp/state`, `GET /cp/audit`,
+  `POST /cp/allow_domain`, `POST /cp/action`
+  (`navigate|read_dom|click|type|submit|screenshot|download`).
+- Auth: `x-artgen-cp-token` header with the per-session token from
+  `/tmp/cp.token` (0600). Never print or log the token or run URLs.
+- Domain policy: `http://`, `https://`, `about:blank` allowed; `file://`,
+  `chrome://`, `javascript:`, `data:` blocked; allowlisted or previously
+  visited domains pass and are recorded per profile; anything else returns
+  `HARD_PAUSE` (`UNVISITED_DOMAIN`) and must not be bypassed.
+- Audit: every action appends locally to `/tmp/browser_audit_<task>/audit.jsonl`
+  (screenshots in `shots/`); there are no per-click Brain POSTs. Cleanup packs
+  one `<task>_browser_audit.tar.gz` to `artifacts` and reports `BROWSER_AUDIT`.
 
 ## Ground rules
 

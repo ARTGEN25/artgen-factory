@@ -23,12 +23,14 @@ Protocol (1024 @ ~30Hz, always "latest frame wins"):
                     {"cmd":"viewport","mobile":true}
                     {"cmd":"ai_start"|"ai_resume"|"save_cookies"|"stop"}
 
-Auth: shared 16-char token in /tmp/stream.token (0600). `/ws` and `/` require
-`?t=<token>`; `/health` and `/stream.js` are public and secret-free. Any Origin
-is accepted because the JS UI is expected to live on a different host.
+Auth: shared 16-char token in /tmp/stream.token (0600). `/ws`, `/` and the
+read-only `/cp_status` require `?t=<token>` (or `x-stream-token`);
+`/health` and `/stream.js` are public and secret-free. Any Origin is accepted
+because the JS UI is expected to live on a different host.
 
 Env: CDP_PORT (9222), LISTEN_HOST (127.0.0.1), LISTEN_PORT (6080),
-     STREAM_TOKEN_FILE (/tmp/stream.token), AI_STATE_FILE (/tmp/ai_state.txt).
+     STREAM_TOKEN_FILE (/tmp/stream.token), AI_STATE_FILE (/tmp/ai_state.txt),
+     CP_SESSION_FILE (/tmp/cp_session.json), BROWSER_AUDIT_BASE (/tmp).
 """
 
 import asyncio
@@ -417,6 +419,53 @@ def make_app(streamer):
             return False
         return hmac.compare_digest(expected, given)
 
+    async def cp_status(request):
+        if not authorized(request):
+            return web.Response(status=403, text="forbidden\n")
+        session_path = Path(os.environ.get("CP_SESSION_FILE", "/tmp/cp_session.json"))
+        try:
+            session = json.loads(session_path.read_text(encoding="utf-8"))
+        except Exception:
+            session = {}
+        if not isinstance(session, dict):
+            session = {}
+        task = "".join(
+            ch for ch in str(session.get("task_id") or "manual")
+            if ch.isalnum() or ch in "_-"
+        )[:60] or "manual"
+        audit_dir = Path(os.environ.get("BROWSER_AUDIT_BASE", "/tmp")) / (
+            "browser_audit_" + task)
+        entries = 0
+        blocked = 0
+        try:
+            for line in (audit_dir / "audit.jsonl").read_text(
+                    encoding="utf-8", errors="replace").splitlines():
+                if not line.strip():
+                    continue
+                entries += 1
+                try:
+                    item = json.loads(line)
+                except Exception:
+                    continue
+                if str(item.get("decision") or "").upper() in ("BLOCK", "HARD_PAUSE"):
+                    blocked += 1
+        except OSError:
+            pass
+        allowed = session.get("allowed_domains") or []
+        if not isinstance(allowed, list):
+            allowed = []
+        return web.json_response({
+            "status": "ok",
+            "session": {
+                "task_id": task,
+                "profile_name": str(session.get("profile_name") or "default")[:40],
+                "session_mode": str(session.get("session_mode") or "autonomous")[:20],
+                "paused": bool(session.get("paused", False)),
+            },
+            "allowed_domains": [str(d)[:253] for d in allowed],
+            "audit": {"entries": entries, "blocked": blocked},
+        })
+
     async def index(request):
         if not authorized(request):
             return web.Response(status=403, text="token required: add ?t=<token>\n")
@@ -488,6 +537,7 @@ def make_app(streamer):
 
     app = web.Application()
     app.router.add_get("/health", health)
+    app.router.add_get("/cp_status", cp_status)
     app.router.add_get("/", index)
     app.router.add_get("/stream.js", stream_js)
     app.router.add_get("/ws", ws_handler)

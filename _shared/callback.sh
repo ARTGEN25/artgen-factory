@@ -4,6 +4,7 @@
 # usage:
 #   callback.sh post '<json>'                                  # JSON event -> brain
 #   callback.sh upload <subfolder> <file> [remote_name] [mime]  # direct Drive upload (no body bytes)
+#   callback.sh upload_chunked <subfolder> <file> [remote_name] [mime]  # any size, resumable slices
 #   callback.sh download_small <subfolder> <remote_name> <dest>
 #   callback.sh list_assets <subfolder> [prefix]                    # files[] JSON on stdout
 #   callback.sh download_chunked <subfolder> <remote_name> <dest>   # any size, 2MB slices
@@ -23,7 +24,7 @@ APPS_SCRIPT_URL="${APPS_SCRIPT_URL:-}"
 APPS_SCRIPT_TOKEN="${APPS_SCRIPT_TOKEN:-}"
 
 usage() {
-  echo "usage: callback.sh {post|upload|download_small|list_assets|download_chunked} ..." >&2
+  echo "usage: callback.sh {post|upload|upload_chunked|download_small|list_assets|download_chunked} ..." >&2
   exit 2
 }
 
@@ -417,6 +418,159 @@ print(str(d.get("id") or ""))
   fi
 }
 
+do_upload_chunked() {
+  local sub="$1" file="$2" remote="${3:-}" mime="${4:-}"
+  [ -n "$sub" ] && [ -n "$file" ] || usage
+  [ -f "$file" ] || { echo "UPLOAD_ERROR: local file not found" >&2; return 1; }
+  [ -n "$remote" ] || remote="$(basename "$file")"
+  [ -n "$mime" ] || mime="application/octet-stream"
+
+  local size body resp meta upurl init_id
+  size="$(wc -c < "$file" | tr -d ' ')"
+  body="$(build_body REQUEST_DRIVE_URL \
+    subfolder "$sub" \
+    file_name "$remote" \
+    name "$remote" \
+    mime_type "$mime" \
+    size_bytes "$size")" || { echo "UPLOAD_ERROR: body build failed" >&2; return 1; }
+
+  if ! resp="$(brain_request "$body")"; then
+    echo "UPLOAD_ERROR: drive-url request failed" >&2
+    return 1
+  fi
+
+  meta="$(mktemp "/tmp/artgen_upc.XXXXXX")" || return 1
+  chmod 600 "$meta" 2>/dev/null || true
+  RESP="$resp" META="$meta" python3 - <<'PY' || { echo "UPLOAD_ERROR: drive-url response rejected" >&2; rm -f "$meta"; return 1; }
+import json, os, sys
+
+raw = os.environ.get("RESP", "")
+try:
+    data = json.loads(raw)
+except Exception:
+    print("UPLOAD_ERROR: drive-url response was not JSON", file=sys.stderr)
+    sys.exit(1)
+if not isinstance(data, dict):
+    data = {}
+inner = data.get("apps_script", data)
+if not isinstance(inner, dict):
+    inner = {}
+
+for key in ("upload_url", "tunnel_url", "preview_url", "pin"):
+    val = inner.get(key) or data.get(key)
+    if val:
+        for line in str(val).splitlines():
+            if line:
+                print("::add-mask::%s" % line)
+
+if str(inner.get("status", "")).strip().lower() == "error":
+    print("UPLOAD_ERROR: %s" % str(inner.get("message") or inner.get("error") or "unknown")[:300],
+          file=sys.stderr)
+    sys.exit(1)
+
+upload_url = str(inner.get("upload_url") or "").strip()
+if not upload_url:
+    print("UPLOAD_ERROR: brain returned no upload_url", file=sys.stderr)
+    sys.exit(1)
+init_id = str(inner.get("file_id") or inner.get("id") or "").strip()
+fd = os.open(os.environ["META"], os.O_WRONLY | os.O_TRUNC | os.O_CREAT, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    fh.write(upload_url + "\n" + init_id + "\n")
+PY
+  [ $? -eq 0 ] || { rm -f "$meta"; return 1; }
+
+  upurl="$(sed -n '1p' "$meta")"
+  init_id="$(sed -n '2p' "$meta")"
+  rm -f "$meta"
+  [ -n "$upurl" ] || { echo "UPLOAD_ERROR: empty upload URL" >&2; return 1; }
+
+  # Resumable upload: sequential Content-Range slices. 1.5MiB is a multiple of
+  # 256KiB (Drive's required granularity) and well under per-request limits.
+  local chunk_size=1572864 offset=0 len end status chunk respfile rc
+  chunk="$(mktemp /tmp/artgen_upchunk.XXXXXX)" || return 1
+  respfile="$(mktemp /tmp/artgen_upresp.XXXXXX)" || { rm -f "$chunk"; return 1; }
+  chmod 600 "$chunk" "$respfile" 2>/dev/null || true
+  # shellcheck disable=SC2064
+  trap "rm -f '$chunk' '$respfile'" RETURN
+
+  if [ "$size" -eq 0 ]; then
+    status="$(curl -sS --max-time 120 -o "$respfile" -w '%{http_code}' -X PUT \
+      -H "Content-Range: bytes */0" -H "Content-Type: $mime" \
+      --data-binary '' "$upurl" 2>/dev/null)" || {
+      echo "UPLOAD_ERROR: empty upload PUT failed" >&2
+      return 1
+    }
+    case "$status" in
+      200|201|202|308) ;;
+      *) echo "UPLOAD_ERROR: chunk upload HTTP ${status:-000}" >&2; return 1 ;;
+    esac
+  else
+    while [ "$offset" -lt "$size" ]; do
+      len=$(( size - offset ))
+      [ "$len" -gt "$chunk_size" ] && len=$chunk_size
+      end=$(( offset + len - 1 ))
+      if ! ( set +o pipefail; tail -c +$(( offset + 1 )) "$file" 2>/dev/null | head -c "$len" > "$chunk" ); then
+        echo "UPLOAD_ERROR: could not slice chunk at offset $offset" >&2
+        return 1
+      fi
+      status="$(curl -sS --max-time 180 -o "$respfile" -w '%{http_code}' -X PUT \
+        -H "Content-Range: bytes ${offset}-${end}/${size}" \
+        -H "Content-Type: $mime" \
+        --data-binary "@$chunk" "$upurl" 2>/dev/null)" || {
+        echo "UPLOAD_ERROR: chunk PUT failed at offset $offset" >&2
+        return 1
+      }
+      case "$status" in
+        200|201|202|308) ;;
+        *)
+          echo "UPLOAD_ERROR: chunk upload HTTP ${status:-000} at offset $offset" >&2
+          return 1
+          ;;
+      esac
+      offset=$(( offset + len ))
+    done
+  fi
+
+  local file_id
+  file_id="$(RESPFILE="$respfile" python3 - <<'PY' 2>/dev/null || true
+import json, os
+try:
+    with open(os.environ.get("RESPFILE", ""), "r", encoding="utf-8", errors="replace") as fh:
+        data = json.load(fh)
+except Exception:
+    data = {}
+if not isinstance(data, dict):
+    data = {}
+print(str(data.get("id") or data.get("fileId") or ""))
+PY
+)"
+  [ -n "$file_id" ] || file_id="$init_id"
+  [ -n "$file_id" ] || file_id="unknown"
+
+  echo "DRIVE_FILE_ID=${file_id}"
+  echo "DRIVE_UPLOADED: ${sub}/${remote} (id=${file_id})"
+
+  # Best-effort ledger registration, identical contract to upload.
+  if [ "$file_id" != "unknown" ]; then
+    local drive_url reg_body
+    drive_url="https://drive.google.com/file/d/${file_id}/view"
+    reg_body="$(build_body REGISTER_ARTIFACT \
+      file_id "$file_id" \
+      file_name "$remote" \
+      subfolder "$sub" \
+      file_size "$size" \
+      mime_type "$mime" \
+      drive_url "$drive_url" \
+      task_id "${TASK_ID:-}" \
+      run_id "${GITHUB_RUN_ID:-}")" || reg_body=""
+    if [ -n "$reg_body" ] && do_post "$reg_body" >/dev/null 2>&1; then
+      echo "LEDGER_REGISTERED: ${sub}/${remote}" >&2
+    else
+      echo "LEDGER_REGISTER_WARN: auto-registration failed (upload kept)" >&2
+    fi
+  fi
+}
+
 do_download_small() {
   local sub="$1" remote="$2" dest="$3"
   [ -n "$sub" ] && [ -n "$remote" ] && [ -n "$dest" ] || usage
@@ -672,6 +826,12 @@ case "$CMD" in
     [ $# -ge 2 ] || usage
     require_env
     do_upload "$@"
+    ;;
+  upload_chunked)
+    shift
+    [ $# -ge 2 ] || usage
+    require_env
+    do_upload_chunked "$@"
     ;;
   download_small)
     shift
