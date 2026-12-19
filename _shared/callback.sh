@@ -285,10 +285,13 @@ inner = data.get("apps_script", data)
 if not isinstance(inner, dict):
     inner = {}
 out = {}
-for key in ("status", "event", "event_type", "allowed", "reason",
+for key in ("status", "event", "event_type", "allowed", "reason", "code",
             "strong_calls", "strong_blocked", "cap",
             "remaining", "site", "site_name", "quota_period",
-            "quota_limit", "quota_used"):
+            "quota_limit", "quota_used",
+            "tier1_hits", "tier2_hits", "tier3_hits", "ladder_failures",
+            "guidance_updates", "ladder_tier", "tier", "action", "intent",
+            "ok", "guidance_updated", "recorded"):
     if key in inner:
         out[key] = inner[key]
     elif key in data:

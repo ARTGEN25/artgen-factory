@@ -8,6 +8,8 @@ name: Browser Live (Side A)
 # Step 1 (7a/7c/7e): loopback Browser Control-Plane on 127.0.0.1:6081 with
 # per-profile domain policy + local JSONL audit; one packed audit tarball is
 # uploaded to artifacts and reported as a single BROWSER_AUDIT event.
+# Step 4: the same BROWSER_AUDIT carries 3-tier ladder counters and learned
+# guidance updates; runtime site guidance lives inside the restored profile.
 #
 # Contract with artgen-gateway/api/dispatch.js: these exact five inputs.
 
@@ -414,6 +416,11 @@ jobs:
           AUDIT_VISITED="$(PACK_JSON="$AUDIT_PACK_JSON" python3 -c 'import json,os; d=json.loads(os.environ.get("PACK_JSON") or "{}"); print(",".join(d.get("visited_domains") or []) if isinstance(d, dict) else "")' 2>/dev/null || true)"
           AUDIT_BLOCKED="$(PACK_JSON="$AUDIT_PACK_JSON" python3 -c 'import json,os; d=json.loads(os.environ.get("PACK_JSON") or "{}"); print(",".join(d.get("blocked_domains") or []) if isinstance(d, dict) else "")' 2>/dev/null || true)"
           AUDIT_SUMMARY="$(PACK_JSON="$AUDIT_PACK_JSON" python3 -c 'import json,os; d=json.loads(os.environ.get("PACK_JSON") or "{}"); print(str(d.get("summary") or "")[:300] if isinstance(d, dict) else "")' 2>/dev/null || true)"
+          AUDIT_TIER1="$(PACK_JSON="$AUDIT_PACK_JSON" python3 -c 'import json,os; d=json.loads(os.environ.get("PACK_JSON") or "{}"); print(int(d.get("tier1_hits") or 0) if isinstance(d, dict) else 0)' 2>/dev/null || echo 0)"
+          AUDIT_TIER2="$(PACK_JSON="$AUDIT_PACK_JSON" python3 -c 'import json,os; d=json.loads(os.environ.get("PACK_JSON") or "{}"); print(int(d.get("tier2_hits") or 0) if isinstance(d, dict) else 0)' 2>/dev/null || echo 0)"
+          AUDIT_TIER3="$(PACK_JSON="$AUDIT_PACK_JSON" python3 -c 'import json,os; d=json.loads(os.environ.get("PACK_JSON") or "{}"); print(int(d.get("tier3_hits") or 0) if isinstance(d, dict) else 0)' 2>/dev/null || echo 0)"
+          AUDIT_LADDER_FAIL="$(PACK_JSON="$AUDIT_PACK_JSON" python3 -c 'import json,os; d=json.loads(os.environ.get("PACK_JSON") or "{}"); print(int(d.get("ladder_failures") or 0) if isinstance(d, dict) else 0)' 2>/dev/null || echo 0)"
+          AUDIT_GUIDANCE_JSON="$(PACK_JSON="$AUDIT_PACK_JSON" python3 -c 'import json,os; d=json.loads(os.environ.get("PACK_JSON") or "{}"); print(json.dumps(d.get("guidance_updates") or [] if isinstance(d, dict) else []))' 2>/dev/null || echo '[]')"
 
           AUDIT_FILE_ID=""
           if [ -s "$AUDIT_OUT" ]; then
@@ -431,12 +438,35 @@ jobs:
           fi
           AUDIT_JSON="$(AUDIT_TASK="$AUDIT_TASK" AUDIT_VISITED="$AUDIT_VISITED" \
             AUDIT_BLOCKED="$AUDIT_BLOCKED" AUDIT_SUMMARY="$AUDIT_SUMMARY" \
+            AUDIT_TIER1="$AUDIT_TIER1" AUDIT_TIER2="$AUDIT_TIER2" \
+            AUDIT_TIER3="$AUDIT_TIER3" AUDIT_LADDER_FAIL="$AUDIT_LADDER_FAIL" \
+            AUDIT_GUIDANCE_JSON="$AUDIT_GUIDANCE_JSON" \
             AUDIT_FILE_ID="$AUDIT_FILE_ID" AUDIT_STATUS="$AUDIT_STATUS" \
             python3 - <<'PY'
           import json, os
 
           def split(value):
               return [item for item in str(value or "").split(",") if item]
+
+          def count(name):
+              try:
+                  return max(0, int(str(os.environ.get(name) or "0").strip() or "0"))
+              except ValueError:
+                  return 0
+
+          def labels():
+              try:
+                  parsed = json.loads(os.environ.get("AUDIT_GUIDANCE_JSON") or "[]")
+              except Exception:
+                  parsed = []
+              if not isinstance(parsed, list):
+                  return []
+              out = []
+              for item in parsed:
+                  text = " ".join(str(item or "").split())[:120]
+                  if text and text not in out and len(out) < 20:
+                      out.append(text)
+              return out
 
           file_id = os.environ.get("AUDIT_FILE_ID", "").strip()
           task_id = (os.environ.get("TASK_ID") or "").strip() or os.environ.get("AUDIT_TASK", "manual")
@@ -447,6 +477,11 @@ jobs:
               "profile_name": os.environ.get("PROFILE_NAME", "default"),
               "visited_domains": split(os.environ.get("AUDIT_VISITED")),
               "blocked_domains": split(os.environ.get("AUDIT_BLOCKED")),
+              "tier1_hits": count("AUDIT_TIER1"),
+              "tier2_hits": count("AUDIT_TIER2"),
+              "tier3_hits": count("AUDIT_TIER3"),
+              "ladder_failures": count("AUDIT_LADDER_FAIL"),
+              "guidance_updates": labels(),
               "audit_file_id": file_id,
               "audit_url": ("https://drive.google.com/file/d/%s/view" % file_id)
                            if file_id and file_id != "unknown" else "",

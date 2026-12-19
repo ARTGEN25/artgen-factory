@@ -26,11 +26,13 @@ Protocol (1024 @ ~30Hz, always "latest frame wins"):
 Step 2 adds two token-protected HTTP POST routes proxying the loopback control
 plane: ``/cp_pause`` (human takeover) and ``/cp_resume`` (safe resume, with an
 optional current-domain trust and a non-blocking live profile snapshot).
+Step 4 adds a token-protected ``/cp_screenshot`` GET proxy (vision fallback /
+diagnostics) and exposes ladder counters in ``/cp_status``.
 
 Auth: shared 16-char token in /tmp/stream.token (0600). `/ws`, `/`, `/cp_status`,
-`/cp_pause` and `/cp_resume` require `?t=<token>` (or `x-stream-token`);
-`/health` and `/stream.js` are public and secret-free. Any Origin is accepted
-because the JS UI is expected to live on a different host.
+`/cp_pause`, `/cp_resume` and `/cp_screenshot` require `?t=<token>` (or
+`x-stream-token`); `/health` and `/stream.js` are public and secret-free. Any
+Origin is accepted because the JS UI is expected to live on a different host.
 
 Env: CDP_PORT (9222), LISTEN_HOST (127.0.0.1), LISTEN_PORT (6080),
      STREAM_TOKEN_FILE (/tmp/stream.token), AI_STATE_FILE (/tmp/ai_state.txt),
@@ -189,6 +191,25 @@ async def cp_proxy(path, payload):
         async with ClientSession() as http:
             async with http.post(CP_URL + path, json=payload, headers=headers,
                                  timeout=8) as resp:
+                try:
+                    body = await resp.json(content_type=None)
+                except Exception:
+                    body = {"status": "error", "error": "invalid_cp_response"}
+                return resp.status, body if isinstance(body, dict) else {
+                    "status": "error", "error": "invalid_cp_response"}
+    except Exception:
+        return 502, {"status": "error", "error": "control_plane_unavailable"}
+
+
+async def cp_proxy_get(path):
+    token = cp_token_from_disk()
+    headers = {}
+    if token:
+        headers["x-artgen-cp-token"] = token
+    try:
+        async with ClientSession() as http:
+            async with http.get(CP_URL + path, headers=headers,
+                                timeout=10) as resp:
                 try:
                     body = await resp.json(content_type=None)
                 except Exception:
@@ -561,6 +582,8 @@ def make_app(streamer):
             "browser_audit_" + task)
         entries = 0
         blocked = 0
+        tier1 = tier2 = tier3 = failures = 0
+        guidance_updates = []
         try:
             for line in (audit_dir / "audit.jsonl").read_text(
                     encoding="utf-8", errors="replace").splitlines():
@@ -571,10 +594,41 @@ def make_app(streamer):
                     item = json.loads(line)
                 except Exception:
                     continue
+                if not isinstance(item, dict):
+                    continue
                 if str(item.get("decision") or "").upper() in ("BLOCK", "HARD_PAUSE"):
                     blocked += 1
+                if item.get("event") == "LADDER_TIER":
+                    if item.get("ok") is True:
+                        try:
+                            tier = int(item.get("tier") or 0)
+                        except (TypeError, ValueError):
+                            tier = 0
+                        if tier == 1:
+                            tier1 += 1
+                        elif tier == 2:
+                            tier2 += 1
+                        elif tier == 3:
+                            tier3 += 1
+                    else:
+                        failures += 1
+                    if item.get("guidance_updated"):
+                        label = str(item.get("guidance_label") or "").strip()[:120]
+                        if not label:
+                            label = "%s/%s" % (
+                                str(item.get("site_name") or "unknown"),
+                                str(item.get("action") or "action"))
+                        if label and label not in guidance_updates and len(guidance_updates) < 20:
+                            guidance_updates.append(label)
         except OSError:
             pass
+        ladder = {
+            "tier1_hits": tier1,
+            "tier2_hits": tier2,
+            "tier3_hits": tier3,
+            "ladder_failures": failures,
+            "guidance_updates": guidance_updates,
+        }
         allowed = session.get("allowed_domains") or []
         if not isinstance(allowed, list):
             allowed = []
@@ -598,7 +652,13 @@ def make_app(streamer):
                 "current_domain": info["current_domain"],
             },
             "allowed_domains": [str(d)[:253] for d in allowed],
-            "audit": {"entries": entries, "blocked": blocked},
+            "audit": {
+                "entries": entries, "blocked": blocked,
+                "tier1_hits": tier1, "tier2_hits": tier2,
+                "tier3_hits": tier3, "ladder_failures": failures,
+                "guidance_updates": guidance_updates,
+            },
+            "ladder": ladder,
         })
 
     async def cp_pause(request):
@@ -641,6 +701,13 @@ def make_app(streamer):
         status, body = await cp_proxy("/cp/resume", payload)
         if status == 200:
             launch_snapshot()
+        return web.json_response(body, status=status,
+                                 headers={"Cache-Control": "no-store"})
+
+    async def cp_screenshot(request):
+        if not authorized(request):
+            return web.Response(status=403, text="forbidden\n")
+        status, body = await cp_proxy_get("/cp/screenshot")
         return web.json_response(body, status=status,
                                  headers={"Cache-Control": "no-store"})
 
@@ -718,6 +785,7 @@ def make_app(streamer):
     app.router.add_get("/cp_status", cp_status)
     app.router.add_post("/cp_pause", cp_pause)
     app.router.add_post("/cp_resume", cp_resume)
+    app.router.add_get("/cp_screenshot", cp_screenshot)
     app.router.add_get("/", index)
     app.router.add_get("/stream.js", stream_js)
     app.router.add_get("/ws", ws_handler)

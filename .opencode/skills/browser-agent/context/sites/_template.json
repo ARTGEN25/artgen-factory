@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "site_name": "",
+  "category": "",
+  "base_url": "",
+  "requires_login": false,
+  "last_verified_date": "",
+  "selectors": {
+    "prompt_input": "",
+    "generate_button": "",
+    "result_output": "",
+    "download_button": ""
+  },
+  "action_selectors": {
+    "click": [],
+    "type": [],
+    "submit": [],
+    "download": []
+  },
+  "typical_flow": [],
+  "rate_limit_notes": {
+    "free_tier_limit": "",
+    "reset_cadence": "",
+    "throttling_behavior": ""
+  },
+  "known_failure_patterns": [],
+  "fallback_notes": [],
+  "stats": {
+    "tier1_hits": 0,
+    "tier2_hits": 0,
+    "tier3_hits": 0,
+    "updates": 0,
+    "last_updated_at": ""
+  }
+}

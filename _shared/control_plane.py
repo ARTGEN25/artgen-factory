@@ -61,6 +61,8 @@ from domain_policy import (  # noqa: E402
     parse_url,
     safe_profile_name,
 )
+import cp_ladder  # noqa: E402
+import site_guidance  # noqa: E402
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 6081
@@ -281,6 +283,8 @@ class ControlState:
         self.policy_dir = str(policy_dir or os.environ.get("DOMAIN_POLICY_DIR") or DEFAULT_POLICY_DIR)
         self.audit_base = str(audit_base or os.environ.get("BROWSER_AUDIT_BASE") or DEFAULT_AUDIT_BASE)
         self.cdp_url = str(cdp_url or os.environ.get("CP_CDP_URL") or DEFAULT_CDP_URL)
+        self.profile_dir = Path(
+            os.environ.get("BROWSER_PROFILE_DIR") or "/tmp/chrome-profile")
         self.token = load_token(str(self.token_file))
         loaded = read_json_file(self.session_file, {})
         self.session = default_session(loaded if isinstance(loaded, dict) else {})
@@ -473,6 +477,7 @@ class ControlState:
                       if str(e.get("decision") or "").upper() in ("BLOCK", "HARD_PAUSE"))
         errors = sum(1 for e in entries
                      if e.get("ok") is False or e.get("error"))
+        ladder = ladder_metrics(entries)
         st = self.state_name()
         current_domain = self.current_domain()
         return {
@@ -507,7 +512,13 @@ class ControlState:
                 "blocked": blocked,
                 "errors": errors,
                 "dir": str(self.audit_dir),
+                "tier1_hits": ladder["tier1_hits"],
+                "tier2_hits": ladder["tier2_hits"],
+                "tier3_hits": ladder["tier3_hits"],
+                "ladder_failures": ladder["ladder_failures"],
+                "guidance_updates": ladder["guidance_updates"],
             },
+            "ladder": ladder,
         }
 
 
@@ -529,6 +540,44 @@ def read_audit(audit_dir: Any) -> List[Dict[str, Any]]:
         if isinstance(obj, dict):
             entries.append(obj)
     return entries
+
+
+def ladder_metrics(entries: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Aggregate Step-4 ladder counters + guidance labels from audit rows."""
+    tier1 = tier2 = tier3 = failures = 0
+    updates: List[str] = []
+    for e in entries:
+        if not isinstance(e, dict) or not e.get("ladder"):
+            continue
+        if e.get("event") != "LADDER_TIER":
+            continue
+        ok = e.get("ok") is True
+        tier = int(e.get("tier") or 0)
+        if ok:
+            if tier == 1:
+                tier1 += 1
+            elif tier == 2:
+                tier2 += 1
+            elif tier == 3:
+                tier3 += 1
+        else:
+            failures += 1
+        if e.get("guidance_updated"):
+            label = str(e.get("guidance_label") or "").strip()
+            if not label:
+                site = str(e.get("site_name") or "unknown")
+                action = str(e.get("action") or "action")
+                label = site + "/" + action
+            label = label[:120]
+            if label and label not in updates and len(updates) < 20:
+                updates.append(label)
+    return {
+        "tier1_hits": tier1,
+        "tier2_hits": tier2,
+        "tier3_hits": tier3,
+        "ladder_failures": failures,
+        "guidance_updates": updates,
+    }
 
 
 def build_summary(audit_dir: Any, meta: Optional[Dict[str, Any]] = None,
@@ -573,8 +622,15 @@ def build_summary(audit_dir: Any, meta: Optional[Dict[str, Any]] = None,
             visited.add(dom)
 
     task_id = safe_task_id(meta.get("task_id") or folder.name.replace("browser_audit_", "", 1) or "manual")
-    summary_text = "actions=%d allowed=%d blocked=%d visited=%d errors=%d" % (
-        len(entries), allowed_count, blocked_count, len(visited), error_count)
+    ladder = ladder_metrics(entries)
+    summary_text = (
+        "actions=%d allowed=%d blocked=%d visited=%d errors=%d "
+        "tier1=%d tier2=%d tier3=%d ladder_failures=%d guidance=%d"
+    ) % (
+        len(entries), allowed_count, blocked_count, len(visited), error_count,
+        ladder["tier1_hits"], ladder["tier2_hits"], ladder["tier3_hits"],
+        ladder["ladder_failures"], len(ladder["guidance_updates"]),
+    )
     return {
         "task_id": task_id,
         "run_id": str(meta.get("run_id") or ""),
@@ -587,6 +643,11 @@ def build_summary(audit_dir: Any, meta: Optional[Dict[str, Any]] = None,
         "blocked_count": blocked_count,
         "error_count": error_count,
         "action_counts": action_counts,
+        "tier1_hits": ladder["tier1_hits"],
+        "tier2_hits": ladder["tier2_hits"],
+        "tier3_hits": ladder["tier3_hits"],
+        "ladder_failures": ladder["ladder_failures"],
+        "guidance_updates": ladder["guidance_updates"],
         "summary": summary_text,
     }
 
@@ -704,6 +765,11 @@ def pack_audit(out_tar: Optional[str] = None, audit_dir: Optional[str] = None,
         "actions": summary["actions"],
         "blocked_count": summary["blocked_count"],
         "error_count": summary["error_count"],
+        "tier1_hits": summary["tier1_hits"],
+        "tier2_hits": summary["tier2_hits"],
+        "tier3_hits": summary["tier3_hits"],
+        "ladder_failures": summary["ladder_failures"],
+        "guidance_updates": summary["guidance_updates"],
         "summary": summary["summary"],
     }
 
@@ -726,6 +792,16 @@ def build_brain_event(state: ControlState, event_type: str,
         body.update({
             "paused": False,
             "stage": str((extra or {}).get("stage") or "agent")[:40],
+        })
+    elif event_type == "LADDER_TIER" and isinstance(extra, dict):
+        body.update({
+            "action": str(extra.get("action") or "")[:40],
+            "site_name": str(extra.get("site_name") or "")[:120],
+            "intent": str(extra.get("intent") or "")[:160],
+            "tier": int(extra.get("tier") or 0),
+            "ok": bool(extra.get("ok")),
+            "guidance_updated": bool(extra.get("guidance_updated")),
+            "reason": str(extra.get("reason") or "")[:160],
         })
     if isinstance(extra, dict):
         for key in ("pause_reason", "paused_by"):
@@ -982,6 +1058,296 @@ async def _handle_resume(state: ControlState, data: Dict[str, Any]):
     }
 
 
+async def _ladder_read_dom(state: ControlState, data: Dict[str, Any]) -> str:
+    try:
+        res = await cdp_command(state.cdp_url, "Runtime.evaluate", {
+            "expression": "document.body ? document.body.innerText : ''",
+            "returnByValue": True, "awaitPromise": False,
+        })
+    except CDPUnavailable as exc:
+        raise RuntimeError("cdp_unavailable") from exc
+    text = str((res.get("result") or {}).get("value") or "")
+    try:
+        max_chars = int(data.get("max_chars") or 20000)
+    except (TypeError, ValueError):
+        max_chars = 20000
+    return text[:max(1, min(max_chars, 100000))]
+
+
+async def _ladder_selector_exists(state: ControlState, selector: str) -> bool:
+    expr = ("(() => { try { return !!document.querySelector(%s); }"
+            " catch (e) { return false; } })()" % json.dumps(selector))
+    try:
+        res = await cdp_command(state.cdp_url, "Runtime.evaluate", {
+            "expression": expr, "returnByValue": True,
+        })
+    except CDPUnavailable as exc:
+        raise RuntimeError("cdp_unavailable") from exc
+    return bool((res.get("result") or {}).get("value"))
+
+
+async def _ladder_perform_selector(state: ControlState, action: str,
+                                   selector: str, data: Dict[str, Any]) -> Dict[str, Any]:
+    try:
+        if action in ("click", "download"):
+            expr = (
+                "(() => { const el = document.querySelector(%s); if (!el) return false;"
+                " el.scrollIntoView({block:'center'}); el.click(); return true; })()"
+                % json.dumps(selector)
+            )
+            res = await cdp_command(state.cdp_url, "Runtime.evaluate", {
+                "expression": expr, "returnByValue": True,
+            })
+            if not bool((res.get("result") or {}).get("value")):
+                return {"ok": False, "error": "selector_not_found"}
+            return {"ok": True, "status": "ok", "action": action,
+                    "decision": "ALLOW", "selector_present": True}
+        if action == "type":
+            if data.get("text") is None:
+                return {"ok": False, "error": "text_required"}
+            text = str(data.get("text"))
+            expr = (
+                "(() => { const el = document.querySelector(%s); if (!el) return false;"
+                " el.focus(); return true; })()" % json.dumps(selector)
+            )
+            res = await cdp_command(state.cdp_url, "Runtime.evaluate", {
+                "expression": expr, "returnByValue": True,
+            })
+            if not bool((res.get("result") or {}).get("value")):
+                return {"ok": False, "error": "selector_not_found"}
+            await cdp_command(state.cdp_url, "Input.insertText", {"text": text})
+            return {"ok": True, "status": "ok", "action": "type",
+                    "decision": "ALLOW", "chars": len(text)}
+        if action == "submit":
+            expr = (
+                "(() => { const el = document.querySelector(%s); if (!el) return false;"
+                " if (el.requestSubmit) { el.requestSubmit(); return true; }"
+                " if (el.submit) { el.submit(); return true; } return false; })()"
+                % json.dumps(selector)
+            )
+            res = await cdp_command(state.cdp_url, "Runtime.evaluate", {
+                "expression": expr, "returnByValue": True,
+            })
+            if not bool((res.get("result") or {}).get("value")):
+                return {"ok": False, "error": "selector_not_found"}
+            return {"ok": True, "status": "ok", "action": "submit",
+                    "decision": "ALLOW", "selector_present": True}
+        return {"ok": False, "error": "unsupported_ladder_action"}
+    except CDPUnavailable as exc:
+        raise RuntimeError("cdp_unavailable") from exc
+
+
+async def _ladder_click_xy(state: ControlState, x: float, y: float) -> Dict[str, Any]:
+    try:
+        for kind in ("mouseMoved", "mousePressed", "mouseReleased"):
+            params: Dict[str, Any] = {"type": kind, "x": float(x), "y": float(y)}
+            if kind != "mouseMoved":
+                params.update({"button": "left", "clickCount": 1})
+            await cdp_command(state.cdp_url, "Input.dispatchMouseEvent", params)
+    except (CDPUnavailable, TypeError, ValueError) as exc:
+        raise RuntimeError("cdp_unavailable") from exc
+    return {"ok": True, "status": "ok", "action": "click", "decision": "ALLOW"}
+
+
+async def _ladder_capture_screenshot(state: ControlState) -> str:
+    try:
+        res = await cdp_command(state.cdp_url, "Page.captureScreenshot",
+                                {"format": "png"}, timeout=10.0)
+    except CDPUnavailable as exc:
+        raise RuntimeError("cdp_unavailable") from exc
+    b64 = str(res.get("data") or "")
+    if not b64:
+        return ""
+    try:
+        base64.b64decode(b64)
+    except Exception:
+        return ""
+    return b64
+
+
+def _ladder_domain_target(state: ControlState, data: Dict[str, Any]) -> str:
+    for candidate in (state.session.get("current_url"), data.get("url")):
+        raw = str(candidate or "").strip()
+        if not raw:
+            continue
+        if raw.lower() == "about:blank" or raw.lower().startswith("about:blank#"):
+            return "about:blank"
+        if "://" in raw:
+            return raw
+    host = normalize_domain(state.session.get("current_domain")
+                            or data.get("site_name") or "")
+    if host:
+        return "https://" + host + "/"
+    return ""
+
+
+async def _perform_ladder_action(state: ControlState, data: Dict[str, Any],
+                                 action: str, intent: str):
+    # Domain policy is evaluated strictly BEFORE any ladder tier runs.
+    target_url = _ladder_domain_target(state, data)
+    if target_url:
+        decision = state.policy.evaluate(target_url)
+    else:
+        decision = {
+            "decision": "HARD_PAUSE", "code": "UNVISITED_DOMAIN", "host": "",
+            "reason": "no current domain for ladder policy check", "url": "",
+        }
+    dec = str(decision.get("decision") or "").upper()
+    code = str(decision.get("code") or "")
+    host = str(decision.get("host") or "")
+    safe_url = str(decision.get("url") or "") or sanitize_url(target_url)
+    state._seq += 1
+    seq = state._seq
+
+    def log(entry: Dict[str, Any]) -> None:
+        record = {"seq": seq, "action": action}
+        record.update(entry)
+        state.append_audit(record)
+
+    if dec != "ALLOW":
+        newly_paused = False
+        if dec == "HARD_PAUSE":
+            newly_paused = not bool(state.session.get("paused"))
+            state.session["paused"] = True
+            state.session["pause_reason"] = str(code or "HARD_PAUSE")[:200]
+            state.session["paused_by"] = "policy"
+            if host:
+                state.session["current_domain"] = host
+            if safe_url and safe_url not in ("http:", "https:"):
+                state.session["current_url"] = safe_url
+            state.save_session()
+        fields: Dict[str, Any] = {
+            "url": safe_url, "host": host, "decision": dec, "code": code,
+            "reason": str(decision.get("reason") or "")[:200],
+            "ok": False, "error": code, "ladder": True,
+        }
+        if dec == "HARD_PAUSE":
+            fields.update({
+                "event": "POLICY_PAUSE", "paused_by": "policy",
+                "state": state.state_name(),
+                "pause_reason": str(state.session.get("pause_reason") or ""),
+            })
+        log(fields)
+        if newly_paused:
+            await _notify_brain(state, "SESSION_PAUSED", {
+                "pause_reason": str(state.session.get("pause_reason") or ""),
+                "paused_by": "policy",
+            })
+        status = 409 if dec == "HARD_PAUSE" else 403
+        return status, {
+            "status": "hard_pause" if dec == "HARD_PAUSE" else "blocked",
+            "action": action, "decision": dec, "code": code, "host": host,
+            "url": safe_url, "reason": str(decision.get("reason") or ""),
+            "profile_name": state.profile_name,
+            "paused": bool(state.session.get("paused", False)),
+            "pause_reason": str(state.session.get("pause_reason") or ""),
+            "paused_by": str(state.session.get("paused_by") or ""),
+            "state": state.state_name(),
+        }
+
+    if host or safe_url:
+        if safe_url and safe_url != "about:blank":
+            state.session["current_url"] = safe_url
+        if host:
+            state.session["current_domain"] = host
+        state.save_session()
+
+    site = normalize_domain(data.get("site_name") or host or
+                            state.session.get("current_domain") or "")
+    site_key = site_guidance.sanitize_site_name(site or host or "default")
+    res = await cp_ladder.run_ladder(
+        action=action,
+        intent=intent,
+        site_name=site_key,
+        selector=data.get("selector", ""),
+        data=data,
+        profile_dir=str(state.profile_dir),
+        task_id=state.task_id,
+        run_id=str(state.session.get("run_id") or ""),
+        read_dom=lambda: _ladder_read_dom(state, data),
+        selector_exists=lambda sel: _ladder_selector_exists(state, sel),
+        perform_selector=lambda act, sel, payload: _ladder_perform_selector(
+            state, act, sel, payload),
+        perform_click_xy=lambda x, y, payload: _ladder_click_xy(state, x, y),
+        capture_screenshot=lambda: _ladder_capture_screenshot(state),
+    )
+    ok = bool(res.get("ok"))
+    tier = int(res.get("tier") or 0)
+    guidance_updates = list(res.get("guidance_updates") or [])[:20]
+    guidance_updated = bool(res.get("guidance_updated"))
+    audit_entry: Dict[str, Any] = {
+        "seq": seq, "action": action, "event": "LADDER_TIER",
+        "ladder": True, "tier": tier,
+        "tier_attempted": int(res.get("tier_attempted") or tier),
+        "ok": ok, "site_name": site_key, "intent": intent[:200],
+        "decision": "ALLOW" if ok else "FAIL",
+        "guidance_updated": guidance_updated,
+        "guidance_label": guidance_updates[0] if guidance_updates else "",
+        "host": host,
+    }
+    if ok:
+        if res.get("selector"):
+            audit_entry["selector"] = str(res.get("selector"))[:200]
+    else:
+        failure_code = str(res.get("code") or "LADDER_FAILED")[:120]
+        audit_entry["error"] = failure_code
+        audit_entry["code"] = failure_code
+        audit_entry["reason"] = str(res.get("reason") or "")[:200]
+        if res.get("quota_denied"):
+            audit_entry["quota_denied"] = True
+    log(audit_entry)
+    try:
+        await _notify_brain(state, "LADDER_TIER", {
+            "action": action,
+            "site_name": site_key,
+            "intent": intent,
+            "tier": tier or int(res.get("tier_attempted") or 0),
+            "ok": ok,
+            "guidance_updated": guidance_updated,
+            "reason": str(res.get("code") or res.get("reason") or ""),
+        })
+    except Exception:
+        pass
+
+    base: Dict[str, Any] = {
+        "status": "ok" if ok else "error",
+        "ok": ok,
+        "action": action,
+        "ladder": True,
+        "tier": tier,
+        "tier_attempted": int(res.get("tier_attempted") or tier),
+        "tier1_hit": bool(res.get("tier1_hit")),
+        "tier2_hit": bool(res.get("tier2_hit")),
+        "tier3_hit": bool(res.get("tier3_hit")),
+        "site_name": site_key,
+        "intent": intent,
+        "guidance_updated": guidance_updated,
+        "guidance_updates": guidance_updates,
+        "steps": res.get("steps") or [],
+    }
+    if res.get("selector"):
+        base["selector"] = res.get("selector")
+    if ok:
+        base["decision"] = "ALLOW"
+        exec_payload = res.get("exec") if isinstance(res.get("exec"), dict) else {}
+        for key, val in exec_payload.items():
+            base[key] = val
+        base["status"] = "ok"
+        base["ok"] = True
+        base["action"] = action
+        return 200, base
+    failure_code = str(res.get("code") or "LADDER_FAILED")
+    base["code"] = failure_code
+    base["error"] = failure_code
+    if res.get("reason"):
+        base["reason"] = str(res.get("reason"))[:200]
+    if res.get("quota_denied"):
+        base["quota_denied"] = True
+    status_code = (429 if failure_code == "VISION_QUOTA_EXHAUSTED"
+                   else (502 if failure_code == "cdp_unavailable" else 404))
+    return status_code, base
+
+
 async def _perform_action(state: ControlState, data: Dict[str, Any]):
     action = str(data.get("action") or "").strip().lower()
     # Step 2 enforced pause gate: while paused (PAUSED_HARD or HUMAN_TAKEOVER)
@@ -1026,6 +1392,13 @@ async def _perform_action(state: ControlState, data: Dict[str, Any]):
         record = {"seq": seq, "action": action}
         record.update(entry)
         state.append_audit(record)
+
+    intent = _clean_note(data.get("intent") or data.get("instruction") or "", 200)
+    use_ladder = (_as_bool(data.get("ladder")) or _as_bool(data.get("use_ladder"))
+                  or bool(intent))
+    if (use_ladder and action in cp_ladder.LADDER_ACTIONS
+            and not (action == "download" and str(data.get("url") or "").strip())):
+        return await _perform_ladder_action(state, data, action, intent)
 
     if action in ("navigate", "download"):
         url = str(data.get("url") or "").strip()
@@ -1367,6 +1740,43 @@ def make_app(state: ControlState):
             "count": len(limited),
             "total": total,
             "entries": limited,
+            "ladder": ladder_metrics(entries),
+        }))
+
+    async def get_screenshot(request):
+        if not await auth_ok(request):
+            return unauthorized()
+        try:
+            b64 = await _ladder_capture_screenshot(state)
+        except Exception:
+            b64 = ""
+        if not b64:
+            state._seq += 1
+            state.append_audit({
+                "seq": state._seq, "action": "screenshot",
+                "event": "CP_SCREENSHOT", "decision": "ALLOW",
+                "ok": False, "error": "cdp_unavailable",
+                "source": "cp_screenshot", "state": state.state_name(),
+            })
+            return no_store(web.json_response({
+                "status": "error", "action": "screenshot",
+                "error": "cdp_unavailable", "ok": False,
+            }, status=502))
+        try:
+            size = len(base64.b64decode(b64))
+        except Exception:
+            size = 0
+        state._seq += 1
+        state.append_audit({
+            "seq": state._seq, "action": "screenshot",
+            "event": "CP_SCREENSHOT", "decision": "ALLOW", "ok": True,
+            "source": "cp_screenshot", "bytes": size,
+            "state": state.state_name(),
+        })
+        return no_store(web.json_response({
+            "status": "ok", "ok": True, "action": "screenshot",
+            "mime_type": "image/png", "image_base64": b64,
+            "bytes": size,
         }))
 
     async def post_allow_domain(request):
@@ -1523,6 +1933,7 @@ def make_app(state: ControlState):
     app = web.Application()
     app.router.add_get("/cp/state", get_state)
     app.router.add_get("/cp/audit", get_audit)
+    app.router.add_get("/cp/screenshot", get_screenshot)
     app.router.add_get("/cp/credits", get_credits)
     app.router.add_post("/cp/allow_domain", post_allow_domain)
     app.router.add_post("/cp/action", post_action)
