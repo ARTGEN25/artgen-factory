@@ -208,6 +208,8 @@ jobs:
       - name: Arm watchdog
         run: |
           set -euo pipefail
+          # Step 2 bounded TTL: ttl_sec=20400 is honored even during pause /
+          # HUMAN_TAKEOVER; human takeover never extends or resets the watchdog.
           nohup bash _shared/watchdog.sh 20400 "$RUN_ID" "bash _shared/browser_save.sh" \
             >/tmp/watchdog.log 2>&1 &
           nohup bash _shared/supervisor.sh browser "$RUN_ID" >/tmp/supervisor.log 2>&1 &

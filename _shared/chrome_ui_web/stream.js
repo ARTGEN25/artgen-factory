@@ -29,6 +29,13 @@ const STREAM_URL = "";
     resume: document.getElementById("resume"),
     save: document.getElementById("save"),
     stop: document.getElementById("stop"),
+    cpState: document.getElementById("cp_state"),
+    cpReason: document.getElementById("cp_reason"),
+    cpDomain: document.getElementById("cp_domain"),
+    cpMsg: document.getElementById("cp_msg"),
+    cpPause: document.getElementById("cp_pause"),
+    cpResumeTrust: document.getElementById("cp_resume_trust"),
+    cpResumeOnly: document.getElementById("cp_resume_only"),
   };
 
   function wsURL() {
@@ -222,6 +229,67 @@ const STREAM_URL = "";
   el.stop.addEventListener("click", () => {
     if (confirm("End the live browser session?")) send({ cmd: "stop" });
   });
+
+  /* ---------------- Step 2: control-plane banner + pause/resume ---------------- */
+
+  function paintCP(info) {
+    if (!info || typeof info !== "object") return;
+    const state = String(info.state || info.cp_state || "RUNNING").toUpperCase();
+    el.cpState.textContent = state;
+    el.cpState.className = "";
+    if (state !== "RUNNING") el.cpState.classList.add(state);
+    el.cpReason.textContent = info.pause_reason ? "⏸ " + info.pause_reason : "";
+    el.cpDomain.textContent = info.current_domain ? "@ " + info.current_domain : "";
+  }
+
+  async function refreshCP() {
+    if (!token) return;
+    try {
+      const res = await fetch("/cp_status?t=" + encodeURIComponent(token),
+        { cache: "no-store" });
+      if (!res.ok) return;
+      paintCP(await res.json());
+    } catch (_) {}
+  }
+
+  async function cpPost(path, body) {
+    if (!token) return;
+    el.cpMsg.textContent = "…";
+    try {
+      const res = await fetch(path + "?t=" + encodeURIComponent(token), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body || {}),
+      });
+      let data = null;
+      try { data = await res.json(); } catch (_) {}
+      if (res.ok && data) {
+        paintCP(data);
+        el.cpMsg.textContent = data.trusted_domain
+          ? "trusted " + data.trusted_domain
+          : (data.state === "RUNNING" ? "resumed" : "paused");
+      } else {
+        el.cpMsg.textContent = (data && (data.error || data.code)) || ("HTTP " + res.status);
+      }
+      refreshCP();
+    } catch (err) {
+      el.cpMsg.textContent = "control plane unreachable";
+    }
+  }
+
+  el.cpPause.addEventListener("click", () => cpPost("/cp_pause", {
+    reason: "human takeover",
+  }));
+  el.cpResumeTrust.addEventListener("click", () => cpPost("/cp_resume", {
+    allow_current_domain: true,
+    note: "resume & trust current domain",
+  }));
+  el.cpResumeOnly.addEventListener("click", () => cpPost("/cp_resume", {
+    allow_current_domain: false,
+    note: "resume only",
+  }));
+  refreshCP();
+  setInterval(refreshCP, 2000);
 
   connect();
 })();

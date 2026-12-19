@@ -160,7 +160,11 @@ def test_control_plane():
             "CP_SESSION_FILE": str(session_file),
             "DOMAIN_POLICY_DIR": str(policy_dir),
             "BROWSER_AUDIT_BASE": str(audit_base),
+            "CP_TAKEOVER_FLAG_FILE": str(base_dir / "takeover.flag"),
+            "CP_TAKEOVER_DONE_FILE": str(base_dir / "takeover.done"),
         })
+        env.pop("APPS_SCRIPT_URL", None)
+        env.pop("APPS_SCRIPT_TOKEN", None)
         proc = subprocess.Popen(
             [PY, str(HERE / "control_plane.py"), "serve",
              "--host", "127.0.0.1", "--port", str(port),
@@ -198,6 +202,16 @@ def test_control_plane():
         assert body["paused"] is True, body
         status, state = _cp_request(base, "/cp/state", token=token)
         assert state["session"]["paused"] is True, state
+
+        # Step 2 enforced pause gate: while paused every action is refused.
+        status, body = _cp_request(base, "/cp/action", token=token, method="POST",
+                                   body={"action": "read_dom"})
+        assert status == 423 and body.get("code") == "CP_PAUSED", (status, body)
+
+        # Human resume clears the policy pause so Step 1 policy checks still run.
+        status, body = _cp_request(base, "/cp/resume", token=token, method="POST",
+                                   body={"allow_current_domain": False})
+        assert status == 200 and body.get("paused") is False, (status, body)
 
         # Blocked scheme.
         status, body = _cp_request(base, "/cp/action", token=token, method="POST",

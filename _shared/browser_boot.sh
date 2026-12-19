@@ -229,6 +229,7 @@ session = {
     "session_mode": os.environ["SESSION_MODE"],
     "allowed_domains": [d for d in os.environ.get("ALLOWED_DOMAINS", "").split(",") if d],
     "paused": False,
+    "ttl_sec": int(os.environ.get("BROWSER_SESSION_TTL") or 20400),
     "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
 }
 fd = os.open("/tmp/cp_session.json", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)

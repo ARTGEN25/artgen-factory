@@ -63,6 +63,22 @@
   }
   #hint.gone { opacity: 0; }
 
+  /* ---- Step 2 control-plane status banner ---- */
+  #cpbanner {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+    padding: 6px 12px; background: #101521; border-bottom: 1px solid var(--line);
+    font-size: 12px; flex: 0 0 auto;
+  }
+  #cp_state {
+    font-weight: 700; letter-spacing: .04em; padding: 2px 8px; border-radius: 999px;
+    background: rgba(61,220,132,.16); color: var(--ok);
+  }
+  #cp_state.PAUSED_HARD { background: rgba(255,176,32,.16); color: var(--warn); }
+  #cp_state.HUMAN_TAKEOVER { background: rgba(255,92,92,.16); color: var(--bad); }
+  #cp_reason { color: var(--warn); }
+  #cp_domain { color: var(--dim); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  #cp_msg { color: var(--dim); margin-left: auto; }
+
   /* ---- bottom bar ---- */
   footer {
     display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
@@ -102,6 +118,13 @@
     <span id="badge">IDLE</span>
   </header>
 
+  <div id="cpbanner" title="Browser control-plane status">
+    <span id="cp_state">RUNNING</span>
+    <span id="cp_reason"></span>
+    <span id="cp_domain"></span>
+    <span id="cp_msg"></span>
+  </div>
+
   <div id="stage">
     <img id="screen" alt="live browser" tabindex="0">
     <div id="hint">Waiting for the first frame…</div>
@@ -120,6 +143,10 @@
     <button id="resume" title="Take control back from the agent">Resume me</button>
     <button id="save" title="Save cookies/profile now">Save</button>
     <button id="stop" class="danger" title="End the live session">Stop</button>
+    <span class="spacer"></span>
+    <button id="cp_pause" class="danger" title="Pause the agent and take control">Pause / Take Control</button>
+    <button id="cp_resume_trust" class="primary" title="Resume the agent and trust the current domain">Resume &amp; Trust Domain</button>
+    <button id="cp_resume_only" title="Resume the agent without trusting a new domain">Resume Only</button>
   </footer>
 </div>
 <script src="/stream.js"></script>

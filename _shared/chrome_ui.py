@@ -23,14 +23,19 @@ Protocol (1024 @ ~30Hz, always "latest frame wins"):
                     {"cmd":"viewport","mobile":true}
                     {"cmd":"ai_start"|"ai_resume"|"save_cookies"|"stop"}
 
-Auth: shared 16-char token in /tmp/stream.token (0600). `/ws`, `/` and the
-read-only `/cp_status` require `?t=<token>` (or `x-stream-token`);
+Step 2 adds two token-protected HTTP POST routes proxying the loopback control
+plane: ``/cp_pause`` (human takeover) and ``/cp_resume`` (safe resume, with an
+optional current-domain trust and a non-blocking live profile snapshot).
+
+Auth: shared 16-char token in /tmp/stream.token (0600). `/ws`, `/`, `/cp_status`,
+`/cp_pause` and `/cp_resume` require `?t=<token>` (or `x-stream-token`);
 `/health` and `/stream.js` are public and secret-free. Any Origin is accepted
 because the JS UI is expected to live on a different host.
 
 Env: CDP_PORT (9222), LISTEN_HOST (127.0.0.1), LISTEN_PORT (6080),
      STREAM_TOKEN_FILE (/tmp/stream.token), AI_STATE_FILE (/tmp/ai_state.txt),
-     CP_SESSION_FILE (/tmp/cp_session.json), BROWSER_AUDIT_BASE (/tmp).
+     CP_SESSION_FILE (/tmp/cp_session.json), BROWSER_AUDIT_BASE (/tmp),
+     CP_URL (http://127.0.0.1:6081), CP_TOKEN_FILE (/tmp/cp.token).
 """
 
 import asyncio
@@ -42,6 +47,7 @@ import os
 import sys
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 try:
     from aiohttp import ClientSession, WSMsgType, web
@@ -57,9 +63,15 @@ AI_STATE_FILE = os.environ.get("AI_STATE_FILE", "/tmp/ai_state.txt")
 AI_GO_FLAG = "/tmp/ai_go.flag"
 TAKEOVER_DONE = "/tmp/takeover.done"
 STOP_FLAG = "/tmp/artgen_stop_requested"
+CP_SESSION_FILE = os.environ.get("CP_SESSION_FILE", "/tmp/cp_session.json")
+CP_TOKEN_FILE = os.environ.get("CP_TOKEN_FILE", "/tmp/cp.token")
+CP_URL = (os.environ.get("CP_URL") or os.environ.get("CONTROL_PLANE_URL")
+          or "http://127.0.0.1:6081").rstrip("/")
 
 HERE = Path(__file__).resolve().parent
 WEB_DIR = HERE / "chrome_ui_web"
+BROWSER_SAVE_SCRIPT = os.environ.get("BROWSER_SAVE_SCRIPT",
+                                     str(HERE / "browser_save.sh"))
 
 MAX_WIDTH = 1024
 MAX_HEIGHT = 1024
@@ -103,6 +115,107 @@ def ai_state():
 def touch(path):
     with contextlib.suppress(OSError):
         Path(path).touch()
+
+
+def cp_token_from_disk():
+    try:
+        return Path(CP_TOKEN_FILE).read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def safe_url(raw):
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if text.lower() == "about:blank":
+        return "about:blank"
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return ""
+    scheme = (parts.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return scheme + ":" if scheme else ""
+    host = (parts.hostname or "").lower()
+    if not host:
+        return scheme + "://"
+    return "%s://%s%s" % (scheme, host, parts.path or "")
+
+
+def read_cp_session():
+    try:
+        data = json.loads(Path(CP_SESSION_FILE).read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def cp_state_info(session=None):
+    session = session if isinstance(session, dict) else read_cp_session()
+    paused = bool(session.get("paused", False))
+    paused_by = str(session.get("paused_by") or "")
+    if not paused:
+        state = "RUNNING"
+    elif paused_by == "human":
+        state = "HUMAN_TAKEOVER"
+    else:
+        state = "PAUSED_HARD"
+    current_url = safe_url(session.get("current_url") or "")
+    current_domain = ""
+    if current_url and current_url != "about:blank":
+        try:
+            current_domain = (urlsplit(current_url).hostname or "").lower()
+        except ValueError:
+            current_domain = ""
+    if not current_domain:
+        current_domain = str(session.get("current_domain") or "").lower()[:253]
+    return {
+        "state": state,
+        "paused": paused,
+        "pause_reason": str(session.get("pause_reason") or "")[:200],
+        "paused_by": paused_by,
+        "current_url": current_url,
+        "current_domain": current_domain,
+    }
+
+
+async def cp_proxy(path, payload):
+    token = cp_token_from_disk()
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["x-artgen-cp-token"] = token
+    try:
+        async with ClientSession() as http:
+            async with http.post(CP_URL + path, json=payload, headers=headers,
+                                 timeout=8) as resp:
+                try:
+                    body = await resp.json(content_type=None)
+                except Exception:
+                    body = {"status": "error", "error": "invalid_cp_response"}
+                return resp.status, body if isinstance(body, dict) else {
+                    "status": "error", "error": "invalid_cp_response"}
+    except Exception:
+        return 502, {"status": "error", "error": "control_plane_unavailable"}
+
+
+async def run_snapshot():
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "bash", BROWSER_SAVE_SCRIPT, "--snapshot",
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await proc.wait()
+    except Exception:
+        pass
+
+
+def launch_snapshot():
+    try:
+        asyncio.ensure_future(run_snapshot())
+    except Exception:
+        pass
 
 
 class Streamer:
@@ -422,13 +535,24 @@ def make_app(streamer):
     async def cp_status(request):
         if not authorized(request):
             return web.Response(status=403, text="forbidden\n")
-        session_path = Path(os.environ.get("CP_SESSION_FILE", "/tmp/cp_session.json"))
-        try:
-            session = json.loads(session_path.read_text(encoding="utf-8"))
-        except Exception:
-            session = {}
-        if not isinstance(session, dict):
-            session = {}
+        session = read_cp_session()
+        info = cp_state_info(session)
+        # Fall back to the live CDP target URL so the banner can show the domain
+        # even when the session file predates a human navigation.
+        if not info["current_domain"]:
+            for target in streamer.targets:
+                if not isinstance(target, dict) or target.get("type") != "page":
+                    continue
+                url = safe_url(target.get("url") or "")
+                host = ""
+                try:
+                    host = (urlsplit(url).hostname or "").lower() if url else ""
+                except ValueError:
+                    host = ""
+                if host:
+                    info["current_url"] = url
+                    info["current_domain"] = host
+                    break
         task = "".join(
             ch for ch in str(session.get("task_id") or "manual")
             if ch.isalnum() or ch in "_-"
@@ -456,15 +580,69 @@ def make_app(streamer):
             allowed = []
         return web.json_response({
             "status": "ok",
+            "state": info["state"],
+            "cp_state": info["state"],
+            "paused": info["paused"],
+            "pause_reason": info["pause_reason"],
+            "paused_by": info["paused_by"],
+            "current_domain": info["current_domain"],
+            "current_url": info["current_url"],
             "session": {
                 "task_id": task,
                 "profile_name": str(session.get("profile_name") or "default")[:40],
                 "session_mode": str(session.get("session_mode") or "autonomous")[:20],
-                "paused": bool(session.get("paused", False)),
+                "paused": info["paused"],
+                "state": info["state"],
+                "pause_reason": info["pause_reason"],
+                "paused_by": info["paused_by"],
+                "current_domain": info["current_domain"],
             },
             "allowed_domains": [str(d)[:253] for d in allowed],
             "audit": {"entries": entries, "blocked": blocked},
         })
+
+    async def cp_pause(request):
+        if not authorized(request):
+            return web.Response(status=403, text="forbidden\n")
+        try:
+            data = await request.json()
+        except Exception:
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        payload = {
+            "reason": str(data.get("reason") or "human takeover")[:200],
+            "paused_by": "human",
+        }
+        for key in ("domain", "current_url"):
+            if data.get(key):
+                payload[key] = str(data.get(key))[:500]
+        if data.get("screenshot") is False:
+            payload["screenshot"] = False
+        status, body = await cp_proxy("/cp/pause", payload)
+        return web.json_response(body, status=status,
+                                 headers={"Cache-Control": "no-store"})
+
+    async def cp_resume(request):
+        if not authorized(request):
+            return web.Response(status=403, text="forbidden\n")
+        try:
+            data = await request.json()
+        except Exception:
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        allow = data.get("allow_current_domain") is True or str(
+            data.get("allow_current_domain") or "").strip().lower() in ("1", "true", "yes")
+        payload = {"allow_current_domain": allow}
+        for key in ("note", "current_url", "stage"):
+            if data.get(key):
+                payload[key] = str(data.get(key))[:500]
+        status, body = await cp_proxy("/cp/resume", payload)
+        if status == 200:
+            launch_snapshot()
+        return web.json_response(body, status=status,
+                                 headers={"Cache-Control": "no-store"})
 
     async def index(request):
         if not authorized(request):
@@ -538,6 +716,8 @@ def make_app(streamer):
     app = web.Application()
     app.router.add_get("/health", health)
     app.router.add_get("/cp_status", cp_status)
+    app.router.add_post("/cp_pause", cp_pause)
+    app.router.add_post("/cp_resume", cp_resume)
     app.router.add_get("/", index)
     app.router.add_get("/stream.js", stream_js)
     app.router.add_get("/ws", ws_handler)

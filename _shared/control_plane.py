@@ -33,10 +33,12 @@ import base64
 import hmac
 import json
 import os
+import subprocess
 import sys
 import tarfile
 import tempfile
 import time
+import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
@@ -56,6 +58,7 @@ from domain_policy import (  # noqa: E402
     DomainPolicy,
     normalize_domain,
     normalize_domain_list,
+    parse_url,
     safe_profile_name,
 )
 
@@ -69,6 +72,10 @@ DEFAULT_CDP_URL = os.environ.get("CP_CDP_URL", "http://127.0.0.1:9222")
 SESSION_MODES = ("autonomous", "co-pilot", "manual")
 ACTIONS = ("navigate", "read_dom", "click", "type", "submit", "screenshot", "download")
 AUDIT_HEADER = "x-artgen-cp-token"
+STATE_RUNNING = "RUNNING"
+STATE_PAUSED_HARD = "PAUSED_HARD"
+STATE_HUMAN_TAKEOVER = "HUMAN_TAKEOVER"
+DEFAULT_TTL_SEC = 20400
 
 
 def safe_task_id(value: Any, fallback: str = "manual") -> str:
@@ -124,17 +131,52 @@ def normalize_session_mode(value: Any) -> str:
     return mode if mode in SESSION_MODES else "autonomous"
 
 
+def normalize_paused_by(value: Any) -> str:
+    return "human" if str(value or "").strip().lower() == "human" else "policy"
+
+
 def default_session(raw: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     src = raw if isinstance(raw, dict) else {}
-    return {
+    paused = bool(src.get("paused", False))
+    paused_by = normalize_paused_by(src.get("paused_by")) if paused else ""
+    session = {
         "task_id": safe_task_id(src.get("task_id") or src.get("run_id") or "manual"),
         "run_id": str(src.get("run_id") or ""),
         "profile_name": safe_profile_name(src.get("profile_name") or "default"),
         "session_mode": normalize_session_mode(src.get("session_mode")),
         "allowed_domains": normalize_domain_list(src.get("allowed_domains")),
-        "paused": bool(src.get("paused", False)),
+        "paused": paused,
         "started_at": str(src.get("started_at") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())),
+        "ttl_sec": int(src.get("ttl_sec") or DEFAULT_TTL_SEC),
     }
+    if paused:
+        session["pause_reason"] = str(src.get("pause_reason") or "paused")[:200]
+        session["paused_by"] = paused_by
+    current_url = sanitize_url(src.get("current_url"))
+    if current_url:
+        session["current_url"] = current_url
+    current_domain = normalize_domain(src.get("current_domain"))
+    if current_domain:
+        session["current_domain"] = current_domain
+    return session
+
+
+def session_state_name(session: Dict[str, Any]) -> str:
+    if not session.get("paused"):
+        return STATE_RUNNING
+    return (STATE_HUMAN_TAKEOVER if str(session.get("paused_by") or "") == "human"
+            else STATE_PAUSED_HARD)
+
+
+def _as_bool(value: Any) -> bool:
+    if value is True:
+        return True
+    return str(value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _clean_note(value: Any, limit: int = 200) -> str:
+    text = " ".join(str(value or "").replace("\r", " ").replace("\n", " ").split())
+    return text[:limit]
 
 
 def sanitize_url(raw: Any) -> str:
@@ -244,6 +286,15 @@ class ControlState:
         self.session = default_session(loaded if isinstance(loaded, dict) else {})
         self.task_id = self.session["task_id"]
         self.profile_name = self.session["profile_name"]
+        self.takeover_flag = Path(
+            os.environ.get("CP_TAKEOVER_FLAG_FILE")
+            or os.environ.get("TAKEOVER_FLAG_FILE")
+            or "/tmp/takeover.flag")
+        self.takeover_done = Path(
+            os.environ.get("CP_TAKEOVER_DONE_FILE")
+            or os.environ.get("TAKEOVER_DONE_FILE")
+            or "/tmp/takeover.done")
+        self.snapshot_hook = str(os.environ.get("CP_SNAPSHOT_HOOK") or "").strip()
         self.audit_dir = audit_dir_for(self.task_id, self.audit_base)
         self._ensure_audit_dir()
         self.policy = DomainPolicy(
@@ -285,15 +336,106 @@ class ControlState:
             except OSError:
                 pass
 
+    def state_name(self) -> str:
+        return session_state_name(self.session)
+
+    def current_domain(self) -> str:
+        if self.session.get("current_url"):
+            info = parse_url(self.session.get("current_url"))
+            if info.get("host"):
+                return str(info["host"])
+        return normalize_domain(self.session.get("current_domain") or "")
+
     def save_session(self) -> None:
         self.session["allowed_domains"] = normalize_domain_list(
             self.session.get("allowed_domains"))
         self.session["session_mode"] = normalize_session_mode(self.session.get("session_mode"))
         self.session["paused"] = bool(self.session.get("paused", False))
+        if self.session.get("current_url"):
+            self.session["current_url"] = sanitize_url(self.session.get("current_url"))
+        if not self.session["paused"]:
+            self.session.pop("pause_reason", None)
+            self.session.pop("paused_by", None)
+            self.session.pop("paused_at", None)
+        else:
+            self.session["pause_reason"] = str(
+                self.session.get("pause_reason") or "paused")[:200]
+            self.session["paused_by"] = normalize_paused_by(
+                self.session.get("paused_by"))
         try:
             atomic_write_json(self.session_file, self.session)
         except OSError:
             pass
+
+    def _set_takeover_flags(self, flag_present: bool) -> None:
+        try:
+            if flag_present:
+                if self.takeover_done.exists():
+                    self.takeover_done.unlink()
+                self.takeover_flag.parent.mkdir(parents=True, exist_ok=True)
+                self.takeover_flag.touch()
+            else:
+                if self.takeover_flag.exists():
+                    self.takeover_flag.unlink()
+                self.takeover_done.parent.mkdir(parents=True, exist_ok=True)
+                self.takeover_done.touch()
+        except OSError:
+            pass
+
+    def _clear_takeover_flags_for_resume(self) -> None:
+        self._set_takeover_flags(False)
+
+    def sync_takeover_flags(self) -> None:
+        """Keep /tmp/takeover.flag + /tmp/takeover.done backward compatible.
+
+        A flag without done is a human takeover request (paused). A done marker
+        releases a human pause. The lock itself is always enforced by the
+        control plane's POST /cp/action gate, never by agent cooperation.
+        """
+        flag_on = False
+        done_on = False
+        try:
+            flag_on = self.takeover_flag.is_file()
+            done_on = self.takeover_done.is_file()
+        except OSError:
+            return
+        paused = bool(self.session.get("paused"))
+        by = str(self.session.get("paused_by") or "")
+        if flag_on and not done_on and not paused:
+            self.session["paused"] = True
+            self.session["pause_reason"] = str(
+                self.session.get("pause_reason") or "takeover")[:200]
+            self.session["paused_by"] = "human"
+            self.session["paused_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            self.save_session()
+            self._seq += 1
+            self.append_audit({
+                "seq": self._seq,
+                "action": "cp_pause",
+                "event": "HUMAN_PAUSE",
+                "code": "HUMAN_PAUSE",
+                "decision": "PAUSE",
+                "ok": True,
+                "source": "takeover_flag",
+                "reason": self.session["pause_reason"],
+                "paused_by": "human",
+                "state": self.state_name(),
+            })
+        elif done_on and paused and by == "human":
+            self.session["paused"] = False
+            self.save_session()
+            self._seq += 1
+            self.append_audit({
+                "seq": self._seq,
+                "action": "cp_resume",
+                "event": "HUMAN_RESUME",
+                "code": "HUMAN_RESUME",
+                "decision": "RESUME",
+                "ok": True,
+                "source": "takeover_done",
+                "resumed_from": STATE_HUMAN_TAKEOVER,
+                "state": STATE_RUNNING,
+            })
 
     def authorize(self, given: Optional[str]) -> bool:
         token = self.token or load_token(str(self.token_file))
@@ -325,21 +467,35 @@ class ControlState:
         return read_audit(self.audit_dir)
 
     def state_payload(self) -> Dict[str, Any]:
+        self.sync_takeover_flags()
         entries = self.audit_entries()
         blocked = sum(1 for e in entries
                       if str(e.get("decision") or "").upper() in ("BLOCK", "HARD_PAUSE"))
         errors = sum(1 for e in entries
                      if e.get("ok") is False or e.get("error"))
+        st = self.state_name()
+        current_domain = self.current_domain()
         return {
             "status": "ok",
+            "state": st,
+            "cp_state": st,
+            "active_session_count": 1 if self.session.get("active", True) else 0,
             "session": {
                 "task_id": self.task_id,
                 "run_id": self.session.get("run_id", ""),
                 "profile_name": self.profile_name,
                 "session_mode": normalize_session_mode(self.session.get("session_mode")),
                 "allowed_domains": self.policy.allowed_domains,
+                "active": True,
                 "paused": bool(self.session.get("paused", False)),
+                "state": st,
+                "cp_state": st,
+                "pause_reason": str(self.session.get("pause_reason") or ""),
+                "paused_by": str(self.session.get("paused_by") or ""),
+                "current_url": str(self.session.get("current_url") or ""),
+                "current_domain": current_domain,
                 "started_at": self.session.get("started_at", ""),
+                "ttl_sec": int(self.session.get("ttl_sec") or DEFAULT_TTL_SEC),
             },
             "policy": {
                 "profile_name": self.profile_name,
@@ -552,8 +708,314 @@ def pack_audit(out_tar: Optional[str] = None, audit_dir: Optional[str] = None,
     }
 
 
+def build_brain_event(state: ControlState, event_type: str,
+                      extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    body: Dict[str, Any] = {
+        "event_type": str(event_type),
+        "task_id": state.task_id,
+        "run_id": str(state.session.get("run_id") or ""),
+        "mode": "BROWSER_LIVE",
+    }
+    if event_type == "SESSION_PAUSED":
+        body.update({
+            "paused": True,
+            "pause_reason": str(state.session.get("pause_reason") or "paused")[:120],
+            "paused_by": str(state.session.get("paused_by") or "policy"),
+        })
+    elif event_type == "SESSION_RESUMED":
+        body.update({
+            "paused": False,
+            "stage": str((extra or {}).get("stage") or "agent")[:40],
+        })
+    if isinstance(extra, dict):
+        for key in ("pause_reason", "paused_by"):
+            if key in extra and key not in body:
+                body[key] = str(extra.get(key) or "")[:120]
+    return body
+
+
+def notify_brain_sync(state: ControlState, event_type: str,
+                      extra: Optional[Dict[str, Any]] = None,
+                      timeout: float = 2.0) -> bool:
+    """Best-effort single Brain POST (never logs URL/token, never raises)."""
+    url = str(os.environ.get("APPS_SCRIPT_URL") or "").strip()
+    token = str(os.environ.get("APPS_SCRIPT_TOKEN") or "").strip()
+    if not url or not token:
+        return False
+    body = build_brain_event(state, event_type, extra)
+    body["token"] = token
+    data = json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=data, method="POST",
+        headers={"Content-Type": "application/json", "x-artgen-token": token},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resp.read(512)
+        return True
+    except Exception:
+        return False
+
+
+async def _notify_brain(state: ControlState, event_type: str,
+                        extra: Optional[Dict[str, Any]] = None) -> bool:
+    try:
+        return await asyncio.to_thread(notify_brain_sync, state, event_type, extra)
+    except Exception:
+        return False
+
+
+def trigger_snapshot_hook(state: ControlState,
+                          extra: Optional[Dict[str, Any]] = None) -> bool:
+    """Run the configured resume snapshot callback hook (best effort)."""
+    hook = str(state.snapshot_hook or "").strip()
+    if not hook:
+        return False
+    payload = {
+        "event_type": "BROWSER_RESUME_SNAPSHOT",
+        "task_id": state.task_id,
+        "run_id": str(state.session.get("run_id") or ""),
+        "profile_name": state.profile_name,
+        "note": _clean_note((extra or {}).get("note")),
+    }
+    if hook.startswith(("http://", "https://")):
+        try:
+            data = json.dumps(payload).encode("utf-8")
+            req = urllib.request.Request(
+                hook, data=data, method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=3.0) as resp:
+                resp.read(256)
+            return True
+        except Exception:
+            return False
+    try:
+        proc = subprocess.run(hook, shell=True, timeout=10.0,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
+async def _capture_pause_shot(state: ControlState) -> str:
+    try:
+        res = await cdp_command(state.cdp_url, "Page.captureScreenshot",
+                                {"format": "png"}, timeout=5.0)
+        b64 = str(res.get("data") or "")
+        if not b64:
+            return ""
+        blob = base64.b64decode(b64)
+        shots = state.audit_dir / "shots"
+        shots.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(shots, 0o700)
+        except OSError:
+            pass
+        name = "pause_%d.png" % int(time.time() * 1000)
+        target = shots / name
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(blob)
+        return "shots/" + name
+    except Exception:
+        return ""
+
+
+async def _browser_current_url(state: ControlState) -> str:
+    if aiohttp is None:
+        return ""
+    base = str(state.cdp_url or DEFAULT_CDP_URL).rstrip("/")
+    try:
+        async with aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=1.0)) as sess:
+            async with sess.get(base + "/json/list") as resp:
+                targets = await resp.json(content_type=None)
+    except Exception:
+        return ""
+    if not isinstance(targets, list):
+        return ""
+    for target in targets:
+        if not isinstance(target, dict) or target.get("type") != "page":
+            continue
+        raw = str(target.get("url") or "")
+        info = parse_url(raw)
+        if not info.get("error") and info.get("host"):
+            return sanitize_url(raw)
+    return ""
+
+
+def _valid_url(raw: Any) -> str:
+    info = parse_url(raw)
+    if info.get("error") or not info.get("host"):
+        return ""
+    return sanitize_url(info.get("raw"))
+
+
+async def _resolve_current_url(state: ControlState, data: Dict[str, Any]) -> str:
+    for candidate in (data.get("current_url"), state.session.get("current_url")):
+        valid = _valid_url(candidate)
+        if valid:
+            return valid
+    browser_url = await _browser_current_url(state)
+    if browser_url:
+        return browser_url
+    return ""
+
+
+async def _handle_pause(state: ControlState, data: Dict[str, Any]):
+    reason = _clean_note(data.get("reason") or data.get("pause_reason") or "human takeover", 200)
+    if not reason:
+        reason = "paused"
+    paused_by = normalize_paused_by(data.get("paused_by") or "human")
+    domain = normalize_domain(data.get("domain") or "")
+    if domain:
+        state.session["current_domain"] = domain
+    if data.get("current_url"):
+        valid = _valid_url(data.get("current_url"))
+        if valid:
+            state.session["current_url"] = valid
+    state.session["paused"] = True
+    state.session["pause_reason"] = reason
+    state.session["paused_by"] = paused_by
+    state.session["paused_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    state.save_session()
+    state._set_takeover_flags(True)
+    shot = ""
+    if data.get("screenshot", True) is not False:
+        shot = await _capture_pause_shot(state)
+    state._seq += 1
+    event = "HUMAN_PAUSE" if paused_by == "human" else "POLICY_PAUSE"
+    st = state.state_name()
+    entry: Dict[str, Any] = {
+        "seq": state._seq,
+        "action": "cp_pause",
+        "event": event,
+        "code": event,
+        "decision": "PAUSE",
+        "ok": True,
+        "reason": reason,
+        "paused_by": paused_by,
+        "state": st,
+        "current_domain": state.current_domain(),
+    }
+    if shot:
+        entry["shot"] = shot
+    state.append_audit(entry)
+    await _notify_brain(state, "SESSION_PAUSED",
+                        {"pause_reason": reason, "paused_by": paused_by})
+    return 200, {
+        "status": "ok",
+        "action": "pause",
+        "state": st,
+        "cp_state": st,
+        "paused": True,
+        "pause_reason": reason,
+        "paused_by": paused_by,
+        "current_domain": state.current_domain(),
+        "shot": shot,
+    }
+
+
+async def _handle_resume(state: ControlState, data: Dict[str, Any]):
+    previous_state = state.state_name()
+    allow_domain = _as_bool(data.get("allow_current_domain"))
+    note = _clean_note(data.get("note"), 200)
+    trusted_domain = ""
+    resolved_url = ""
+    if allow_domain:
+        resolved_url = await _resolve_current_url(state, data)
+        host = ""
+        if resolved_url:
+            info = parse_url(resolved_url)
+            if not info.get("error") and info.get("host"):
+                host = str(info["host"])
+        if not host:
+            hint = normalize_domain(
+                data.get("domain") or state.session.get("current_domain") or "")
+            if hint and hint != "*" and not hint.startswith("*."):
+                host = hint
+        if host:
+            try:
+                state.policy.record_visit(host)
+                trusted_domain = host
+                state.session["current_domain"] = host
+            except Exception:
+                trusted_domain = ""
+        if resolved_url:
+            state.session["current_url"] = resolved_url
+    state.session["paused"] = False
+    state.save_session()
+    state._set_takeover_flags(False)
+    state._seq += 1
+    entry = {
+        "seq": state._seq,
+        "action": "cp_resume",
+        "event": "HUMAN_RESUME",
+        "code": "HUMAN_RESUME",
+        "decision": "RESUME",
+        "ok": True,
+        "state": STATE_RUNNING,
+        "resumed_from": previous_state,
+        "allow_current_domain": allow_domain,
+        "trusted_domain": trusted_domain,
+        "note": note,
+    }
+    state.append_audit(entry)
+    snapshot_triggered = (
+        trigger_snapshot_hook(state, {"note": note}) if state.snapshot_hook else False)
+    stage = _clean_note(data.get("stage") or "agent", 40) or "agent"
+    await _notify_brain(state, "SESSION_RESUMED", {"stage": stage})
+    return 200, {
+        "status": "ok",
+        "action": "resume",
+        "state": STATE_RUNNING,
+        "cp_state": STATE_RUNNING,
+        "paused": False,
+        "allow_current_domain": allow_domain,
+        "trusted_domain": trusted_domain,
+        "current_domain": state.current_domain(),
+        "allowed_domains": state.policy.allowed_domains,
+        "visited_domains": state.policy.visited_domains,
+        "snapshot_hook": snapshot_triggered,
+        "resumed_from": previous_state,
+    }
+
+
 async def _perform_action(state: ControlState, data: Dict[str, Any]):
     action = str(data.get("action") or "").strip().lower()
+    # Step 2 enforced pause gate: while paused (PAUSED_HARD or HUMAN_TAKEOVER)
+    # EVERY agent action is refused here, before validation or policy eval.
+    state.sync_takeover_flags()
+    if state.session.get("paused"):
+        label = action or "unknown"
+        state._seq += 1
+        reason = str(state.session.get("pause_reason") or "paused")
+        paused_by = str(state.session.get("paused_by") or "policy")
+        st = state.state_name()
+        state.append_audit({
+            "seq": state._seq,
+            "action": label,
+            "event": "CP_PAUSED",
+            "code": "CP_PAUSED",
+            "decision": "PAUSED",
+            "ok": False,
+            "error": "CP_PAUSED",
+            "reason": reason,
+            "paused_by": paused_by,
+            "state": st,
+        })
+        return 423, {
+            "status": "paused",
+            "action": label,
+            "decision": "PAUSED",
+            "code": "CP_PAUSED",
+            "paused": True,
+            "pause_reason": reason,
+            "paused_by": paused_by,
+            "state": st,
+            "cp_state": st,
+        }
     if action not in ACTIONS:
         return 400, {"status": "error", "error": "invalid action",
                      "allowed": list(ACTIONS), "action": action[:40]}
@@ -600,12 +1062,34 @@ async def _perform_action(state: ControlState, data: Dict[str, Any]):
         host = str(decision.get("host") or "")
         safe_url = sanitize_url(url)
         if dec != "ALLOW":
+            newly_paused = False
             if dec == "HARD_PAUSE":
+                newly_paused = not bool(state.session.get("paused"))
                 state.session["paused"] = True
+                state.session["pause_reason"] = str(
+                    code or decision.get("code") or "HARD_PAUSE")[:200]
+                state.session["paused_by"] = "policy"
+                if host:
+                    state.session["current_domain"] = host
+                if safe_url and safe_url not in ("http:", "https:"):
+                    state.session["current_url"] = safe_url
                 state.save_session()
-            log({"url": safe_url, "host": host, "decision": dec, "code": code,
-                 "reason": str(decision.get("reason") or "")[:200],
-                 "ok": False, "error": code})
+            log_fields = {"url": safe_url, "host": host, "decision": dec,
+                          "code": code, "reason": str(decision.get("reason") or "")[:200],
+                          "ok": False, "error": code}
+            if dec == "HARD_PAUSE":
+                log_fields.update({
+                    "event": "POLICY_PAUSE",
+                    "paused_by": "policy",
+                    "state": state.state_name(),
+                    "pause_reason": str(state.session.get("pause_reason") or ""),
+                })
+            log(log_fields)
+            if newly_paused:
+                await _notify_brain(state, "SESSION_PAUSED", {
+                    "pause_reason": str(state.session.get("pause_reason") or ""),
+                    "paused_by": "policy",
+                })
             status = 409 if dec == "HARD_PAUSE" else 403
             return status, {
                 "status": "hard_pause" if dec == "HARD_PAUSE" else "blocked",
@@ -617,7 +1101,15 @@ async def _perform_action(state: ControlState, data: Dict[str, Any]):
                 "reason": str(decision.get("reason") or ""),
                 "profile_name": state.profile_name,
                 "paused": bool(state.session.get("paused", False)),
+                "pause_reason": str(state.session.get("pause_reason") or ""),
+                "paused_by": str(state.session.get("paused_by") or ""),
+                "state": state.state_name(),
             }
+        if host or safe_url:
+            state.session["current_url"] = safe_url
+            if host:
+                state.session["current_domain"] = host
+            state.save_session()
         try:
             if action == "download":
                 downloads = state.audit_dir / "downloads"
@@ -813,14 +1305,17 @@ def _handle_allow_domain(state: ControlState, data: Dict[str, Any]):
     # Human approval resolves the hard pause for this profile.
     state.session["paused"] = False
     state.save_session()
+    state._set_takeover_flags(False)
     state.append_audit({
         "seq": state._seq + 1,
         "action": "allow_domain",
+        "event": "HUMAN_ALLOW_DOMAIN",
         "decision": "ALLOW",
         "code": "ALLOWLIST_UPDATED",
         "ok": True,
         "added": added,
         "domains": list(state.policy.allowed_domains),
+        "state": state.state_name(),
     })
     state._seq += 1
     return 200, {
@@ -830,6 +1325,7 @@ def _handle_allow_domain(state: ControlState, data: Dict[str, Any]):
         "allowed_domains": state.policy.allowed_domains,
         "added": added,
         "paused": False,
+        "state": state.state_name(),
     }
 
 
@@ -901,11 +1397,39 @@ def make_app(state: ControlState):
         status, payload = await _perform_action(state, data)
         return no_store(web.json_response(payload, status=status))
 
+    async def post_pause(request):
+        if not await auth_ok(request):
+            return unauthorized()
+        try:
+            data = await request.json()
+        except Exception:
+            data = {}
+        if not isinstance(data, dict):
+            return no_store(web.json_response(
+                {"status": "error", "error": "invalid json"}, status=400))
+        status, payload = await _handle_pause(state, data)
+        return no_store(web.json_response(payload, status=status))
+
+    async def post_resume(request):
+        if not await auth_ok(request):
+            return unauthorized()
+        try:
+            data = await request.json()
+        except Exception:
+            data = {}
+        if not isinstance(data, dict):
+            return no_store(web.json_response(
+                {"status": "error", "error": "invalid json"}, status=400))
+        status, payload = await _handle_resume(state, data)
+        return no_store(web.json_response(payload, status=status))
+
     app = web.Application()
     app.router.add_get("/cp/state", get_state)
     app.router.add_get("/cp/audit", get_audit)
     app.router.add_post("/cp/allow_domain", post_allow_domain)
     app.router.add_post("/cp/action", post_action)
+    app.router.add_post("/cp/pause", post_pause)
+    app.router.add_post("/cp/resume", post_resume)
     return app
 
 
