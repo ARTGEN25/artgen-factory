@@ -14,7 +14,7 @@ Read this file first, then open only the matching file.
 - `../apps/sys_digest/digest.py` — JSON system status → clean Markdown/text digest; CLI via stdin or file. Tests: `test_digest.py` (2 pytest tests).
 - `../apps/hello_artgent/main.py` — `get_greeting()` (default "Hello Artgent") + `--name` argparse CLI. Tests: `test_main.py` (9 pytest tests).
 - `../apps/stream-ui/` — standalone Chrome CDP stream UI: `server.py` (aiohttp, binary JPEG over WebSocket), `stream.js` (single `STREAM_URL` plug-in point), `index.html`; protocol and local-run steps in `README.md`.
-- `../_shared/callback.sh` — brain POST + Drive upload/download; `list_assets` and `download_chunked` page any-size assets in ≤2MB slices (size-verified).
+- `../_shared/callback.sh` — brain POST + Drive upload/download; `list_assets` and `download_chunked` page any-size assets in ≤2MB slices (size-verified); `upload_chunked` sends resumable 1.5MiB `Content-Range` slices (profiles >2.5MB, masked) and registers the artifact.
 - `../_shared/disk_clean.sh` — frees runner disk only when less than 40GB is available; otherwise prints the skip line and exits.
 - `../_shared/video_audio.py` — narration → `voice.mp3` + `words.json`; optional `--bgm` mixes a ducked music bed, voice-only fallback.
 - `../_shared/video_template/src/MainVideo.tsx` — Remotion composition; scenes accept `media: {type, src}` for real footage/stills behind the text.
@@ -47,7 +47,11 @@ Read this file first, then open only the matching file.
 - `../_shared/procedural_fallback.py` — animated starfield/light-sweep clip for the both-GPU-routes-failed case.
 - `../_shared/retry_agent.sh` — one agent call with 3 attempts (5s→12s), model fallback on 429/502/503/timeout, diag side file (`DIAG_CODE`, `DIAG_ATTEMPTS`, `DIAG_MODEL`).
 - `../artgen.run.json` contract — `{install,build,start,port}` (+ optional `serve:"static"|"dev"`); synthesised by `senior_agent.sh` when absent; documented in `frontend-3d-design`.
-- `../.opencode/skills/browser-agent/SKILL.md` — live Chrome over Playwright MCP (CDP 127.0.0.1:9222) + human takeover via `/tmp/takeover.flag`.
-- `../.opencode/skills/browser-agent/context/` — planning reference (Control-Plane not yet built): environment facts, site-guidance template, action execution ladder, interrupt tier policy, credit ledger schema.
+- `../.opencode/skills/browser-agent/SKILL.md` — live Chrome over Playwright MCP (CDP 127.0.0.1:9222) + Step 1 loopback Browser Control-Plane (`127.0.0.1:6081`, `x-artgen-cp-token`, domain policy, local audit) + human takeover via `/tmp/takeover.flag`.
+- `../.opencode/skills/browser-agent/context/` — Step 1 environment facts live; later phases planning reference: site-guidance template, action execution ladder, interrupt tier policy, credit ledger schema.
 - `../.opencode/skills/browser-agent/system_prompts/` — planning reference: control agent, vision fallback (Tier-3), co-pilot proposal.
+- `../_shared/domain_policy.py` — Step 1 per-profile domain policy (`visited_domains.json` 0600): allowlist/visited/`about:blank` allow, blocked schemes (`file://`, `chrome://`, `javascript:`, `data:`), unknown host → `HARD_PAUSE` `UNVISITED_DOMAIN`.
+- `../_shared/control_plane.py` — Step 1 Browser Control-Plane server (`127.0.0.1:6081`): `GET /cp/state`, `GET /cp/audit`, `POST /cp/allow_domain`, `POST /cp/action` (`navigate|read_dom|click|type|submit|screenshot|download`), bearer `x-artgen-cp-token`, local JSONL audit + screenshots, `pack_audit` tarball/summary CLI.
+- `../.github/workflows/browser-live.yml` — Step 1 `BROWSER_LIVE`: inputs `task_id, prompt, profile_name, session_mode, allowed_domains`; chunked profile restore/save, control-plane boot/probe, audit tarball upload to `artifacts`, `BROWSER_AUDIT` + `SESSION_CLOSED` + `TASK_RESULT`; `test_browser_step1.py` 4/0.
+- `../_shared/test_browser_step1.py` — deterministic Step 1 tests: domain policy, control-plane auth/hard-pause/allow/audit/pack, 3.4MB `upload_chunked` mock with masking, static contracts.
 - `../.opencode/skills/video-studio/context/02_VIDEO_ASSET_SOURCING_CONTEXT.md` + `../.opencode/skills/video-studio/system_prompts/02_VIDEO_ASSET_SOURCING_SYSTEM_PROMPT.md` — planning reference: cache → credit ledger → free web AI → stock → procedural sourcing order.
