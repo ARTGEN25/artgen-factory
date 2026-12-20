@@ -877,14 +877,23 @@ def make_app(streamer):
                     except ValueError:
                         continue
                     if isinstance(data, dict):
-                        await streamer.command(data)
+                        try:
+                            await streamer.command(data)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            log("command failed: %s" % str(exc)[:120])
                 elif msg.type in (WSMsgType.CLOSED, WSMsgType.ERROR):
                     break
         finally:
             task.cancel()
-            with contextlib.suppress(Exception):
+            # asyncio.CancelledError inherits BaseException (not Exception) on
+            # Python 3.8+, so suppress it explicitly or cleanup is skipped and
+            # every disconnected browser leaks in streamer.clients forever.
+            with contextlib.suppress(Exception, asyncio.CancelledError):
                 await task
             streamer.clients.discard(client)
+            client.pending = None
             log("client gone total=%d" % len(streamer.clients))
         return ws
 

@@ -178,10 +178,36 @@ PY
     ws_url="wss://${host}/ws?t=${token}"
     echo "::add-mask::${ui_url}"
     echo "::add-mask::${ws_url}"
+    local session_mode="${SESSION_MODE:-autonomous}" allowed_domains="${ALLOWED_DOMAINS:-}"
     json="$(UI_URL="$ui_url" WS_URL="$ws_url" STREAM_TOKEN="$token" RUN_ID="$RUN_ID" \
             TASK_ID="${TASK_ID:-}" PROFILE_NAME="${PROFILE_NAME:-default}" \
+            SESSION_MODE="$session_mode" ALLOWED_DOMAINS="$allowed_domains" \
             python3 - <<'PY'
 import json, os
+
+mode = str(os.environ.get("SESSION_MODE") or "autonomous").strip().lower()
+if mode == "copilot":
+    mode = "co-pilot"
+if mode not in ("autonomous", "co-pilot", "manual"):
+    mode = "autonomous"
+allowed = [d.strip().lower()[:253] for d in
+           str(os.environ.get("ALLOWED_DOMAINS") or "").split(",") if d.strip()]
+paused = False
+try:
+    with open("/tmp/cp_session.json", encoding="utf-8") as fh:
+        sess = json.load(fh)
+    if isinstance(sess, dict):
+        raw_mode = str(sess.get("session_mode") or "").strip().lower()
+        if raw_mode == "copilot":
+            raw_mode = "co-pilot"
+        if raw_mode in ("autonomous", "co-pilot", "manual"):
+            mode = raw_mode
+        if isinstance(sess.get("allowed_domains"), list):
+            allowed = [str(d).strip().lower()[:253] for d in sess["allowed_domains"]
+                       if str(d).strip()][:50]
+        paused = bool(sess.get("paused"))
+except Exception:
+    pass
 body = {
     "event_type": "SESSION_READY",
     "mode": "BROWSER_LIVE",
@@ -192,6 +218,9 @@ body = {
     "ttl_sec": 20400,
     "ui": "chrome-cdp",
     "profile_name": os.environ.get("PROFILE_NAME", "default"),
+    "session_mode": mode,
+    "allowed_domains": allowed,
+    "paused": paused,
     "supervisor_refresh": True,
 }
 task_id = (os.environ.get("TASK_ID") or "").strip()

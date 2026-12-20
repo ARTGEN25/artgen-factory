@@ -200,8 +200,14 @@ say "STREAM_LOCAL_OK"
 say "BOOT_STAGE: control_plane"
 SESSION_MODE="$(printf '%s' "${SESSION_MODE:-autonomous}" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9-')"
 case "$SESSION_MODE" in
-  autonomous|co-pilot|manual) ;;
+  autonomous|manual) ;;
+  copilot|co-pilot) SESSION_MODE="co-pilot" ;;
   *) SESSION_MODE="autonomous" ;;
+esac
+# Manual intent (from the workflow Bootstrap prompt/fixture parser) always
+# wins so the control plane and SESSION_READY stay on the same mode.
+case "$(printf '%s' "${MANUAL_INTENT:-false}" | tr '[:upper:]' '[:lower:]')" in
+  true|1|yes|on) SESSION_MODE="manual" ;;
 esac
 ALLOWED_DOMAINS="$(printf '%s' "${ALLOWED_DOMAINS:-}" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9.,*-' | cut -c1-500)"
 AUDIT_TASK="$(printf '%s' "${BROWSER_AUDIT_TASK:-${TASK_ID:-}}" | tr -cd 'A-Za-z0-9_-' | cut -c1-60)"

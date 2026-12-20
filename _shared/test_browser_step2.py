@@ -19,6 +19,7 @@ Covers:
   * static wiring for workflow/watchdog TTL and skill pause-poll instructions
 """
 
+import asyncio
 import glob
 import hashlib
 import http.server
@@ -37,6 +38,8 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+import aiohttp
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -471,6 +474,161 @@ def test_chrome_ui_cp_proxy_and_snapshot_trigger():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_chrome_ui_stream_routes_ws_cleanup_and_js_syntax():
+    """Real loopback HTTP + WebSocket contract for the bundled stream UI.
+
+    Proves GET /?t=, /stream.js, /cp_status?t=, /cp_proposal?t= (auth enforced),
+    WS /ws?t= connect/disconnect/reconnect, client-count cleanup (no
+    CancelledError leak) and valid JS syntax for stream.js + inline scripts.
+    """
+    tmp = Path(tempfile.mkdtemp(prefix="step2_stream_"))
+    cp = None
+    ui_proc = None
+    try:
+        cp = _start_cp(tmp)
+        stream_token = "streamtoken12345"
+        stream_file = tmp / "stream.token"
+        stream_file.write_text(stream_token, encoding="utf-8")
+        os.chmod(stream_file, 0o600)
+        ui_port = _free_port()
+        env = _clean_env()
+        env.update({
+            "LISTEN_HOST": "127.0.0.1",
+            "LISTEN_PORT": str(ui_port),
+            "CDP_PORT": str(_free_port()),
+            "STREAM_TOKEN_FILE": str(stream_file),
+            "AI_STATE_FILE": str(tmp / "ai_state.txt"),
+            "CP_SESSION_FILE": str(cp["session_file"]),
+            "CP_TOKEN_FILE": str(cp["token_file"]),
+            "CP_URL": cp["base"],
+            "BROWSER_AUDIT_BASE": str(cp["audit_base"]),
+        })
+        ui_log = tmp / "chrome_ui.log"
+        log_fh = open(ui_log, "w", encoding="utf-8")
+        ui_proc = subprocess.Popen(
+            [PY, str(HERE / "chrome_ui.py")],
+            stdout=log_fh, stderr=subprocess.STDOUT, env=env,
+        )
+        ui_base = "http://127.0.0.1:%d" % ui_port
+        ok = False
+        for _ in range(60):
+            try:
+                status, _ = _req(ui_base + "/health")
+                if status == 200:
+                    ok = True
+                    break
+            except Exception:
+                pass
+            time.sleep(0.2)
+        assert ok, "chrome_ui health did not come up"
+
+        # Auth + real HTTP routes.
+        status, _ = _req(ui_base + "/")
+        assert status == 403, status
+        status, page = _req(ui_base + "/?t=" + stream_token)
+        assert status == 200 and "raw" in page, (status, page)
+        html = page["raw"]
+        assert "cp_mode" in html and "cp_card" in html, html[:200]
+        assert '<script src="/stream.js"></script>' in html, html[-200:]
+        status, _ = _req(ui_base + "/stream.js")
+        # public secret-free JS
+        assert status == 200
+        status, js_body = _req(ui_base + "/stream.js")
+        assert status == 200 and "new WebSocket" in js_body.get("raw", ""), status
+        status, _ = _req(ui_base + "/cp_status")
+        assert status == 403, status
+        status, st = _req(ui_base + "/cp_status?t=" + stream_token)
+        assert status == 200 and st["session_mode"] == "co-pilot", (status, st)
+        assert "example.com" in st.get("allowed_domains", []), st
+        status, _ = _req(ui_base + "/cp_proposal")
+        assert status == 403, status
+        status, prop = _req(ui_base + "/cp_proposal?t=" + stream_token)
+        assert status == 200 and prop["proposal_pending"] is False, (status, prop)
+        assert prop["session_mode"] == "co-pilot", prop
+
+        async def ws_checks():
+            async with aiohttp.ClientSession() as sess:
+                try:
+                    await sess.ws_connect(ui_base + "/ws?t=wrongtoken")
+                    raise AssertionError("unauthorized ws must fail")
+                except aiohttp.WSServerHandshakeError as err:
+                    assert err.status == 403, err.status
+
+                async def health_clients():
+                    async with sess.get(ui_base + "/health") as r:
+                        data = await r.json()
+                    return int(data.get("clients") or 0)
+
+                async def wait_clients(expected):
+                    for _ in range(50):
+                        if await health_clients() == expected:
+                            return
+                        await asyncio.sleep(0.1)
+                    raise AssertionError("clients never reached %d (got %d)" % (
+                        expected, await health_clients()))
+
+                ws1 = await sess.ws_connect(ui_base + "/ws?t=" + stream_token)
+                first = await ws1.receive(timeout=5)
+                assert first.type == aiohttp.WSMsgType.TEXT, first.type
+                state_msg = json.loads(first.data)
+                assert state_msg["type"] == "state", state_msg
+                await wait_clients(1)
+
+                ws2 = await sess.ws_connect(ui_base + "/ws?t=" + stream_token)
+                await ws2.receive(timeout=5)
+                await wait_clients(2)
+
+                # Malformed / unknown commands must not kill the WS handler.
+                await ws1.send_str("not json")
+                await ws1.send_str('{"cmd":"unknown_cmd"}')
+                follow = await ws1.receive(timeout=4)
+                assert follow.type in (aiohttp.WSMsgType.TEXT,
+                                       aiohttp.WSMsgType.BINARY), follow.type
+
+                await ws1.close()
+                await wait_clients(1)
+                await ws2.close()
+                await wait_clients(0)
+
+                ws3 = await sess.ws_connect(ui_base + "/ws?t=" + stream_token)
+                await ws3.receive(timeout=5)
+                await wait_clients(1)
+                await ws3.close()
+                await wait_clients(0)
+
+        asyncio.run(ws_checks())
+
+        time.sleep(0.2)
+        logs = ui_log.read_text(encoding="utf-8", errors="replace")
+        assert "client connected total=1" in logs, logs
+        assert "client gone total=1" in logs, logs
+        assert "client gone total=0" in logs, logs
+        assert "Traceback" not in logs, logs
+
+        # JS syntax: stream.js + any extracted inline <script> bodies.
+        node = shutil.which("node")
+        assert node, "node is required for JS syntax checks"
+        js_path = HERE / "chrome_ui_web" / "stream.js"
+        res = subprocess.run([node, "--check", str(js_path)],
+                             capture_output=True, text=True, timeout=30)
+        assert res.returncode == 0, res.stderr
+        inline = re.findall(
+            r"<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>",
+            html, re.IGNORECASE | re.DOTALL)
+        for idx, body in enumerate(inline):
+            if not body.strip():
+                continue
+            inline_path = tmp / ("inline_%d.js" % idx)
+            inline_path.write_text(body, encoding="utf-8")
+            res = subprocess.run([node, "--check", str(inline_path)],
+                                 capture_output=True, text=True, timeout=30)
+            assert res.returncode == 0, res.stderr
+    finally:
+        _stop_proc(ui_proc)
+        _stop_proc(cp["proc"] if cp else None)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_browser_save_snapshot():
     tmp = Path(tempfile.mkdtemp(prefix="step2_save_"))
     mock = _MockHTTP().start()
@@ -595,11 +753,23 @@ def test_static_contracts():
     assert "paused === false" in skill and "run_id" in skill
     assert "/cp/pause" in skill and "/cp/resume" in skill
 
+    # Manual intent gating + stream/WS cleanup/reconnect contracts.
+    assert "id: bootstrap" in wf and "MANUAL_INTENT" in wf
+    assert "steps.bootstrap.outputs.manual_intent" in wf
+    assert "inputs.prompt != 'manual'" not in wf and "inputs.prompt == 'manual'" not in wf
+    assert "async def ws_handler" in ui and "asyncio.CancelledError" in ui
+    assert "streamer.clients.discard(client)" in ui
+    assert "retryTimer" in js and "connectGen" in js
+    sup = (HERE / "supervisor.sh").read_text(encoding="utf-8")
+    for token in ("session_mode", "allowed_domains", "/tmp/cp_session.json"):
+        assert token in sup, token
+
 
 def main():
     tests = [
         ("pause state machine + resume trust", test_pause_state_machine_and_resume_trust),
         ("chrome_ui cp proxy + snapshot trigger", test_chrome_ui_cp_proxy_and_snapshot_trigger),
+        ("chrome_ui stream routes + WS cleanup + JS syntax", test_chrome_ui_stream_routes_ws_cleanup_and_js_syntax),
         ("browser_save --snapshot", test_browser_save_snapshot),
         ("static contracts", test_static_contracts),
     ]

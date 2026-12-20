@@ -68,6 +68,7 @@ jobs:
         run: bash _shared/disk_clean.sh
 
       - name: Bootstrap
+        id: bootstrap
         run: |
           set -euo pipefail
 
@@ -77,10 +78,46 @@ jobs:
 
           SESSION_MODE="$(printf '%s' "${SESSION_MODE_INPUT:-autonomous}" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9-')"
           case "$SESSION_MODE" in
-            autonomous|co-pilot|manual) ;;
+            autonomous|manual) ;;
+            copilot|co-pilot) SESSION_MODE="co-pilot" ;;
             *) SESSION_MODE="autonomous" ;;
           esac
+
+          # Manual intent is authoritative for both the workflow gates and the
+          # browser control plane: a manual dispatch OR a prompt that declares
+          # manual mode (e.g. "manual ...", "MODE: manual", "mode=manual")
+          # must never launch the agent or tear the desktop down early.
+          MANUAL_INTENT="$(SESSION_MODE="$SESSION_MODE" PROMPT="${PROMPT:-}" python3 - <<'PY'
+          import os, re
+
+          mode = os.environ.get("SESSION_MODE", "").strip().lower()
+          prompt = os.environ.get("PROMPT", "") or ""
+          lines = prompt.splitlines()
+          first = lines[0].strip().lower() if lines else ""
+          manual = mode == "manual"
+          if not manual and first:
+              if first == "manual" or re.match(r"^manual\b", first):
+                  manual = True
+          if not manual and prompt:
+              if re.search(r"(?im)\b(?:session[_ -]?mode|mode)\b\s*(?::|=|is)?\s*manual\b", prompt):
+                  manual = True
+              elif re.search(r"(?im)\bmanual\s+mode\b", prompt):
+                  manual = True
+              elif any(line.strip().lower() == "manual" for line in lines):
+                  manual = True
+          print("true" if manual else "false")
+          PY
+          )"
+          if [ "$MANUAL_INTENT" = "true" ]; then
+            SESSION_MODE="manual"
+          fi
+
           echo "SESSION_MODE=$SESSION_MODE" >> "$GITHUB_ENV"
+          echo "MANUAL_INTENT=$MANUAL_INTENT" >> "$GITHUB_ENV"
+          {
+            echo "session_mode=$SESSION_MODE"
+            echo "manual_intent=$MANUAL_INTENT"
+          } >> "$GITHUB_OUTPUT"
 
           ALLOWED_DOMAINS="$(printf '%s' "${ALLOWED_DOMAINS_INPUT:-}" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9.,*-' | cut -c1-500)"
           echo "ALLOWED_DOMAINS=$ALLOWED_DOMAINS" >> "$GITHUB_ENV"
@@ -220,7 +257,7 @@ jobs:
           echo "SUPERVISOR_STARTED mode=browser"
 
       - name: Run browser agent
-        if: inputs.prompt != 'manual'
+        if: steps.bootstrap.outputs.manual_intent != 'true'
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           MODEL: 'opencode/deepseek-v4.1-flash-free'
@@ -329,7 +366,7 @@ jobs:
           [ "$RC" -eq 0 ]
 
       - name: Browser evidence
-        if: always() && inputs.prompt != 'manual'
+        if: always() && steps.bootstrap.outputs.manual_intent != 'true'
         run: |
           set -uo pipefail
           python3 - <<'PY' || echo "BROWSER_PAGE: unavailable"
@@ -376,7 +413,7 @@ jobs:
           tail -10 /tmp/chrome_ui.log 2>/dev/null || true
 
       - name: Keepalive
-        if: inputs.prompt == 'manual'
+        if: steps.bootstrap.outputs.manual_intent == 'true'
         run: |
           set -uo pipefail
           while [ ! -f /tmp/artgen_stop_requested ]; do
@@ -536,16 +573,19 @@ jobs:
           fi
 
           STATUS="OK"
-          if [ "${PROMPT:-manual}" != "manual" ] && [ "${JOB_STATUS:-}" != "success" ]; then
+          if [ "${MANUAL_INTENT:-false}" != "true" ] && [ "${JOB_STATUS:-}" != "success" ]; then
             STATUS="FAILED"
           fi
 
           RESULT_JSON="$(STATUS="$STATUS" python3 - <<'PY'
           import json, os
           prompt = os.environ.get("PROMPT") or "manual"
+          manual = str(os.environ.get("MANUAL_INTENT") or "").strip().lower() == "true"
+          if not prompt:
+              prompt = "manual"
           summary = "BROWSER_LIVE session closed (profile=%s, task=%s, job=%s)" % (
               os.environ.get("PROFILE_NAME") or "default",
-              "manual" if prompt == "manual" else "agent",
+              "manual" if manual else "agent",
               os.environ.get("JOB_STATUS") or "unknown",
           )
           print(json.dumps({

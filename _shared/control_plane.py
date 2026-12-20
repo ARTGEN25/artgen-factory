@@ -289,7 +289,16 @@ class ControlState:
             os.environ.get("BROWSER_PROFILE_DIR") or "/tmp/chrome-profile")
         self.token = load_token(str(self.token_file))
         loaded = read_json_file(self.session_file, {})
-        self.session = default_session(loaded if isinstance(loaded, dict) else {})
+        loaded = dict(loaded) if isinstance(loaded, dict) else {}
+        # Manual intent must win even if the session file was written before
+        # the dispatch prompt was classified (or is stale from a republish).
+        if _as_bool(os.environ.get("MANUAL_INTENT")):
+            loaded["session_mode"] = "manual"
+        elif not str(loaded.get("session_mode") or "").strip():
+            env_mode = str(os.environ.get("SESSION_MODE") or "").strip()
+            if env_mode:
+                loaded["session_mode"] = env_mode
+        self.session = default_session(loaded)
         self.task_id = self.session["task_id"]
         self.profile_name = self.session["profile_name"]
         self.takeover_flag = Path(

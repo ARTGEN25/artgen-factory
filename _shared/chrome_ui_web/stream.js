@@ -61,6 +61,8 @@ const STREAM_URL = "";
 
   let ws = null;
   let retry = 0;
+  let retryTimer = null;
+  let connectGen = 0;
   let firstFrame = false;
   let objectURL = null;
   let mobileOn = false;
@@ -74,22 +76,33 @@ const STREAM_URL = "";
   }
 
   function connect() {
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    const gen = ++connectGen;
     setOnline(false);
+    let sock;
     try {
-      ws = new WebSocket(wsURL());
+      sock = new WebSocket(wsURL());
     } catch (err) {
       scheduleRetry();
       return;
     }
-    ws.binaryType = "blob";
+    ws = sock;
+    sock.binaryType = "blob";
 
-    ws.onopen = () => {
+    const current = () => gen === connectGen && ws === sock;
+
+    sock.onopen = () => {
+      if (!current()) return;
       retry = 0;
       setOnline(true);
       el.url.textContent = "stream connected";
     };
 
-    ws.onmessage = (ev) => {
+    sock.onmessage = (ev) => {
+      if (!current()) return;
       if (typeof ev.data === "string") {
         handleState(ev.data);
       } else {
@@ -97,18 +110,25 @@ const STREAM_URL = "";
       }
     };
 
-    ws.onclose = () => {
+    sock.onclose = () => {
+      if (!current()) return;
+      ws = null;
       setOnline(false);
       scheduleRetry();
     };
-    ws.onerror = () => {
-      try { ws.close(); } catch (_) {}
+    sock.onerror = () => {
+      if (!current()) return;
+      try { sock.close(); } catch (_) {}
     };
   }
 
   function scheduleRetry() {
+    if (retryTimer !== null) return;
     retry = Math.min(retry + 1, 6);
-    setTimeout(connect, 400 * retry);
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      connect();
+    }, 400 * retry);
   }
 
   function send(obj) {
