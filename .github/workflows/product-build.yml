@@ -157,25 +157,53 @@ jobs:
           WATCH_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
           echo "::add-mask::$WATCH_TOKEN"
           ( umask 077; printf '%s' "$WATCH_TOKEN" > /tmp/watch_token )
-          nohup python3 _shared/live_watch.py --log "$LOG" --port 8765 >/tmp/live_watch.log 2>&1 &
-          echo $! > /tmp/live_watch.pid
+          # live_watch.py reads WATCH_TOKEN from its environment (never argv).
+          export WATCH_TOKEN
+          nohup python3 _shared/live_watch.py --log "$LOG" --port 8765 \
+            </dev/null >/tmp/live_watch.log 2>&1 &
+          WATCH_PID=$!
+          echo "$WATCH_PID" > /tmp/live_watch.pid
+          READY=0
+          for i in $(seq 1 30); do
+            kill -0 "$WATCH_PID" 2>/dev/null || break
+            if grep -q '^LIVE_WATCH_READY' /tmp/live_watch.log 2>/dev/null; then
+              READY=1
+              break
+            fi
+            sleep 0.1
+          done
+          if [ "$READY" != "1" ]; then
+            echo "LIVE_WATCH_ERROR: watcher did not bind" >&2
+            sed -n '1,5p' /tmp/live_watch.log >&2 || true
+            exit 1
+          fi
           # Tunnel + the ONE attach TASK_PROGRESS run fully in the background:
           # a slow/rate-limited tunnel adds zero startup delay to the build.
           cat > /tmp/watch_attach.sh <<'SH'
           #!/usr/bin/env bash
           set -uo pipefail
-          bash _shared/tunnel_mgr.sh start watch16 8765 >/tmp/watch_tunnel.log 2>&1 || exit 0
+          if ! bash _shared/tunnel_mgr.sh start watch16 8765 >/tmp/watch_tunnel.log 2>&1; then
+            echo "LIVE_WATCH_ATTACH_TUNNEL_FAILED"
+            exit 0
+          fi
           URL="$(cat /tmp/cf_watch16.url 2>/dev/null || true)"
           PIN="$(cat /tmp/watch_token 2>/dev/null || true)"
           [ -n "$URL" ] && [ -n "$PIN" ] || exit 0
+          WATCH_PID="$(cat /tmp/live_watch.pid 2>/dev/null || true)"
+          [ -n "$WATCH_PID" ] && kill -0 "$WATCH_PID" 2>/dev/null || exit 0
           SAFE_TASK="$(printf '%s' "${TASK_ID:-product-build}" | tr -cd 'A-Za-z0-9._:-')"
           [ -n "$SAFE_TASK" ] || SAFE_TASK="product-build"
           SAFE_PROJECT="$(printf '%s' "${PROJECT_NAME:-}" | tr -cd 'A-Za-z0-9_-')"
           BODY="$(printf '{"event_type":"TASK_PROGRESS","task_id":"%s","stage":"starting","elapsed_sec":0,"attach_url":"%s","attach_pin":"%s","mode":"PRODUCT_BUILD","project_name":"%s","source":"product-build"}' "$SAFE_TASK" "$URL" "$PIN" "$SAFE_PROJECT")"
-          timeout 25 bash _shared/callback.sh post "$BODY" >/dev/null 2>&1 || true
+          if timeout 25 bash _shared/callback.sh post "$BODY" >/dev/null 2>&1; then
+            echo "LIVE_WATCH_ATTACH_POSTED task=$SAFE_TASK"
+          else
+            echo "LIVE_WATCH_ATTACH_FAILED task=$SAFE_TASK"
+          fi
           SH
-          nohup bash /tmp/watch_attach.sh >/tmp/watch_attach.log 2>&1 &
-          echo "LIVE_WATCH_STARTED=1 (background; tunnel attach is best-effort)"
+          nohup bash /tmp/watch_attach.sh </dev/null >/tmp/watch_attach.log 2>&1 &
+          echo $! > /tmp/watch_attach.pid
+          echo "LIVE_WATCH_STARTED=1 pid=$WATCH_PID (background; tunnel attach is best-effort)"
 
       - name: Senior agent (architect -> builder -> QA)
         id: senior_agent
@@ -512,6 +540,14 @@ jobs:
         if: always()
         run: |
           set +e
+          if [ -f /tmp/watch_attach.pid ]; then
+            APID="$(cat /tmp/watch_attach.pid 2>/dev/null || true)"
+            if [ -n "$APID" ]; then
+              kill "$APID" 2>/dev/null || true
+              for i in 1 2 3; do kill -0 "$APID" 2>/dev/null || break; sleep 0.2; done
+              kill -9 "$APID" 2>/dev/null || true
+            fi
+          fi
           if [ -f /tmp/watch_attach.sh ]; then pkill -f "/tmp/watch_attach.sh" 2>/dev/null || true; fi
           bash _shared/tunnel_mgr.sh stop watch16 >/dev/null 2>&1 || true
           if [ -f /tmp/live_watch.pid ]; then
@@ -522,6 +558,6 @@ jobs:
               kill -9 "$PID" 2>/dev/null || true
             fi
           fi
-          rm -rf /tmp/watch_token /tmp/watch_attach.sh /tmp/live_watch.pid /tmp/live_watch.log \
+          rm -rf /tmp/watch_token /tmp/watch_attach.sh /tmp/watch_attach.pid /tmp/live_watch.pid /tmp/live_watch.log \
             /tmp/watch_attach.log /tmp/watch_tunnel.log /tmp/cf_watch16.*
           echo "LIVE_WATCH_STOPPED"

@@ -106,6 +106,87 @@ def test_live_watch():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_live_watch_background():
+    """A detached live_watch survives the starting shell (and token is env-only)."""
+    tmp = tempfile.mkdtemp(prefix="lw_bg_")
+    log_path = os.path.join(tmp, "run.log")
+    ready_log = os.path.join(tmp, "live_watch.log")
+    pid_path = os.path.join(tmp, "live_watch.pid")
+    with open(log_path, "w", encoding="utf-8") as fh:
+        fh.write("hello live watch\n")
+
+    # Missing WATCH_TOKEN must fail fast, never bind an unauthenticated server.
+    sock0 = socket.socket()
+    sock0.bind(("127.0.0.1", 0))
+    dead_port = sock0.getsockname()[1]
+    sock0.close()
+    env_no_token = {k: v for k, v in os.environ.items() if k != "WATCH_TOKEN"}
+    missing = subprocess.run(
+        [PY, os.path.join(HERE, "live_watch.py"), "--log", log_path,
+         "--port", str(dead_port)],
+        capture_output=True, text=True, timeout=5, env=env_no_token)
+    assert missing.returncode == 2, (missing.returncode, missing.stderr)
+    assert "WATCH_TOKEN" in missing.stderr, missing.stderr
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    token = "bg-watch-token-123456"
+    cmd = (
+        "export WATCH_TOKEN=%s; nohup %s %s --log %s --port %d "
+        "</dev/null >%s 2>&1 & echo $! > %s"
+    ) % (
+        json.dumps(token), json.dumps(PY),
+        json.dumps(os.path.join(HERE, "live_watch.py")),
+        json.dumps(log_path), port, json.dumps(ready_log), json.dumps(pid_path),
+    )
+    try:
+        starter = subprocess.run(["bash", "-c", cmd], capture_output=True,
+                                 text=True, timeout=10)
+        assert starter.returncode == 0, starter.stderr
+        assert os.path.isfile(pid_path), "pid file missing"
+        with open(pid_path, encoding="utf-8") as fh:
+            pid = int(fh.read().strip())
+        base = "http://127.0.0.1:%d" % port
+        ok = False
+        for _ in range(40):
+            try:
+                req = urllib.request.Request(base + "/health", headers={
+                    "x-artgen-watch-token": token})
+                with urllib.request.urlopen(req, timeout=1) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+                if resp.status == 200 and body.get("status") == "ok":
+                    ok = True
+                    break
+            except Exception:
+                time.sleep(0.1)
+        assert ok, "background live_watch did not answer after parent shell exited"
+        assert os.path.isfile(ready_log), "live_watch.log missing"
+        with open(ready_log, encoding="utf-8") as fh:
+            assert fh.readline().startswith("LIVE_WATCH_READY")
+        os.kill(pid, 0)
+    finally:
+        try:
+            if os.path.isfile(pid_path):
+                with open(pid_path, encoding="utf-8") as fh:
+                    pid = int(fh.read().strip())
+                subprocess.run(["kill", str(pid)], capture_output=True)
+                for _ in range(20):
+                    try:
+                        os.kill(pid, 0)
+                    except OSError:
+                        break
+                    time.sleep(0.05)
+                try:
+                    os.kill(pid, 9)
+                except OSError:
+                    pass
+        except Exception:
+            pass
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_structure_map():
     tmp = tempfile.mkdtemp(prefix="map_test_")
     try:
@@ -222,6 +303,7 @@ def test_learn_select_and_tags():
 
 def main():
     tests = [("live_watch", test_live_watch),
+             ("live_watch background survives shell", test_live_watch_background),
              ("structure_map", test_structure_map),
              ("learn_select + learn tags", test_learn_select_and_tags)]
     failed = 0

@@ -20,7 +20,10 @@
 FAST_MODEL="${FAST_MODEL:-opencode/deepseek-v4.1-flash-free}"
 FAST_FALLBACK="${FAST_FALLBACK:-opencode/deepseek-v4.1-flash-free,google/gemini-3.5-flash-lite}"
 STRONG_MODEL="${STRONG_MODEL:-google/gemini-3.8-flash}"
-STRONG_FALLBACK="${STRONG_FALLBACK:-google/gemini-3.6-flash,google/gemini-3.5-flash-lite}"
+# Fall back to the free opencode workhorse first. Another Google model shares
+# the same Free Tier request/day cap and just repeats the rate-limit loop that
+# hung run 50651441787; keep gemini-3.5-flash-lite only as a last resort.
+STRONG_FALLBACK="${STRONG_FALLBACK:-opencode/deepseek-v4.1-flash-free,google/gemini-3.5-flash-lite}"
 MODEL_TIER_TIMEOUT="${MODEL_TIER_TIMEOUT:-30}"
 
 SELECTED_MODEL="$FAST_MODEL"

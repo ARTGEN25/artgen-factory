@@ -15,10 +15,12 @@ name: Factory Agent
 # (blob 592791c112a7515e45c769359afc1fe429153c51, pinned in factory-guard.yml)
 # and its fast 10-minute CMD path. AGENT gets its own budget here:
 #   * job      timeout-minutes: 45
-#   * attempt  retry_agent.sh --timeout 1200  (20 min, was 10 min total)
-#   * retries  --max-attempts 2 on 429/502/503/timeout (there were none before)
-# Worst case is 2 x 1200s + ~90s of setup/commit/report = ~2490s, which leaves
-# ~210s of slack inside the 45-minute job. Do not raise one without the other.
+#   * attempt  retry_agent.sh --timeout 600 --stall-timeout 240 (10 min cap,
+#              4 min no-progress kill; provider rate-limit loops abort early)
+#   * retries  --max-attempts 2 on 429/502/503/timeout/rate-limit
+# Worst case is 2 x 600s + ~90s of setup/commit/report = ~1290s (21.5 min),
+# which leaves ~1410s of slack inside the 45-minute job. Do not raise one
+# without the other.
 #
 # Pre-merge gate (2026-12-16)
 # ---------------------------
@@ -110,24 +112,54 @@ jobs:
           WATCH_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
           echo "::add-mask::$WATCH_TOKEN"
           ( umask 077; printf '%s' "$WATCH_TOKEN" > /tmp/watch_token )
-          nohup python3 _shared/live_watch.py --log "$LOG" --port 8765 >/tmp/live_watch.log 2>&1 &
-          echo $! > /tmp/live_watch.pid
+          # live_watch.py reads WATCH_TOKEN from its environment (never argv).
+          # Without the export it exited immediately into a log deleted at
+          # cleanup, leaving watch16 active=0 while the step still "passed".
+          export WATCH_TOKEN
+          nohup python3 _shared/live_watch.py --log "$LOG" --port 8765 \
+            </dev/null >/tmp/live_watch.log 2>&1 &
+          WATCH_PID=$!
+          echo "$WATCH_PID" > /tmp/live_watch.pid
+          READY=0
+          for i in $(seq 1 30); do
+            kill -0 "$WATCH_PID" 2>/dev/null || break
+            if grep -q '^LIVE_WATCH_READY' /tmp/live_watch.log 2>/dev/null; then
+              READY=1
+              break
+            fi
+            sleep 0.1
+          done
+          if [ "$READY" != "1" ]; then
+            echo "LIVE_WATCH_ERROR: watcher did not bind" >&2
+            sed -n '1,5p' /tmp/live_watch.log >&2 || true
+            exit 1
+          fi
           # Tunnel + the ONE attach TASK_PROGRESS run fully in the background:
           # a slow/rate-limited tunnel adds zero startup delay to the agent.
           cat > /tmp/watch_attach.sh <<'SH'
           #!/usr/bin/env bash
           set -uo pipefail
-          bash _shared/tunnel_mgr.sh start watch16 8765 >/tmp/watch_tunnel.log 2>&1 || exit 0
+          if ! bash _shared/tunnel_mgr.sh start watch16 8765 >/tmp/watch_tunnel.log 2>&1; then
+            echo "LIVE_WATCH_ATTACH_TUNNEL_FAILED"
+            exit 0
+          fi
           URL="$(cat /tmp/cf_watch16.url 2>/dev/null || true)"
           PIN="$(cat /tmp/watch_token 2>/dev/null || true)"
           [ -n "$URL" ] && [ -n "$PIN" ] || exit 0
+          WATCH_PID="$(cat /tmp/live_watch.pid 2>/dev/null || true)"
+          [ -n "$WATCH_PID" ] && kill -0 "$WATCH_PID" 2>/dev/null || exit 0
           SAFE_TASK="$(printf '%s' "${TASK_ID:-agent}" | tr -cd 'A-Za-z0-9._:-')"
           [ -n "$SAFE_TASK" ] || SAFE_TASK="agent"
           BODY="$(printf '{"event_type":"TASK_PROGRESS","task_id":"%s","stage":"starting","elapsed_sec":0,"attach_url":"%s","attach_pin":"%s","mode":"AGENT","source":"agent-workflow"}' "$SAFE_TASK" "$URL" "$PIN")"
-          timeout 25 bash _shared/callback.sh post "$BODY" >/dev/null 2>&1 || true
+          if timeout 25 bash _shared/callback.sh post "$BODY" >/dev/null 2>&1; then
+            echo "LIVE_WATCH_ATTACH_POSTED task=$SAFE_TASK"
+          else
+            echo "LIVE_WATCH_ATTACH_FAILED task=$SAFE_TASK"
+          fi
           SH
-          nohup bash /tmp/watch_attach.sh >/tmp/watch_attach.log 2>&1 &
-          echo "LIVE_WATCH_STARTED=1 (background; tunnel attach is best-effort)"
+          nohup bash /tmp/watch_attach.sh </dev/null >/tmp/watch_attach.log 2>&1 &
+          echo $! > /tmp/watch_attach.pid
+          echo "LIVE_WATCH_STARTED=1 pid=$WATCH_PID (background; tunnel attach is best-effort)"
 
       - name: Run AGENT
         id: agent
@@ -139,8 +171,10 @@ jobs:
           APPS_SCRIPT_TOKEN: ${{ secrets.APPS_SCRIPT_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           # Per-attempt budget. Total = AGENT_TIMEOUT * 2 + ~90s overhead must
-          # stay under the 45-minute job cap above.
-          AGENT_TIMEOUT: '1200'
+          # stay under the 45-minute job cap above. Stall timeout also bounds
+          # silent/slow provider loops even when no file changes occur.
+          AGENT_TIMEOUT: '600'
+          AGENT_STALL_TIMEOUT: '240'
         run: |
           set -uo pipefail
           git config user.name "artgen-bot"
@@ -173,7 +207,8 @@ jobs:
           RC=0
           OPENCODE_BIN="$HOME/.opencode/bin/opencode" bash _shared/retry_agent.sh \
             --stage agent --prompt /tmp/agent_prompt.txt --dir "$GITHUB_WORKSPACE" \
-            --timeout "$AGENT_TIMEOUT" --max-attempts 2 --model "$AGENT_MODEL" \
+            --timeout "$AGENT_TIMEOUT" --stall-timeout "$AGENT_STALL_TIMEOUT" \
+            --max-attempts 2 --model "$AGENT_MODEL" \
             --fallback "$AGENT_FALLBACK" \
             --log /tmp/artgen_run.log --side /tmp/artgen_diag.stage || RC=$?
           bash _shared/progress_emit.sh agent_done 3 5 agent_complete "$TIER_VALUE" >/dev/null 2>&1 || true
@@ -435,6 +470,14 @@ jobs:
         if: always()
         run: |
           set +e
+          if [ -f /tmp/watch_attach.pid ]; then
+            APID="$(cat /tmp/watch_attach.pid 2>/dev/null || true)"
+            if [ -n "$APID" ]; then
+              kill "$APID" 2>/dev/null || true
+              for i in 1 2 3; do kill -0 "$APID" 2>/dev/null || break; sleep 0.2; done
+              kill -9 "$APID" 2>/dev/null || true
+            fi
+          fi
           if [ -f /tmp/watch_attach.sh ]; then pkill -f "/tmp/watch_attach.sh" 2>/dev/null || true; fi
           bash _shared/tunnel_mgr.sh stop watch16 >/dev/null 2>&1 || true
           if [ -f /tmp/live_watch.pid ]; then
@@ -445,7 +488,7 @@ jobs:
               kill -9 "$PID" 2>/dev/null || true
             fi
           fi
-          rm -rf /tmp/watch_token /tmp/watch_attach.sh /tmp/live_watch.pid /tmp/live_watch.log \
+          rm -rf /tmp/watch_token /tmp/watch_attach.sh /tmp/watch_attach.pid /tmp/live_watch.pid /tmp/live_watch.log \
             /tmp/watch_attach.log /tmp/watch_tunnel.log /tmp/cf_watch16.* \
             /tmp/artgen_progress.key /tmp/artgen_progress.ts /tmp/artgen_progress.start
           echo "LIVE_WATCH_STOPPED"

@@ -3,7 +3,8 @@
 
 Proves:
   * strong stages (architect, agent, repair_final) choose google/gemini-3.8-flash
-    when Brain QUOTA_CHECK allows, and fall back to the fast model when denied;
+    when Brain QUOTA_CHECK allows, with the free model first in fallback, and
+    fall back to the fast model when denied;
   * builder / repair_1 / boilerplate choose the fast model with ZERO Brain call;
   * Brain unreachable / no credentials falls back gracefully (offline_fallback);
   * the TIER_SELECTED log line is secret-free (token never printed).
@@ -26,7 +27,7 @@ TOKEN = "test-secret-token-not-real-456"
 FAST = "opencode/deepseek-v4.1-flash-free"
 FAST_FB = "opencode/deepseek-v4.1-flash-free,google/gemini-3.5-flash-lite"
 STRONG = "google/gemini-3.8-flash"
-STRONG_FB = "google/gemini-3.6-flash,google/gemini-3.5-flash-lite"
+STRONG_FB = "opencode/deepseek-v4.1-flash-free,google/gemini-3.5-flash-lite"
 ALLOW = {
     "status": "success",
     "event": "QUOTA_CHECK",

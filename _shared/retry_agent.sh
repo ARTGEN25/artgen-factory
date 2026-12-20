@@ -43,6 +43,10 @@ SIDE="/tmp/artgen_diag.stage"
 STALL="0"
 MAX_ATTEMPTS=3
 EXTRA_ARGS=()
+# Poll interval for the progress watcher (seconds). Tests override this to
+# exercise stall/timeout/rate-limit kills without waiting 10s per tick.
+POLL_SEC="${RETRY_AGENT_POLL_SEC:-10}"
+case "$POLL_SEC" in ''|*[!0-9]*|0) POLL_SEC=10 ;; esac
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -100,7 +104,15 @@ log_line() { printf '%s\n' "$*" | tee -a "$LOG"; }
 
 OUT_FILE="$(mktemp /tmp/retry_agent_out.XXXXXX)" || exit 2
 FAIL_SNAPSHOT="/tmp/artgen_agent_fail.log"
+MAIN_PID="${BASHPID:-$$}"
 cleanup() {
+  # Background subshells inherit the EXIT trap until they run `trap - EXIT`;
+  # if one is killed first (or exits while still holding the trap), it must
+  # never delete or snapshot the parent's OUT_FILE. `exit 0` (not `return 0`)
+  # leaves the trap immediately instead of continuing the function.
+  if [ "${BASHPID:-$$}" != "$MAIN_PID" ]; then
+    exit 0
+  fi
   # Keep the last failing output on disk for a human; drop the scratch copy.
   if [ "${CODE:-}" != "OK" ] && [ -s "$OUT_FILE" ]; then
     cp -f "$OUT_FILE" "$FAIL_SNAPSHOT" 2>/dev/null || true
@@ -133,12 +145,15 @@ run_bounded() {
 
   set -m
   (
+    # Child shells must never inherit the parent's EXIT cleanup trap, or a
+    # fast-finishing killer/tail subshell deletes OUT_FILE before we read it.
+    trap - EXIT
     cd "$WORK_DIR" || exit 1
     if [ -n "$CONFIG" ] && [ -s "$CONFIG" ]; then
       export OPENCODE_CONFIG="$CONFIG"
     fi
     exec "$@"
-  ) >"$OUT_FILE" 2>&1 &
+  ) >"$OUT_FILE" 2>&1 </dev/null &
   local pgid=$!
   set +m
 
@@ -147,7 +162,10 @@ run_bounded() {
 
   # Live log stream that never owns the agent's stdout: killing the agent can
   # no longer leave `tee` blocked on an inherited pipe.
-  tail -n +1 -f "$OUT_FILE" 2>/dev/null | sed -u 's/^/[agent] /' >>"$LOG" &
+  (
+    trap - EXIT
+    tail --pid="$pgid" -n +1 -f "$OUT_FILE" 2>/dev/null | sed -u 's/^/[agent] /' >>"$LOG"
+  ) >/dev/null 2>&1 &
   tail_pid=$!
 
   # Wall clock is the WRONG stop signal for a coding agent. Run 48982017722
@@ -160,11 +178,26 @@ run_bounded() {
   # 20-minute turn that keeps editing is allowed to finish.
   if true; then
     (
+      trap - EXIT
       local start_ts now last seen idle
       start_ts="$(date +%s)"
       while kill -0 "$pgid" 2>/dev/null; do
-        sleep 10
+        sleep "$POLL_SEC"
         now="$(date +%s)"
+        # Provider quota/high-demand loops are not progress. opencode retries
+        # inside one turn, so the process can sit for the whole wall budget
+        # (run 50651441787 burned 1200s on gemini-3.8-flash's 20/day Free Tier
+        # limit). Abort this model attempt early so fallback can take over.
+        if grep -qiE 'rate limit exceeded for model' "$OUT_FILE" 2>/dev/null; then
+          echo "rate_limit:quota_exhausted" > "$flag"
+          break
+        fi
+        provider_retries="$(grep -ciE 'currently experiencing high demand|retrying \(attempt [0-9]+\)' "$OUT_FILE" 2>/dev/null || true)"
+        case "$provider_retries" in ''|*[!0-9]*) provider_retries=0 ;; esac
+        if [ "$provider_retries" -ge 2 ]; then
+          echo "rate_limit:provider_retry_loop" > "$flag"
+          break
+        fi
         # 1) streamed output growth counts as progress
         if [ -s "$OUT_FILE" ] && [ "$OUT_FILE" -nt "$marker" ]; then
           date +%s > "$progress"
@@ -248,7 +281,10 @@ while [ "$ATTEMPTS" -lt "$MAX_ATTEMPTS" ]; do
   fi
 
   if [ "$RC" -eq 124 ]; then
-    CODE="ERR_TIMEOUT"
+    case "${KILL_REASON:-}" in
+      rate_limit:*) CODE="ERR_RATE_LIMIT" ;;
+      *)            CODE="ERR_TIMEOUT" ;;
+    esac
   elif [ "$RC" -eq 0 ]; then
     # Exit 0 but nothing came back: treat as a transient empty response.
     CODE="ERR_UNKNOWN"
