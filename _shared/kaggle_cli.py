@@ -206,12 +206,14 @@ def list_my_kernels(limit=50, timeout=60):
     return rows
 
 
-def queued_stale_refs(current_ref, marker="artgen", max_probe=6, timeout=30):
+def queued_stale_refs(current_ref, marker="artgen", max_probe=6, timeout=30,
+                      on_probe=None):
     """Kernel refs we own that are still QUEUED (excluding current_ref).
 
-    Probes at most `max_probe` candidates newest-first: a kernel stuck in
-    QUEUED holds the account's only GPU slot, so deleting it is what unblocks
-    the next run. RUNNING kernels are never touched.
+    Probes at most `max_probe` candidates: a kernel stuck in QUEUED holds the
+    account's only GPU slot, so deleting it is what unblocks the next run.
+    RUNNING kernels are never touched. `on_probe(short_ref, state)` is an
+    optional diagnostic hook (it must not print the account name).
     """
     out = []
     probes = 0
@@ -223,6 +225,8 @@ def queued_stale_refs(current_ref, marker="artgen", max_probe=6, timeout=30):
             break
         probes += 1
         state, _detail = kernel_status(ref, timeout=timeout)
+        if on_probe is not None:
+            on_probe(ref.split("/")[-1][:46], state)
         if state == "QUEUED":
             out.append(ref)
     return out

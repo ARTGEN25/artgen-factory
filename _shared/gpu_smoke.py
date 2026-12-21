@@ -13,8 +13,8 @@ Design notes (learned the hard way):
   printed a broken version warning into every status line and had no `logs`
   or `quota` subcommand. The workflow now pins kaggle 2.2.5 and all parsing
   goes through `kaggle_cli.py`, which strips that noise on any CLI version.
-- The smoke waits 12 minutes by default (GPU_SMOKE_WAIT_SEC overrides): a
-  free T4 queue can exceed 4 minutes, and 4 minutes proved too short live.
+- The smoke waits 30 minutes by default (GPU_SMOKE_WAIT_SEC overrides): a
+  free T4 queue exceeded 12 minutes live on 2026-12-21 with GPU quota intact.
 - `gpu_ok.txt` existing is not proof of a GPU. We require CUDA=True and a real
   device name; CUDA=False is a hard failure.
 """
@@ -43,7 +43,7 @@ SLUG = ("artgen-gpu-smoke-" + RUN_TAG)[:50]
 KDIR = "/tmp/kg_smoke"
 OUTDIR = "/tmp/kg_out"
 TS = 15  # seconds between status polls
-WAIT_SECONDS = 720  # 12 minutes: free T4 queue regularly exceeds 4 minutes
+WAIT_SECONDS = 1800  # 30 minutes: free T4 queue can stay QUEUED for a long time
 CALL_TIMEOUT = 45  # hard cap per kaggle CLI call
 QUERY_KERNEL = os.environ.get("QUERY_KERNEL", "").strip()
 
@@ -254,9 +254,14 @@ def cleanup_stale(current_id):
     column in either CLI generation, so each candidate is probed with
     `kernels status` first; RUNNING work is never touched.
     """
-    for ref in kc.queued_stale_refs(current_id, marker="artgen", max_probe=6):
+    rows = kc.list_my_kernels(limit=50)
+    print("KAGGLE_OWNED=%d" % len(rows), flush=True)
+    for ref in kc.queued_stale_refs(
+            current_id, marker="artgen", max_probe=8,
+            on_probe=lambda short, st: print(
+                "KAGGLE_STALE_PROBE=%s:%s" % (short, st), flush=True)):
         if kc.delete_kernel(ref):
-            print("KAGGLE_STALE_DELETED=" + ref.split("/")[-1][:46])
+            print("KAGGLE_STALE_DELETED=" + ref.split("/")[-1][:46], flush=True)
 
 
 def gpu_probe_ok(flat):

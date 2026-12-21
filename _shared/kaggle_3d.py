@@ -30,7 +30,7 @@ KG_USER = os.environ.get("KAGGLE_USERNAME", "").strip()
 KG_KEY = os.environ.get("KAGGLE_KEY", "").strip()
 
 ACCEL = "NvidiaTeslaT4"
-QUEUE_WAIT = int(os.environ.get("KAGGLE_3D_QUEUE_WAIT", "360") or 360)
+QUEUE_WAIT = int(os.environ.get("KAGGLE_3D_QUEUE_WAIT", "720") or 720)
 RUN_WAIT = 720              # once RUNNING, Blender installs + renders 72 frames
 CALL_TIMEOUT = 45           # one hung CLI call may not eat the whole budget
 POLL_SECONDS = 15

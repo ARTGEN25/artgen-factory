@@ -63,7 +63,7 @@ except Exception:  # noqa: BLE001
 import kaggle_cli as kc
 
 ACCEL = "NvidiaTeslaT4"
-QUEUE_WAIT = int(os.environ.get("KAGGLE_VISUALS_QUEUE_WAIT", "360") or 360)
+QUEUE_WAIT = int(os.environ.get("KAGGLE_VISUALS_QUEUE_WAIT", "720") or 720)
 RUN_WAIT = 720            # SDXL stills + a short Blender render (fits 1140s cap)
 POLL_SECONDS = 15
 CALL_TIMEOUT = 45
