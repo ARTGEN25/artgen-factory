@@ -10,10 +10,14 @@ name: factory-guard
 #   2. every shell script parses (`bash -n`) and every Python helper compiles.
 #   3. main and v2-dev are the same tree, so the branch a workflow is dispatched
 #      from cannot silently serve an older engine.
+#
+# Push-only by design: agent PRs are opened by github-actions[bot], whose
+# pull_request runs GitHub holds as action_required (and marks failure if the
+# PR is merged/closed before approval). The same pre-merge gate runs inside
+# agent.yml before a PR is opened/merged, so PRs do not need this workflow.
 on:
   push:
     branches: [main, v2-dev]
-  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -73,6 +77,7 @@ jobs:
 
   branch-parity:
     name: main == v2-dev
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -82,15 +87,27 @@ jobs:
       - name: main and v2-dev hold the same tree
         run: |
           set -euo pipefail
-          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main' \
-                                 '+refs/heads/v2-dev:refs/remotes/origin/v2-dev'
-          MAIN="$(git rev-parse origin/main)"
-          DEV="$(git rev-parse origin/v2-dev)"
-          echo "main   $MAIN"
-          echo "v2-dev $DEV"
-          if [ "$MAIN" != "$DEV" ]; then
-            echo "::error::main and v2-dev differ — push the same commit to both."
-            git diff --stat origin/main origin/v2-dev || true
-            exit 1
-          fi
-          echo "PARITY_OK"
+          # agent-pr-sync pushes v2-dev asynchronously after a PR merge, so a
+          # main push can briefly observe old v2-dev. Retry up to 4 x 15s
+          # (60s max grace) before declaring real parity drift.
+          for attempt in 1 2 3 4 5; do
+            if git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main' \
+                                     '+refs/heads/v2-dev:refs/remotes/origin/v2-dev'; then
+              MAIN="$(git rev-parse origin/main)"
+              DEV="$(git rev-parse origin/v2-dev)"
+              echo "attempt $attempt: main=$MAIN v2-dev=$DEV"
+              if [ "$MAIN" = "$DEV" ]; then
+                echo "PARITY_OK"
+                exit 0
+              fi
+            else
+              echo "attempt $attempt: git fetch failed"
+            fi
+            if [ "$attempt" -lt 5 ]; then
+              echo "main and v2-dev differ; waiting 15s for agent-pr-sync..."
+              sleep 15
+            fi
+          done
+          echo "::error::main and v2-dev differ — push the same commit to both."
+          git diff --stat origin/main origin/v2-dev || true
+          exit 1

@@ -75,7 +75,7 @@ the brain's `processQueueBatch_` triggers GitHub. Results come back only through
 | `dev-bridge.yml` | brain `DEV_BRIDGE` | tunnel from a dev shell to the phone |
 | `gpu-smoke.yml` | manual dispatch | GPU route sanity check |
 | `_shared-smoke.yml` | manual dispatch | helper self-test (disk, tunnel, direct upload, callback) |
-| `factory-guard.yml` | every push / PR | `runner.yml` blob pin, `bash -n`, `py_compile`, `main == v2-dev` |
+| `factory-guard.yml` | every push to `main`/`v2-dev` (manual dispatch) | `runner.yml` blob pin, `bash -n`, `py_compile`, `main == v2-dev` (60s async-sync grace) |
 | `pipeline-smoke.yml` | manual dispatch | end-to-end dispatch → callback probe |
 
 ## Build internals
