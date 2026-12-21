@@ -20,9 +20,9 @@ permissions:
 jobs:
   gpu-smoke:
     runs-on: ubuntu-latest
-    # 30-min Kaggle queue budget + HF check + install headroom. Free T4 queue
-    # stayed QUEUED for >12 min live on 2026-12-21 (GPU quota intact).
-    timeout-minutes: 45
+    # 60-min Kaggle queue budget + HF check + install headroom. Free T4 queue
+    # stayed QUEUED >30 min live on 2026-12-21 with GPU quota intact.
+    timeout-minutes: 75
     env:
       PYTHONUNBUFFERED: '1'
       RUN_ID: ${{ github.run_id }}

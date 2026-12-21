@@ -390,7 +390,7 @@ def test_static_contracts():
         assert '"kernels", "logs"' not in src, name + " must not call kernels logs directly"
         assert '"kaggle", "kernels"' not in src, name + " must go through kaggle_cli.run"
     gs = open(os.path.join(HERE, "gpu_smoke.py"), encoding="utf-8").read()
-    assert "WAIT_SECONDS = 1800" in gs, "gpu-smoke wait budget must cover a real T4 queue"
+    assert "WAIT_SECONDS = 3600" in gs, "gpu-smoke wait budget must cover a real T4 queue"
 
 
 def main():

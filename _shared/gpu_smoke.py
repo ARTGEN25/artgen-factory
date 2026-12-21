@@ -13,8 +13,8 @@ Design notes (learned the hard way):
   printed a broken version warning into every status line and had no `logs`
   or `quota` subcommand. The workflow now pins kaggle 2.2.5 and all parsing
   goes through `kaggle_cli.py`, which strips that noise on any CLI version.
-- The smoke waits 30 minutes by default (GPU_SMOKE_WAIT_SEC overrides): a
-  free T4 queue exceeded 12 minutes live on 2026-12-21 with GPU quota intact.
+- The smoke waits 60 minutes by default (GPU_SMOKE_WAIT_SEC overrides): a
+  free T4 queue exceeded 30 minutes live on 2026-12-21 with GPU quota intact.
 - `gpu_ok.txt` existing is not proof of a GPU. We require CUDA=True and a real
   device name; CUDA=False is a hard failure.
 """
@@ -43,7 +43,7 @@ SLUG = ("artgen-gpu-smoke-" + RUN_TAG)[:50]
 KDIR = "/tmp/kg_smoke"
 OUTDIR = "/tmp/kg_out"
 TS = 15  # seconds between status polls
-WAIT_SECONDS = 1800  # 30 minutes: free T4 queue can stay QUEUED for a long time
+WAIT_SECONDS = 3600  # 60 minutes: free T4 queue stayed QUEUED >30m on 2026-12-21
 CALL_TIMEOUT = 45  # hard cap per kaggle CLI call
 QUERY_KERNEL = os.environ.get("QUERY_KERNEL", "").strip()
 
