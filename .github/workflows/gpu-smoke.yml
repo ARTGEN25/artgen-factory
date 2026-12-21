@@ -20,8 +20,9 @@ permissions:
 jobs:
   gpu-smoke:
     runs-on: ubuntu-latest
-    # Quick capability smoke: 4-min Kaggle wait + HF check; keep some headroom.
-    timeout-minutes: 15
+    # 12-min Kaggle queue budget + HF check + install headroom. The old 15-min
+    # cap paired with a 4-min wait, which timed out live on a queued T4.
+    timeout-minutes: 25
     env:
       PYTHONUNBUFFERED: '1'
       RUN_ID: ${{ github.run_id }}
@@ -46,7 +47,14 @@ jobs:
           echo "::add-mask::${KAGGLE_KEY}"
 
       - name: Install GPU clients
-        run: python3 -m pip install -q --disable-pip-version-check "kaggle<2" six gradio_client huggingface_hub
+        # kaggle is pinned to 2.2.5, not "<2". 1.8.4 lacks `kernels logs` and
+        # `quota` (the old smoke died on "invalid choice: 'logs'") and prints a
+        # broken version warning with literal {current_version} braces into
+        # every status line. Both workflows + _shared/kaggle_cli.py agree on
+        # this pin (tests/kaggle pin check in _shared/test_kaggle_cli.py).
+        run: |
+          python3 -m pip install -q --disable-pip-version-check "kaggle==2.2.5" six gradio_client huggingface_hub
+          kaggle --version | head -n 1
 
       - name: Run GPU Smoke Test
         env:

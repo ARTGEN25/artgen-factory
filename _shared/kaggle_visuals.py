@@ -60,9 +60,11 @@ except Exception:  # noqa: BLE001
              "illumination, glossy materials, shallow depth of field, ultra detailed, "
              "rich colors, dramatic rim light, 8k octane render")
 
+import kaggle_cli as kc
+
 ACCEL = "NvidiaTeslaT4"
-QUEUE_WAIT = 240          # never block the reel on a free-T4 queue
-RUN_WAIT = 900            # SDXL stills + a short Blender render
+QUEUE_WAIT = int(os.environ.get("KAGGLE_VISUALS_QUEUE_WAIT", "360") or 360)
+RUN_WAIT = 720            # SDXL stills + a short Blender render (fits 1140s cap)
 POLL_SECONDS = 15
 CALL_TIMEOUT = 45
 MAX_IMAGES = 4
@@ -288,58 +290,44 @@ def write_kernel(spec):
 
 
 def push(slug):
-    proc = sh(["kaggle", "kernels", "push", "-p", KDIR, "--accelerator", ACCEL], timeout=150)
+    proc = kc.run(["kernels", "push", "-p", KDIR, "--accelerator", ACCEL], timeout=150)
     if proc.returncode != 0:
-        text = ((proc.stderr or "") + (proc.stdout or "")).lower()
+        text = kc.strip_noise(proc.text).lower()
         if "no such option" in text or "unrecognized" in text or "unknown option" in text:
-            proc = sh(["kaggle", "kernels", "push", "-p", KDIR], timeout=150)
+            proc = kc.run(["kernels", "push", "-p", KDIR], timeout=150)
     if proc.returncode == 0:
         return True, ""
-    err = (proc.stderr or "") + "\n" + (proc.stdout or "")
-    if KG_USER:
-        err = err.replace(KG_USER, "***")
-    lines = [line.strip() for line in err.splitlines() if line.strip()]
+    lines = [ln.strip() for ln in kc.strip_noise(proc.text).splitlines() if ln.strip()]
     return False, " | ".join(lines[-3:])[:220]
 
 
 def wait_for(slug):
     started = time.time()
-    state = "TIMEOUT"
+    state = "TIMEOUT_QUEUE"
     running_at = 0.0
     last = ""
     while True:
-        probe = sh(["kaggle", "kernels", "status", slug])
-        text = (probe.stdout or "") + " " + (probe.stderr or "")
-        low = text.lower()
-        kept = [line.strip() for line in text.splitlines()
-                if line.strip() and "outdated" not in line.lower()]
-        last = " ".join(kept)[:240]
-        if KG_USER:
-            last = last.replace(KG_USER + "/", "***/")
+        raw_state, detail = kc.kernel_status(slug, timeout=CALL_TIMEOUT)
+        last = detail[:240]
         now = time.time()
-        if "complete" in low:
-            state = "COMPLETE"
-            break
-        if "error" in low or "cancel" in low:
-            state = "ERROR"
-            break
-        if "running" in low and not running_at:
+        if raw_state == "COMPLETE":
+            return "COMPLETE", last
+        if raw_state in ("ERROR", "CANCEL"):
+            return "ERROR", last
+        if raw_state == "RUNNING" and not running_at:
             running_at = now
             log("KAGGLE_VISUALS_RUNNING after_queue=%ds" % int(now - started))
         if running_at:
             if now - running_at > RUN_WAIT:
-                state = "TIMEOUT_RUN"
-                break
+                return "TIMEOUT_RUN", last
         elif now - started > QUEUE_WAIT:
-            state = "TIMEOUT_QUEUE"
-            break
+            return "TIMEOUT_QUEUE", last
         time.sleep(POLL_SECONDS)
-    return state, last
 
 
 def download(slug):
     for _attempt in range(3):
-        proc = sh(["kaggle", "kernels", "output", slug, "-p", OUTDIR], timeout=240)
+        proc = kc.run(["kernels", "output", slug, "-p", OUTDIR], timeout=240)
         if proc.returncode == 0:
             return True
         time.sleep(5)
@@ -456,7 +444,7 @@ def main():
         log("KAGGLE_VISUALS_WARN output_download_failed")
 
     # Clean up immediately: a leftover kernel holds the account's only slot.
-    if sh(["kaggle", "kernels", "delete", slug, "--yes"], timeout=60).returncode == 0:
+    if kc.delete_kernel(slug, timeout=60):
         log("KAGGLE_3D_CLEANED %s" % slug.split("/")[-1][:46])
 
     route = "GONE"

@@ -18,14 +18,20 @@ import subprocess
 import sys
 import time
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+import kaggle_cli as kc
+
 STORYBOARD = os.environ.get("KAGGLE_STORYBOARD", "public/storyboard.json")
 ASSETS = os.environ.get("KAGGLE_OUT_DIR", "public/assets")
 KG_USER = os.environ.get("KAGGLE_USERNAME", "").strip()
 KG_KEY = os.environ.get("KAGGLE_KEY", "").strip()
 
 ACCEL = "NvidiaTeslaT4"
-QUEUE_WAIT = 240            # free T4 queue cap: never block the build on QUEUED
-RUN_WAIT = 780              # once RUNNING, Blender installs + renders 72 frames
+QUEUE_WAIT = int(os.environ.get("KAGGLE_3D_QUEUE_WAIT", "360") or 360)
+RUN_WAIT = 720              # once RUNNING, Blender installs + renders 72 frames
 CALL_TIMEOUT = 45           # one hung CLI call may not eat the whole budget
 POLL_SECONDS = 15
 
@@ -389,18 +395,8 @@ def write_kernel(theme, width, height):
 
 
 def kernel_rows():
-    """CSV rows for our own kernels (empty list when the CLI cannot answer)."""
-    import csv
-    import io
-
-    p = sh(["kaggle", "kernels", "list", "-m", "--page-size", "40", "-v"], timeout=60)
-    if p.returncode != 0 or not p.stdout.strip():
-        return []
-    try:
-        reader = csv.DictReader(io.StringIO(p.stdout))
-        return [row for row in reader if row]
-    except Exception:
-        return []
+    """Recent own kernels as [{ref, last_run}] (empty when the CLI cannot answer)."""
+    return kc.list_my_kernels(limit=40, timeout=60)
 
 
 def cleanup_stale(current_slug):
@@ -408,90 +404,61 @@ def cleanup_stale(current_slug):
 
     Kaggle keeps a stuck kernel in QUEUED for hours and every later push then
     waits behind it, so a dead smoke/3d kernel from an earlier run can block the
-    whole account. Only QUEUED siblings are removed: running work is untouched.
+    whole account. `kernels list -v` has no status column in 1.x or 2.x, so each
+    candidate is probed with `kernels status`; only QUEUED siblings are removed
+    and running work is untouched.
     """
     removed = 0
-    for row in kernel_rows():
-        ref = str(row.get("ref") or row.get("Ref") or "")
-        status = " ".join(str(v) for k, v in row.items() if k and "status" in k.lower())
-        if not ref or ref == current_slug or "artgen" not in ref:
-            continue
-        if "queued" not in status.lower():
-            continue
-        d = sh(["kaggle", "kernels", "delete", ref, "--yes"], timeout=45)
-        if d.returncode == 0:
+    for ref in kc.queued_stale_refs(current_slug, marker="artgen", max_probe=6):
+        if kc.delete_kernel(ref, timeout=45):
             removed += 1
             name = ref.split("/")[-1]
             log("KAGGLE_3D_STALE_DELETED %s" % name[:46])
-        if removed >= 6:
-            break
     return removed
 
 
-CLI_NOISE = ("outdated `kaggle`", "consider upgrading", "{current_version}",
-             "{latest_version_str}")
+CLI_NOISE = kc.CLI_NOISE_MARKERS
 
 
 def cli_noise(line):
-    return any(mark in line for mark in CLI_NOISE)
+    return kc.is_noise(line)
 
 
 def kernel_log_tail(slug, lines=10):
-    """Last real kernel log lines; tells us where a render got stuck or died."""
-    p = sh(["kaggle", "kernels", "logs", slug], timeout=90)
-    if p.returncode != 0:
+    """Last real kernel log lines; tells us where a render got stuck or died.
+
+    `kaggle kernels logs` only exists in CLI 2.x; on 1.x the helper returns ''
+    instead of letting the CLI's "invalid choice: 'logs'" error reach the log.
+    """
+    text = kc.kernel_logs(slug, timeout=90)
+    if not text:
         return ""
-    picked = [ln.strip() for ln in ((p.stdout or "") + (p.stderr or "")).splitlines()
-              if ln.strip() and not cli_noise(ln)]
-    picked = [ln for ln in picked if ln not in ("stdout:", "stderr:", "---")]
-    if KG_USER:
-        picked = [ln.replace(KG_USER + "/", "***/") for ln in picked]
-    if not picked:
-        return ""
-    joined = " | ".join(picked[-lines:])
+    joined = " | ".join(text.splitlines()[-lines:])
     return joined[:900]
 
 
-def recent_states(limit=6):
+def recent_states(limit=6, max_probe=4):
     """Best-effort view of our recent kernels; explains long QUEUED waits.
 
-    Kaggle 1.x has no per-kernel status in the table output, so ask for CSV and
-    pick the interesting columns by name instead of by position.
+    The list CSV carries ref + lastRunTime only, so status comes from one
+    `kernels status` probe per candidate (bounded to max_probe).
     """
-    import csv
-    import io
-
-    p = sh(["kaggle", "kernels", "list", "-m", "--page-size", "20", "-v"], timeout=60)
-    if p.returncode != 0 or not p.stdout.strip():
-        return ""
+    rows, queued = [], 0
     try:
-        reader = csv.DictReader(io.StringIO(p.stdout))
-        fields = {name.lower(): name for name in (reader.fieldnames or [])}
-        def col(*keys):
-            for key in keys:
-                for low, real in fields.items():
-                    if key in low:
-                        return real
-            return None
-        ref_col = col("ref")
-        status_col = col("status")
-        last_col = col("lastrun", "last_run")
-        if not ref_col:
-            return ""
-        rows, queued = [], 0
-        for row in reader:
-            ref = str(row.get(ref_col) or "")
+        for item in kc.list_my_kernels(limit=limit, timeout=60):
+            ref = item["ref"]
             if "artgen" not in ref:
                 continue
-            if KG_USER and ref.startswith(KG_USER + "/"):
-                ref = ref[len(KG_USER) + 1:]
-            status = str(row.get(status_col) or "").strip() if status_col else ""
-            if "queued" in status.lower():
+            short = ref.split("/")[-1]
+            status = "?"
+            if len(rows) < max_probe:
+                state, _detail = kc.kernel_status(ref, timeout=25)
+                status = state
+            if status == "QUEUED":
                 queued += 1
-            stamp = str(row.get(last_col) or "").strip()[:16] if last_col else ""
-            rows.append("%s[%s%s]" % (ref[:38], status[:18], (" " + stamp) if stamp else ""))
-            if len(rows) >= limit:
-                break
+            stamp = item.get("last_run", "")
+            rows.append("%s[%s%s]" % (short[:38], status[:18],
+                                      (" " + stamp) if stamp else ""))
         return "queued=%d %s" % (queued, " ".join(rows))[:400]
     except Exception as exc:
         return "parse_warn=%s" % str(exc)[:80]
@@ -525,47 +492,42 @@ def main():
         log("KAGGLE_3D_CLEANUP_WARN %s" % str(exc)[:100])
 
     started = time.time()
-    push = sh(["kaggle", "kernels", "push", "-p", KDIR, "--accelerator", ACCEL], timeout=120)
+    push = kc.run(["kernels", "push", "-p", KDIR, "--accelerator", ACCEL], timeout=120)
     if push.returncode != 0:
-        text = (push.stderr or push.stdout).lower()
+        text = kc.strip_noise(push.text).lower()
         if "no such option" in text or "unrecognized" in text:
-            push = sh(["kaggle", "kernels", "push", "-p", KDIR], timeout=120)
+            push = kc.run(["kernels", "push", "-p", KDIR], timeout=120)
     if push.returncode != 0:
-        err = (push.stderr or "") + "\n" + (push.stdout or "")
-        if KG_USER:
-            err = err.replace(KG_USER, "***")
+        err = kc.mask(kc.strip_noise(push.text))
         lines = [line.strip() for line in err.splitlines() if line.strip()]
         detail = " | ".join(lines[-3:])[:220]
         if "authentication required" in err.lower() or "kaggle_api_token" in err.lower():
             return skip("kaggle_auth_unavailable:%s" % detail[:140])
         return skip("push_failed:%s" % detail)
 
-    state = "TIMEOUT"
+    state = "TIMEOUT_QUEUE"
     last = ""
     running_at = 0.0
     while True:
-        probe = sh(["kaggle", "kernels", "status", slug])
-        text = probe.stdout + " " + probe.stderr
-        low = text.lower()
-        kept = [ln.strip() for ln in text.splitlines() if ln.strip() and not cli_noise(ln)]
-        last = " ".join(kept)[:260]
-        if KG_USER:
-            last = last.replace(KG_USER + "/", "***/")
+        raw_state, detail = kc.kernel_status(slug, timeout=CALL_TIMEOUT)
+        last = detail[:260]
         now = time.time()
-        if "complete" in low:
+        if raw_state == "COMPLETE":
             state = "COMPLETE"
             break
-        if "error" in low or "cancel" in low:
+        if raw_state in ("ERROR", "CANCEL"):
             state = "ERROR"
             break
-        if "running" in low and not running_at:
+        if raw_state == "RUNNING" and not running_at:
             running_at = now
             log("KAGGLE_3D_RUNNING after_queue=%ds" % int(now - started))
         if running_at:
             # A real render is running: give Blender its own budget.
             if now - running_at > RUN_WAIT:
+                state = "TIMEOUT_RUN"
                 break
         elif now - started > QUEUE_WAIT:
+            state = "TIMEOUT_QUEUE"
             log("KAGGLE_3D_QUEUE_TIMEOUT waited=%ds" % int(now - started))
             break
         time.sleep(POLL_SECONDS)
@@ -578,7 +540,7 @@ def main():
         if queue_state:
             log("KAGGLE_3D_QUEUE %s" % queue_state)
         if state == "ERROR":
-            files = sh(["kaggle", "kernels", "output", slug, "-p", OUTDIR], timeout=120)
+            files = kc.run(["kernels", "output", slug, "-p", OUTDIR], timeout=120)
             found = []
             for root, _dirs, names in os.walk(OUTDIR):
                 for name in names:
@@ -587,12 +549,12 @@ def main():
                 log("KAGGLE_3D_OUTPUT_FILES %s" % " ".join(found[:6])[:200])
             if files.returncode != 0:
                 log("KAGGLE_3D_OUTPUT_WARN rc=%d" % files.returncode)
-        sh(["kaggle", "kernels", "delete", slug, "--yes"], timeout=45)
+        kc.delete_kernel(slug, timeout=45)
         return skip("%s:%s" % (state.lower(), last[:180]))
 
     dest = ""
     for attempt in range(3):
-        fetch = sh(["kaggle", "kernels", "output", slug, "-p", OUTDIR], timeout=180)
+        fetch = kc.run(["kernels", "output", slug, "-p", OUTDIR], timeout=180)
         if fetch.returncode == 0:
             break
         time.sleep(5)
@@ -611,7 +573,7 @@ def main():
 
     # Done with this kernel: delete it now. Every leftover QUEUED kernel used to
     # hold the account's GPU slot and stall the next run for 40+ minutes.
-    if sh(["kaggle", "kernels", "delete", slug, "--yes"], timeout=45).returncode == 0:
+    if kc.delete_kernel(slug, timeout=45):
         log("KAGGLE_3D_CLEANED %s" % slug.split("/")[-1][:46])
     log("KAGGLE_3D=OK scene=%d bytes=%d seconds=%.0f"
         % (index, os.path.getsize(target), time.time() - started))

@@ -173,6 +173,7 @@ jobs:
           cp _shared/hf_visuals.py /tmp/video_work/hf_visuals.py
           cp _shared/kaggle_visuals.py /tmp/video_work/kaggle_visuals.py
           cp _shared/kaggle_3d.py /tmp/video_work/kaggle_3d.py
+          cp _shared/kaggle_cli.py /tmp/video_work/kaggle_cli.py
           cp _shared/visual_check.py /tmp/video_work/visual_check.py
           cp _shared/procedural_fallback.py /tmp/video_work/procedural_fallback.py
           cp _shared/video_assemble.py /tmp/video_work/video_assemble.py
@@ -578,8 +579,11 @@ jobs:
           fi
           echo "FONTS_N=$(fc-list 2>/dev/null | wc -l)"
 
+          # kaggle 2.2.5, not "<2": 1.8.4 has no `kernels logs`/`quota` and
+          # prints literal {current_version} noise into every status line.
           python3 -m pip install --quiet --disable-pip-version-check \
-            edge-tts gradio_client huggingface_hub six "kaggle<2" pillow numpy
+            edge-tts gradio_client huggingface_hub six "kaggle==2.2.5" pillow numpy
+          kaggle --version | head -n 1
 
           CHROME="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser || true)"
           echo "CHROME_BIN=$CHROME" >> "$GITHUB_ENV"
@@ -600,6 +604,7 @@ jobs:
           cp _shared/hf_visuals.py /tmp/video_work/hf_visuals.py
           cp _shared/kaggle_3d.py /tmp/video_work/kaggle_3d.py
           cp _shared/kaggle_visuals.py /tmp/video_work/kaggle_visuals.py
+          cp _shared/kaggle_cli.py /tmp/video_work/kaggle_cli.py
           cp _shared/visual_check.py /tmp/video_work/visual_check.py
           cp _shared/procedural_fallback.py /tmp/video_work/procedural_fallback.py
           cp _shared/diag.py /tmp/video_work/diag.py

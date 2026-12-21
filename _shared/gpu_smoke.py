@@ -8,8 +8,13 @@ Design notes (learned the hard way):
   keep a previously CPU-pinned kernel on CPU, so we set `machine_shape` in the
   metadata and pass `--accelerator NvidiaTeslaT4` on push.
 - A fresh kernel slug per run avoids stale machine shapes entirely.
-- The smoke waits 4 minutes: free T4 can queue longer, so a TIMEOUT is a
-  queue signal, not a config failure (auth/push are reported separately).
+- A queue timeout is a capacity signal, not a config failure, but it used to
+  hide the real cause: the CLI (kaggle 1.8.4, installed by a `kaggle<2` pin)
+  printed a broken version warning into every status line and had no `logs`
+  or `quota` subcommand. The workflow now pins kaggle 2.2.5 and all parsing
+  goes through `kaggle_cli.py`, which strips that noise on any CLI version.
+- The smoke waits 12 minutes by default (GPU_SMOKE_WAIT_SEC overrides): a
+  free T4 queue can exceed 4 minutes, and 4 minutes proved too short live.
 - `gpu_ok.txt` existing is not proof of a GPU. We require CUDA=True and a real
   device name; CUDA=False is a hard failure.
 """
@@ -17,10 +22,15 @@ Design notes (learned the hard way):
 import json
 import os
 import re
-import subprocess
 import sys
 import time
 import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+import kaggle_cli as kc  # noqa: E402
 
 HF_TOKEN = os.environ.get("HF_TOKEN", "")
 KG_USER = os.environ.get("KAGGLE_USERNAME", "")
@@ -33,9 +43,16 @@ SLUG = ("artgen-gpu-smoke-" + RUN_TAG)[:50]
 KDIR = "/tmp/kg_smoke"
 OUTDIR = "/tmp/kg_out"
 TS = 15  # seconds between status polls
-WAIT_SECONDS = 240  # 4 minutes: smoke test must stay quick
+WAIT_SECONDS = 720  # 12 minutes: free T4 queue regularly exceeds 4 minutes
 CALL_TIMEOUT = 45  # hard cap per kaggle CLI call
 QUERY_KERNEL = os.environ.get("QUERY_KERNEL", "").strip()
+
+
+def _wait_budget():
+    raw = os.environ.get("GPU_SMOKE_WAIT_SEC", "").strip()
+    if raw.isdigit() and int(raw) >= 30:
+        return int(raw)
+    return WAIT_SECONDS
 
 # Code that runs inside the Kaggle GPU kernel. Kept as a constant so it can be
 # compile-checked without pushing.
@@ -60,18 +77,6 @@ KERNEL_CODE = "\n".join([
     "with open('gpu_ok.txt', 'w') as f:",
     "    f.write(res + chr(10))",
 ]) + "\n"
-
-
-def sh(cmd, timeout=CALL_TIMEOUT, **kw):
-    """run() with a hard timeout; a hung Kaggle call must not stall the job."""
-    try:
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **kw)
-    except subprocess.TimeoutExpired:
-        class _Timeout:
-            returncode = 124
-            stdout = ""
-            stderr = "command timed out after %ss" % timeout
-        return _Timeout()
 
 
 # ---------------------------------------------------------------------------
@@ -125,24 +130,25 @@ def kaggle_setup():
 
 
 def kaggle_auth():
-    p = sh(["kaggle", "kernels", "list", "-m", "--page-size", "1"])
+    ver = kc.cli_version()
+    print("KAGGLE_CLI=" + (ver or "unknown"))
+    p = kc.run(["kernels", "list", "-m", "--page-size", "1"], timeout=CALL_TIMEOUT)
     if p.returncode != 0:
-        # Older CLIs do not know --page-size; retry plain.
-        p = sh(["kaggle", "kernels", "list", "-m"])
+        p = kc.run(["kernels", "list", "-m"], timeout=CALL_TIMEOUT)
     if p.returncode != 0:
-        print("KAGGLE_AUTH=FAIL " + (p.stderr or p.stdout).replace("\n", " ")[:140])
+        detail = " ".join(kc.mask(kc.strip_noise(p.text)).split())[:160]
+        print("KAGGLE_AUTH=FAIL " + detail)
         raise SystemExit(1)
     print("KAGGLE_AUTH=OK")
 
 
 def kaggle_quota():
-    p = sh(["kaggle", "quota"], timeout=45)
-    if p.returncode == 0:
-        for line in p.stdout.splitlines()[:5]:
-            if line.strip():
-                print("KAGGLE_QUOTA=" + line.strip()[:180])
-    else:
+    rows = kc.quota_lines(timeout=CALL_TIMEOUT)
+    if not rows:
         print("KAGGLE_QUOTA=UNAVAILABLE")
+        return
+    for row in rows[:4]:
+        print("KAGGLE_QUOTA=" + row)
 
 
 def kaggle_push():
@@ -172,14 +178,15 @@ def kaggle_push():
 
     cleanup_stale(slug)
 
-    p = sh(["kaggle", "kernels", "push", "-p", KDIR, "--accelerator", ACCEL])
+    p = kc.run(["kernels", "push", "-p", KDIR, "--accelerator", ACCEL], timeout=120)
     if p.returncode != 0:
-        text = (p.stderr or p.stdout).lower()
+        text = kc.strip_noise(p.text).lower()
         if "no such option" in text or "unrecognized" in text:
             # Very old CLI: metadata machine_shape is still set above.
-            p = sh(["kaggle", "kernels", "push", "-p", KDIR])
+            p = kc.run(["kernels", "push", "-p", KDIR], timeout=120)
     if p.returncode != 0:
-        print("KAGGLE_PUSH=FAIL " + (p.stderr or p.stdout).replace("\n", " ")[:160])
+        detail = " ".join(kc.mask(kc.strip_noise(p.text)).split())[:180]
+        print("KAGGLE_PUSH=FAIL " + detail)
         raise SystemExit(1)
     print("KAGGLE_PUSH=OK")
     print("KAGGLE_KERNEL=" + slug)
@@ -188,25 +195,20 @@ def kaggle_push():
 
 
 def kaggle_wait(slug):
-    state = "TIMEOUT"
-    last = ""
-    deadline = time.time() + WAIT_SECONDS
-    next_beat = 0.0
-    while time.time() < deadline:
-        p = sh(["kaggle", "kernels", "status", slug])
-        text = (p.stdout + " " + p.stderr)
-        low = text.lower()
-        last = text.strip().replace("\n", " ")[:300]
-        if "complete" in low:
-            state = "COMPLETE"
-            break
-        if "error" in low or "cancel" in low:
-            state = "ERROR"
-            break
-        if time.time() >= next_beat:
-            print("KAGGLE_WAIT=%ds %s" % (int(WAIT_SECONDS - (deadline - time.time())), last))
-            next_beat = time.time() + 60
-        time.sleep(TS)
+    budget = _wait_budget()
+
+    def beat(elapsed, detail):
+        print("KAGGLE_WAIT=%ds %s" % (elapsed, detail[:300]), flush=True)
+
+    state, last = kc.wait_for(
+        slug, queue_wait=budget, run_wait=budget, poll=TS, timeout=CALL_TIMEOUT,
+        on_beat=beat,
+    )
+    if state.startswith("TIMEOUT"):
+        print("KAGGLE_STATUS=TIMEOUT")
+        print("KAGGLE_WAIT_CAUSE=" + state + " waited=%ds" % budget)
+        print("KAGGLE_RAW_STATUS=" + last)
+        return "TIMEOUT"
     print("KAGGLE_STATUS=" + state)
     if state != "COMPLETE":
         print("KAGGLE_RAW_STATUS=" + last)
@@ -215,26 +217,29 @@ def kaggle_wait(slug):
 
 def kaggle_fetch(slug):
     for attempt in range(3):
-        p = sh(["kaggle", "kernels", "output", slug, "-p", OUTDIR])
+        p = kc.run(["kernels", "output", slug, "-p", OUTDIR], timeout=120)
         if p.returncode == 0:
             break
-        print("KAGGLE_OUTPUT_RETRY=%d %s" % (attempt + 1, (p.stderr or "").replace("\n", " ")[:120]))
+        print("KAGGLE_OUTPUT_RETRY=%d %s"
+              % (attempt + 1, " ".join(kc.strip_noise(p.text).split())[:120]))
         time.sleep(5)
 
 
 def kaggle_diag(slug):
-    # The status call already carried the failure message; also try the log.
-    p = sh(["kaggle", "kernels", "logs", slug], timeout=60)
-    out = (p.stdout or "") + (p.stderr or "")
-    lines = [ln for ln in out.splitlines() if ln.strip()]
-    for ln in lines[-8:]:
-        print("KAGGLE_KERNEL_LOG=" + ln[:220])
+    # 2.x has `kaggle kernels logs`; on 1.x it degrades to '' without noise.
+    logs = kc.kernel_logs(slug, timeout=60)
+    if logs:
+        for ln in logs.splitlines()[-8:]:
+            print("KAGGLE_KERNEL_LOG=" + ln[:220])
+    else:
+        print("KAGGLE_KERNEL_LOG=unavailable")
     kaggle_fetch(slug)
     for name in sorted(os.listdir(OUTDIR)) if os.path.isdir(OUTDIR) else []:
         if name.endswith((".log", ".txt")):
             try:
                 with open(os.path.join(OUTDIR, name), "r", encoding="utf-8", errors="replace") as fh:
-                    tail = [ln for ln in fh.read().splitlines() if ln.strip()][-6:]
+                    tail = [ln for ln in fh.read().splitlines()
+                            if ln.strip() and not kc.is_noise(ln)][-6:]
                 if tail:
                     print("KAGGLE_FILE=" + name + ": " + " | ".join(tail)[:240])
             except Exception:
@@ -244,24 +249,13 @@ def kaggle_diag(slug):
 def cleanup_stale(current_id):
     """Delete leftover QUEUED artgen kernels so they cannot hold a GPU slot.
 
-    A kernel stuck in QUEUED for hours blocks every later push on the account,
-    which is exactly what made the smoke look broken. Running work is untouched.
+    A kernel stuck in QUEUED blocks every later push on the account, which is
+    exactly what made the smoke look broken. `kernels list -v` has no status
+    column in either CLI generation, so each candidate is probed with
+    `kernels status` first; RUNNING work is never touched.
     """
-    import csv
-    import io
-
-    p = sh(["kaggle", "kernels", "list", "-m", "--page-size", "50", "-v"], timeout=60)
-    if p.returncode != 0:
-        return
-    for row in csv.DictReader(io.StringIO(p.stdout)):
-        ref = str(row.get("ref") or row.get("Ref") or "")
-        status = " ".join(str(v) for k, v in row.items() if k and "status" in k.lower())
-        if not ref or ref == current_id or "artgen" not in ref:
-            continue
-        if "queued" not in status.lower():
-            continue
-        d = sh(["kaggle", "kernels", "delete", ref, "--yes"], timeout=45)
-        if d.returncode == 0:
+    for ref in kc.queued_stale_refs(current_id, marker="artgen", max_probe=6):
+        if kc.delete_kernel(ref):
             print("KAGGLE_STALE_DELETED=" + ref.split("/")[-1][:46])
 
 
@@ -315,10 +309,11 @@ def main():
     if state != "COMPLETE":
         kaggle_diag(slug)
         # Leave nothing QUEUED behind: that is what stalled later runs.
-        sh(["kaggle", "kernels", "delete", slug, "--yes"], timeout=45)
+        if kc.delete_kernel(slug):
+            print("KAGGLE_SMOKE_CLEANED=" + slug.split("/")[-1][:46])
         raise SystemExit(1)
     kaggle_verify(slug)
-    if sh(["kaggle", "kernels", "delete", slug, "--yes"], timeout=45).returncode == 0:
+    if kc.delete_kernel(slug):
         print("KAGGLE_SMOKE_CLEANED=" + slug.split("/")[-1][:46])
     print("GPU_SMOKE=DONE")
 
