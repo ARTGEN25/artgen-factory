@@ -457,7 +457,7 @@ def _sdk_client():
     """Authenticated kagglesdk client (read-only diagnostics; no secret printed)."""
     from kaggle.api.kaggle_api_extended import KaggleApi
     return KaggleApi.build_kaggle_client_with_params(
-        args=[], username=KG_USER, password=KG_KEY, api_token="")
+        args=[], username=KG_USER, password=KG_KEY, api_token=None)
 
 
 def quota_detail():
