@@ -62,14 +62,35 @@ except Exception:  # noqa: BLE001
 
 import kaggle_cli as kc
 
+try:
+    import kaggle_session as ks
+except Exception:  # noqa: BLE001 - interactive fallback is optional
+    ks = None
+
 ACCEL = "NvidiaTeslaT4"
-QUEUE_WAIT = int(os.environ.get("KAGGLE_VISUALS_QUEUE_WAIT", "720") or 720)
+GPU_MODE = "enable_gpu"  # flagless push: default T4 x2 (no machine_shape)
 RUN_WAIT = 720            # SDXL stills + a short Blender render (fits 1140s cap)
 POLL_SECONDS = 15
 CALL_TIMEOUT = 45
 MAX_IMAGES = 4
 BLENDER_FRAMES = 72
 BLENDER_DEADLINE = 170    # only start Blender if the stills finished this fast
+
+
+def _env_int(name, default, minimum=1):
+    raw = str(os.environ.get(name) or "").strip()
+    if raw.isdigit() and int(raw) >= minimum:
+        return int(raw)
+    return default
+
+
+# Bounded batch probe: explicit T4 batch kernels have stayed QUEUED for hours
+# (incident: 12-minute wait on an optional Blender shot). Probe only ~45s,
+# delete the queued kernel, then try an interactive T4 session or fail soft.
+BATCH_PROBE_SEC = _env_int(
+    "KAGGLE_VISUALS_BATCH_PROBE_SEC",
+    _env_int("KAGGLE_VISUALS_QUEUE_WAIT", 45))
+QUEUE_WAIT = BATCH_PROBE_SEC
 
 STORYBOARD = os.environ.get("KAGGLE_STORYBOARD", "public/storyboard.json")
 ASSETS = os.environ.get("KAGGLE_OUT_DIR", "public/assets")
@@ -119,6 +140,17 @@ def load_story():
     return story, fmt, [s for s in (story.get("scenes") or []) if isinstance(s, dict)]
 
 
+def _video_ok(path):
+    if not os.path.isfile(path) or os.path.getsize(path) < 4096:
+        return False
+    if vc is not None:
+        try:
+            return bool(vc.validate_video(path))
+        except Exception:
+            return False
+    return True
+
+
 def plan():
     """Return (format, [(scene_index, prompt)], blender or None)."""
     _story, fmt, scenes = load_story()
@@ -138,18 +170,24 @@ def plan():
         try:
             index, _fmt, theme = k3.pick_scene()
             if index is not None:
-                blender = (index, theme)
+                existing = os.path.join(ASSETS, "kaggle_3d.mp4")
+                if _video_ok(existing):
+                    log("KAGGLE_VISUALS_BLENDER_REUSE bytes=%d"
+                        % os.path.getsize(existing))
+                else:
+                    blender = (index, theme)
         except Exception:
             blender = None
     return fmt, missing, blender
 
 
-def blender_payload(theme, width, height):
+def blender_payload(theme, width, height, work_dir="/kaggle/working"):
     """Base64 of kaggle_3d's standalone Blender kernel (reused, not duplicated)."""
     if k3 is None:
         return ""
     try:
-        source = k3.kernel_script(theme, width, height, frames=BLENDER_FRAMES)
+        source = k3.kernel_script(theme, width, height, frames=BLENDER_FRAMES,
+                                  workdir=work_dir)
         return base64.b64encode(source.encode("utf-8")).decode("ascii")
     except Exception as exc:  # noqa: BLE001
         log("KAGGLE_VISUALS_WARN blender_payload:%s" % str(exc)[:100])
@@ -160,6 +198,10 @@ KERNEL_TEMPLATE = r'''
 import base64, json, os, subprocess, sys, time, traceback
 
 SPEC = json.loads(__SPEC_JSON__)
+WORK = SPEC.get("work_dir") or "/kaggle/working"
+if not WORK.startswith("/kaggle/") and not WORK.startswith("/tmp/"):
+    WORK = "/kaggle/working"
+os.makedirs(WORK, exist_ok=True)
 T0 = time.time()
 
 
@@ -211,7 +253,7 @@ def gen_images():
     log("SDXL_READY t=%.0f" % (time.time() - T0))
 
     for item in SPEC.get("images", []):
-        target = "/kaggle/working/hf_scene_%d.png" % int(item["i"])
+        target = WORK + "/hf_scene_%d.png" % int(item["i"])
         try:
             image = pipe(prompt=item["prompt"], num_inference_steps=4,
                          guidance_scale=0.0, width=int(item["w"]),
@@ -237,7 +279,7 @@ def gen_blender():
     if time.time() - T0 > float(SPEC.get("blender_deadline") or 170):
         log("BLENDER_SKIP reason=image_budget")
         return
-    path = "/kaggle/working/blender_job.py"
+    path = WORK + "/blender_job.py"
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(base64.b64decode(payload).decode("utf-8"))
     log("BLENDER_START t=%.0f" % (time.time() - T0))
@@ -258,9 +300,12 @@ try:
 except Exception:
     traceback.print_exc()
 log("KERNEL_EXIT_OK")
-sys.exit(0)
 
 '''
+
+
+def kernel_code(spec):
+    return KERNEL_TEMPLATE.replace("__SPEC_JSON__", repr(json.dumps(spec)))
 
 
 def write_kernel(spec):
@@ -277,7 +322,6 @@ def write_kernel(spec):
         "enable_gpu": "true",
         "enable_tpu": "false",
         "enable_internet": "true",
-        "machine_shape": ACCEL,
         "dataset_sources": [],
         "competition_sources": [],
         "kernel_sources": [],
@@ -285,44 +329,32 @@ def write_kernel(spec):
     with open(os.path.join(KDIR, "kernel-metadata.json"), "w", encoding="utf-8") as fh:
         json.dump(meta, fh, indent=2)
     with open(os.path.join(KDIR, "run.py"), "w", encoding="utf-8") as fh:
-        fh.write(KERNEL_TEMPLATE.replace("__SPEC_JSON__", repr(json.dumps(spec))))
+        fh.write(kernel_code(spec))
     return slug
 
 
 def push(slug):
-    proc = kc.run(["kernels", "push", "-p", KDIR, "--accelerator", ACCEL], timeout=150)
-    if proc.returncode != 0:
-        text = kc.strip_noise(proc.text).lower()
-        if "no such option" in text or "unrecognized" in text or "unknown option" in text:
-            proc = kc.run(["kernels", "push", "-p", KDIR], timeout=150)
-    if proc.returncode == 0:
+    proc = kc.run(["kernels", "push", "-p", KDIR], timeout=150)
+    text = kc.strip_noise(proc.text)
+    low = text.lower()
+    rejected = ("maximum batch" in low or "kernel push error" in low)
+    if proc.returncode == 0 and not rejected:
         return True, ""
-    lines = [ln.strip() for ln in kc.strip_noise(proc.text).splitlines() if ln.strip()]
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     return False, " | ".join(lines[-3:])[:220]
 
 
-def wait_for(slug):
-    started = time.time()
-    state = "TIMEOUT_QUEUE"
-    running_at = 0.0
-    last = ""
-    while True:
-        raw_state, detail = kc.kernel_status(slug, timeout=CALL_TIMEOUT)
-        last = detail[:240]
-        now = time.time()
-        if raw_state == "COMPLETE":
-            return "COMPLETE", last
-        if raw_state in ("ERROR", "CANCEL"):
-            return "ERROR", last
-        if raw_state == "RUNNING" and not running_at:
-            running_at = now
-            log("KAGGLE_VISUALS_RUNNING after_queue=%ds" % int(now - started))
-        if running_at:
-            if now - running_at > RUN_WAIT:
-                return "TIMEOUT_RUN", last
-        elif now - started > QUEUE_WAIT:
-            return "TIMEOUT_QUEUE", last
-        time.sleep(POLL_SECONDS)
+def wait_for(slug, queue_wait=None, run_wait=None, clock=time.time,
+             sleep=time.sleep):
+    """Bounded wait (default 45s QUEUED probe) with injectable clock."""
+    qwait = BATCH_PROBE_SEC if queue_wait is None else int(queue_wait)
+    rwait = RUN_WAIT if run_wait is None else int(run_wait)
+    state, last = kc.wait_for(slug, queue_wait=qwait, run_wait=rwait,
+                              poll=POLL_SECONDS, timeout=CALL_TIMEOUT,
+                              clock=clock, sleep=sleep)
+    if state == "CANCEL":
+        state = "ERROR"
+    return state, last
 
 
 def download(slug):
@@ -390,10 +422,63 @@ def record_route(route, images, blender_ok):
         pass
 
 
+def _cleanup_batch(slug):
+    if kc.delete_kernel(slug, timeout=60):
+        log("KAGGLE_3D_CLEANED %s" % slug.split("/")[-1][:46])
+
+
+def _session_slug():
+    suffix = "-s"
+    budget = max(1, 60 - len(KG_USER) - 1)
+    base = SLUG[:max(1, budget - len(suffix))]
+    return KG_USER + "/" + (base + suffix)[:budget]
+
+
+def _interactive_generate(spec, fmt, blender, width, height):
+    """Run images/Blender in an interactive T4 session after the queue probe."""
+    if ks is None:
+        log("KAGGLE_VISUALS_INTERACTIVE_SKIP reason=session_module_missing")
+        return 0, False
+    workdir = "/tmp/artgen_vis_sess"
+    it_spec = dict(spec)
+    it_spec["work_dir"] = workdir
+    if blender is not None and k3 is not None:
+        it_spec["blender_b64"] = blender_payload(
+            blender[1], width, height, work_dir=workdir)
+    try:
+        code = kernel_code(it_spec)
+        code += ks.emit_artifact_footer(workdir, ("hf_scene_*.png", "blender*.mp4"))
+    except Exception as exc:  # noqa: BLE001
+        log("KAGGLE_VISUALS_INTERACTIVE_PREP_WARN %s" % str(exc)[:100])
+        return 0, False
+    ok, output = ks.run_interactive(
+        code, _session_slug(), label="KAGGLE_VISUALS_SESSION")
+    if not ok:
+        log("KAGGLE_VISUALS_INTERACTIVE_FAIL reason=exec_or_session")
+        return 0, False
+    try:
+        files = ks.parse_artifacts(output)
+        shutil.rmtree(OUTDIR, ignore_errors=True)
+        os.makedirs(OUTDIR, exist_ok=True)
+        written = ks.write_artifacts(files, OUTDIR)
+    except Exception as exc:  # noqa: BLE001
+        log("KAGGLE_VISUALS_INTERACTIVE_PARSE_WARN %s" % str(exc)[:100])
+        return 0, False
+    log("KAGGLE_VISUALS_INTERACTIVE_FILES count=%d" % len(written))
+    if not written:
+        return 0, False
+    return harvest(fmt)
+
+
 def main():
     fmt, missing, blender = plan()
     if not missing and blender is None:
         return skip("nothing_to_do")
+    if not missing and blender is not None and \
+            str(os.environ.get("STAGE") or "").strip() == "build_only":
+        # Optional Blender must never hold up a build_only restore whose
+        # required visuals are already valid.
+        return skip("blender_optional_build_only")
     if not KG_USER or not KG_KEY:
         return skip("no_kaggle_creds")
 
@@ -411,7 +496,7 @@ def main():
         spec["blender_b64"] = blender_payload(blender[1], width, height)
 
     log("KAGGLE_VISUALS_PLAN images=%d blender=%s format=%s size=%dx%d accel=%s"
-        % (len(missing), "yes" if blender else "no", fmt, width, height, ACCEL))
+        % (len(missing), "yes" if blender else "no", fmt, width, height, GPU_MODE))
 
     try:
         k3.kaggle_setup()
@@ -436,16 +521,20 @@ def main():
     state, last = wait_for(slug)
     log("KAGGLE_VISUALS_STATE %s %s" % (state, last[:160]))
 
-    got_outputs = download(slug)
     images = blender_ok = 0
-    if got_outputs:
-        images, blender_ok = harvest(fmt)
+    if state == "TIMEOUT_QUEUE":
+        log("KAGGLE_VISUALS_BATCH=QUEUED waited=%ds" % BATCH_PROBE_SEC)
+        _cleanup_batch(slug)
+        images, blender_ok = _interactive_generate(
+            spec, fmt, blender, width, height)
     else:
-        log("KAGGLE_VISUALS_WARN output_download_failed")
-
-    # Clean up immediately: a leftover kernel holds the account's only slot.
-    if kc.delete_kernel(slug, timeout=60):
-        log("KAGGLE_3D_CLEANED %s" % slug.split("/")[-1][:46])
+        got_outputs = download(slug)
+        if got_outputs:
+            images, blender_ok = harvest(fmt)
+        else:
+            log("KAGGLE_VISUALS_WARN output_download_failed")
+        # Clean up immediately: a leftover kernel holds the account's only slot.
+        _cleanup_batch(slug)
 
     route = "GONE"
     if images and blender_ok:

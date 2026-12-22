@@ -24,16 +24,36 @@ if HERE not in sys.path:
 
 import kaggle_cli as kc
 
+try:
+    import kaggle_session as ks
+except Exception:  # noqa: BLE001 - interactive fallback is optional
+    ks = None
+
 STORYBOARD = os.environ.get("KAGGLE_STORYBOARD", "public/storyboard.json")
 ASSETS = os.environ.get("KAGGLE_OUT_DIR", "public/assets")
 KG_USER = os.environ.get("KAGGLE_USERNAME", "").strip()
 KG_KEY = os.environ.get("KAGGLE_KEY", "").strip()
 
 ACCEL = "NvidiaTeslaT4"
-QUEUE_WAIT = int(os.environ.get("KAGGLE_3D_QUEUE_WAIT", "720") or 720)
+GPU_MODE = "enable_gpu"  # flagless push: default T4 x2 (no machine_shape)
 RUN_WAIT = 720              # once RUNNING, Blender installs + renders 72 frames
 CALL_TIMEOUT = 45           # one hung CLI call may not eat the whole budget
 POLL_SECONDS = 15
+
+
+def _env_int(name, default, minimum=1):
+    raw = str(os.environ.get(name) or "").strip()
+    if raw.isdigit() and int(raw) >= minimum:
+        return int(raw)
+    return default
+
+
+# Bounded batch probe: explicit-T4 batch kernels have stayed QUEUED for hours.
+# Probe only ~45s, then delete the queued kernel and run in an interactive T4.
+BATCH_PROBE_SEC = _env_int(
+    "KAGGLE_3D_BATCH_PROBE_SEC",
+    _env_int("KAGGLE_3D_QUEUE_WAIT", 45))
+QUEUE_WAIT = BATCH_PROBE_SEC
 
 THEMES = ("solar_planets", "neutron_star", "3d_orbit", "3d_stat_towers",
           "3d_galaxy", "3d_monolith")
@@ -127,7 +147,7 @@ def pick_scene():
 # Kaggle kernel payload. Blender is installed inside the kernel; nothing here
 # runs on the GitHub runner.
 # ---------------------------------------------------------------------------
-def kernel_script(theme, width, height, frames=72):
+def kernel_script(theme, width, height, frames=72, workdir="/kaggle/working"):
     return r'''
 import glob, json, os, re, subprocess, sys, tarfile, urllib.request
 
@@ -136,7 +156,8 @@ WIDTH = %(width)d
 HEIGHT = %(height)d
 FRAMES = %(frames)d
 FPS = 24
-OUT = "/kaggle/working/blender_3d.mp4"
+WORK = %(work)r
+OUT = WORK + "/blender_3d.mp4"
 
 
 def log(msg):
@@ -188,6 +209,7 @@ from mathutils import Vector
 W, H, FRAMES = %(width)d, %(height)d, %(frames)d
 THEME = %(theme)r
 FPS = %(fps)d
+WORK = %(work)r
 
 scene = bpy.context.scene
 scene.render.engine = "CYCLES"
@@ -214,7 +236,7 @@ scene.render.image_settings.file_format = "FFMPEG"
 scene.render.ffmpeg.format = "MPEG4"
 scene.render.ffmpeg.codec = "H264"
 scene.render.ffmpeg.constant_rate_factor = "HIGH"
-scene.render.filepath = "/kaggle/working/blender_3d"
+scene.render.filepath = WORK + "/blender_3d"
 
 # Dark space world with a cool gradient feel.
 world = bpy.data.worlds.new("Space")
@@ -340,7 +362,8 @@ def main():
         sys.exit(1)
     log("BLENDER_BIN " + blender)
 
-    script_path = "/kaggle/working/render_3d.py"
+    os.makedirs(WORK, exist_ok=True)
+    script_path = WORK + "/render_3d.py"
     with open(script_path, "w") as fh:
         fh.write(BLENDER_SCRIPT)
 
@@ -355,17 +378,18 @@ def main():
 
     # Blender names movie output "<filepath><start>-<end>.mp4", so the frame
     # range in the name changes whenever we tune the shot: glob, never hardcode.
-    made = sorted(glob.glob("/kaggle/working/blender_3d*.mp4"))
+    made = sorted(glob.glob(WORK + "/blender_3d*.mp4"))
     for candidate in made:
         if os.path.getsize(candidate) > 4096:
             log("KAGGLE_3D_RENDERED bytes=%%d file=%%s"
                 %% (os.path.getsize(candidate), os.path.basename(candidate)))
             return 0
-    log("KAGGLE_3D_RENDER_FAIL files=%%s" %% repr(sorted(os.listdir("/kaggle/working"))[:12]))
+    log("KAGGLE_3D_RENDER_FAIL files=%%s" %% repr(sorted(os.listdir(WORK))[:12]))
     sys.exit(1)
 
 main()
-''' % {"theme": theme, "width": width, "height": height, "frames": frames, "fps": 24}
+''' % {"theme": theme, "width": width, "height": height, "frames": frames,
+       "fps": 24, "work": workdir}
 
 
 def write_kernel(theme, width, height):
@@ -382,7 +406,6 @@ def write_kernel(theme, width, height):
         "enable_gpu": "true",
         "enable_tpu": "false",
         "enable_internet": "true",
-        "machine_shape": ACCEL,
         "dataset_sources": [],
         "competition_sources": [],
         "kernel_sources": [],
@@ -473,6 +496,55 @@ def kaggle_setup():
     os.chmod(path, 0o600)
 
 
+def wait_for(slug, queue_wait=None, run_wait=None, clock=time.time,
+             sleep=time.sleep):
+    """Bounded wait (default 45s QUEUED probe) with injectable clock for tests."""
+    qwait = BATCH_PROBE_SEC if queue_wait is None else int(queue_wait)
+    rwait = RUN_WAIT if run_wait is None else int(run_wait)
+    return kc.wait_for(slug, queue_wait=qwait, run_wait=rwait,
+                       poll=POLL_SECONDS, timeout=CALL_TIMEOUT,
+                       clock=clock, sleep=sleep)
+
+
+def _session_slug():
+    suffix = "-s"
+    budget = max(1, 60 - len(KG_USER) - 1)
+    base = SLUG[:max(1, budget - len(suffix))]
+    return KG_USER + "/" + (base + suffix)[:budget]
+
+
+def _interactive_render(theme, width, height, started):
+    """Run the Blender kernel in an interactive T4 session after queue timeout."""
+    if ks is None:
+        log("KAGGLE_3D_INTERACTIVE_SKIP reason=session_module_missing")
+        return ""
+    workdir = "/tmp/artgen_3d_sess"
+    code = kernel_script(theme, width, height, workdir=workdir)
+    try:
+        code += ks.emit_artifact_footer(workdir, ("blender_3d*.mp4",))
+    except Exception:
+        pass
+    ok, output = ks.run_interactive(
+        code, _session_slug(), label="KAGGLE_3D_SESSION")
+    if not ok:
+        log("KAGGLE_3D_INTERACTIVE_FAIL reason=exec_or_session")
+        return ""
+    try:
+        files = ks.parse_artifacts(output)
+        shutil.rmtree(OUTDIR, ignore_errors=True)
+        os.makedirs(OUTDIR, exist_ok=True)
+        written = ks.write_artifacts(files, OUTDIR)
+    except Exception as exc:  # noqa: BLE001
+        log("KAGGLE_3D_INTERACTIVE_PARSE_WARN %s" % str(exc)[:100])
+        return ""
+    log("KAGGLE_3D_INTERACTIVE_FILES count=%d" % len(written))
+    for path in written:
+        name = os.path.basename(path)
+        if name.endswith(".mp4") and "blender" in name:
+            return path
+    return ""
+
+
 def main():
     index, fmt, theme = pick_scene()
     if index is None:
@@ -480,9 +552,14 @@ def main():
     if not KG_USER or not KG_KEY:
         return skip("no_kaggle_creds")
 
+    existing = os.path.join(ASSETS, "kaggle_3d.mp4")
+    if ffprobe_ok(existing):
+        log("KAGGLE_3D=OK reused=1 bytes=%d" % os.path.getsize(existing))
+        return 0
+
     width, height = (720, 1280) if fmt == "9:16" else (1280, 720)
     log("KAGGLE_3D scene=%d format=%s theme=%s size=%dx%d accel=%s"
-        % (index, fmt, theme, width, height, ACCEL))
+        % (index, fmt, theme, width, height, GPU_MODE))
 
     kaggle_setup()
     slug = write_kernel(theme, width, height)
@@ -492,45 +569,35 @@ def main():
         log("KAGGLE_3D_CLEANUP_WARN %s" % str(exc)[:100])
 
     started = time.time()
-    push = kc.run(["kernels", "push", "-p", KDIR, "--accelerator", ACCEL], timeout=120)
-    if push.returncode != 0:
-        text = kc.strip_noise(push.text).lower()
-        if "no such option" in text or "unrecognized" in text:
-            push = kc.run(["kernels", "push", "-p", KDIR], timeout=120)
-    if push.returncode != 0:
-        err = kc.mask(kc.strip_noise(push.text))
+    push = kc.run(["kernels", "push", "-p", KDIR], timeout=120)
+    text = kc.strip_noise(push.text)
+    low = text.lower()
+    rejected = ("maximum batch" in low or "kernel push error" in low)
+    if push.returncode != 0 or rejected:
+        err = kc.mask(text)
         lines = [line.strip() for line in err.splitlines() if line.strip()]
         detail = " | ".join(lines[-3:])[:220]
         if "authentication required" in err.lower() or "kaggle_api_token" in err.lower():
             return skip("kaggle_auth_unavailable:%s" % detail[:140])
         return skip("push_failed:%s" % detail)
 
-    state = "TIMEOUT_QUEUE"
-    last = ""
-    running_at = 0.0
-    while True:
-        raw_state, detail = kc.kernel_status(slug, timeout=CALL_TIMEOUT)
-        last = detail[:260]
-        now = time.time()
-        if raw_state == "COMPLETE":
-            state = "COMPLETE"
-            break
-        if raw_state in ("ERROR", "CANCEL"):
-            state = "ERROR"
-            break
-        if raw_state == "RUNNING" and not running_at:
-            running_at = now
-            log("KAGGLE_3D_RUNNING after_queue=%ds" % int(now - started))
-        if running_at:
-            # A real render is running: give Blender its own budget.
-            if now - running_at > RUN_WAIT:
-                state = "TIMEOUT_RUN"
-                break
-        elif now - started > QUEUE_WAIT:
-            state = "TIMEOUT_QUEUE"
-            log("KAGGLE_3D_QUEUE_TIMEOUT waited=%ds" % int(now - started))
-            break
-        time.sleep(POLL_SECONDS)
+    state, last = wait_for(slug)
+    last = (last or "")[:260]
+    log("KAGGLE_3D_STATE %s waited=%ds" % (state, int(time.time() - started)))
+
+    if state == "TIMEOUT_QUEUE":
+        log("KAGGLE_3D_BATCH=QUEUED waited=%ds" % BATCH_PROBE_SEC)
+        if kc.delete_kernel(slug, timeout=45):
+            log("KAGGLE_3D_BATCH_CLEANED %s" % slug.split("/")[-1][:46])
+        dest = _interactive_render(theme, width, height, started)
+        if dest and ffprobe_ok(dest):
+            os.makedirs(ASSETS, exist_ok=True)
+            target = os.path.join(ASSETS, "kaggle_3d.mp4")
+            shutil.copyfile(dest, target)
+            log("KAGGLE_3D=OK scene=%d bytes=%d seconds=%.0f exec=interactive"
+                % (index, os.path.getsize(target), time.time() - started))
+            return 0
+        return skip("interactive_no_output")
 
     if state != "COMPLETE":
         tail = kernel_log_tail(slug)
@@ -539,7 +606,7 @@ def main():
         queue_state = recent_states()
         if queue_state:
             log("KAGGLE_3D_QUEUE %s" % queue_state)
-        if state == "ERROR":
+        if state in ("ERROR", "CANCEL"):
             files = kc.run(["kernels", "output", slug, "-p", OUTDIR], timeout=120)
             found = []
             for root, _dirs, names in os.walk(OUTDIR):

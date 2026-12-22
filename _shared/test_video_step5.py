@@ -625,6 +625,97 @@ def test_proof4c_site_timeout_bounded_and_stock_route():
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_proof4e_checkpoint_reuse_skips_sourcing():
+    """build_only restore with valid visuals must not re-source anything."""
+    with EnvGuard():
+        tmp = tempfile.mkdtemp(prefix="step5_reuse_")
+        try:
+            work, out, story_path = _storyboard(tmp)
+            story = {
+                "title": "Restored topic",
+                "format": "9:16",
+                "scenes": [
+                    {"text": "One", "visual_prompt": "A cosmic nebula"},
+                    {"text": "Two", "visual_prompt": "A glowing star"},
+                    {"text": "Three", "visual_prompt": "A ringed planet"},
+                ],
+            }
+            story_path.write_text(json.dumps(story, indent=2), encoding="utf-8")
+            for index in range(3):
+                path = out / "assets" / ("hf_scene_%d.png" % index)
+                _write_bytes(path)
+            # Mixed media.src + hf_scene_<i>.png assets must both be reused.
+            (out / "assets" / "hf_scene_1.png").unlink()
+            media_path = out / "assets" / "restored_scene_1.png"
+            _write_bytes(media_path)
+            story["scenes"][1]["media"] = {"type": "image",
+                                           "src": "assets/restored_scene_1.png"}
+            story_path.write_text(json.dumps(story, indent=2), encoding="utf-8")
+
+            env = FakeEnv()
+            diag = Path(tmp) / "diag.json"
+            result_json = Path(tmp) / "result.json"
+            res = asset_sourcing.run_job(
+                work_dir=str(work), out_dir=str(out), storyboard_path=str(story_path),
+                topic="Restored topic", style="3D Pixar-style cinematic", aspect="9:16",
+                hooks=env.hooks(), diag_path=str(diag), result_json=str(result_json),
+                reuse_existing=True,
+            )
+            assert res["ok"] is True, res
+            assert res["route"] == "checkpoint" and res["gpu_route"] == "checkpoint", res
+            assert res["asset_sources"] == {"checkpoint": 3}, res
+            assert res["reused"] is True and res["reuse_count"] == 3, res
+            assert res["reuse_scenes"] == [0, 1, 2], res
+            assert any(a.get("tier") == "checkpoint" and a.get("ok") is True
+                       for a in res["attempts"]), res["attempts"]
+            assert env.count("validate_image") == 3, env.events
+            _assert_never_called(env, (
+                "list_assets", "download_asset", "upload_asset", "get_ledger",
+                "pick_site", "consume_credit", "generate_web_ai", "run_hf",
+                "run_kaggle", "run_stock", "run_procedural",
+            ))
+            diag_data = json.loads(diag.read_text(encoding="utf-8"))
+            assert diag_data["gpu_route"] == "checkpoint", diag_data
+            assert diag_data["asset_route"] == "checkpoint", diag_data
+            assert diag_data["asset_sources"] == {"checkpoint": 3}, diag_data
+            assert diag_data["cache_hits"] == 0 and diag_data["web_ai_hits"] == 0, diag_data
+            payload = json.loads(result_json.read_text(encoding="utf-8"))
+            assert payload["route"] == "checkpoint", payload
+
+            # A missing/corrupt restored visual must fall through to sourcing.
+            (out / "assets" / "restored_scene_1.png").write_bytes(b"BROKEN_" + b"x" * 64)
+            env2 = FakeEnv()
+            hf_path = _write_bytes(out / "assets" / "hf_new.png")
+            env2.set_handler("run_hf",
+                             lambda req: {"ok": True, "path": hf_path, "kind": "image"})
+            res2 = asset_sourcing.source_asset(
+                topic="Restored topic", style="3D Pixar-style cinematic", aspect="9:16",
+                prompt="A glowing star", work_dir=str(work), out_dir=str(out),
+                storyboard_path=str(story_path), hooks=env2.hooks(),
+                cache_write=False, reuse_existing=True,
+            )
+            assert res2["route"] != "checkpoint", res2
+            assert res2["route"] == "hf_zerogpu", res2
+            assert env2.count("run_hf") == 1, env2.events
+            assert env2.count("validate_image") >= 3, env2.events
+            _assert_never_called(env2, ("generate_web_ai", "run_kaggle",
+                                        "run_stock", "run_procedural"))
+
+            # Without the reuse flag the normal routing pipeline still runs.
+            env3 = FakeEnv()
+            env3.set_handler("run_hf",
+                             lambda req: {"ok": True, "path": hf_path, "kind": "image"})
+            res3 = asset_sourcing.run_job(
+                work_dir=str(work), out_dir=str(out), storyboard_path=str(story_path),
+                topic="Restored topic", style="3D Pixar-style cinematic", aspect="9:16",
+                hooks=env3.hooks(), reuse_existing=False,
+            )
+            assert res3["route"] == "hf_zerogpu", res3
+            assert env3.count("run_hf") == 1 and env3.count("list_assets") == 1, env3.events
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_proof4d_static_contracts():
     # Never delete the upstream fallback executors.
     for name in ("hf_visuals.py", "kaggle_visuals.py", "stock_media.py",
@@ -638,7 +729,8 @@ def test_proof4d_static_contracts():
                   "gpu_route", "cache_hits", "web_ai_hits", "asset_sources",
                   "LADDER_ACTIONS", "02_VIDEO_ASSET_SOURCING_CONTEXT",
                   "hf_visuals.py", "kaggle_visuals.py", "stock_media.py",
-                  "procedural_fallback.py", "video_assets"):
+                  "procedural_fallback.py", "video_assets",
+                  "--reuse-existing", "reuse_existing", "\"route\": \"checkpoint\""):
         assert token in src, token
 
     hf = (HERE / "hf_visuals.py").read_text(encoding="utf-8")
@@ -649,7 +741,9 @@ def test_proof4d_static_contracts():
     build = (HERE / "video_build.sh").read_text(encoding="utf-8")
     for token in ("asset_sourcing.py", "ASSET_SOURCING_", "ROUTER_ROUTE",
                   "ROUTER_GPU_ROUTE", "PROCEDURAL_TIMEOUT_SEC", "GPU_ROUTE",
-                  "cache_hits", "web_ai_hits", "asset_sources"):
+                  "cache_hits", "web_ai_hits", "asset_sources",
+                  "--reuse-existing", "ROUTER_REUSED_CHECKPOINT",
+                  "checkpoint_assets_reused", "skip reason=checkpoint_assets_reused"):
         assert token in build, token
 
     wf = (ROOT / ".github" / "workflows" / "video-studio.yml").read_text(encoding="utf-8")
@@ -702,6 +796,8 @@ def main():
          test_proof4b_cp_paused_zero_hang),
         ("proof4c site timeout bounded + stock route",
          test_proof4c_site_timeout_bounded_and_stock_route),
+        ("proof4e checkpoint reuse skips sourcing",
+         test_proof4e_checkpoint_reuse_skips_sourcing),
         ("proof4d static contracts", test_proof4d_static_contracts),
     ]
     failed = 0

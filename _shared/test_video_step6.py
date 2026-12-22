@@ -368,11 +368,16 @@ def test_video_build_preview_and_progress_static():
         'PREVIEW_ONLY="${PREVIEW_ONLY:-0}"',
         'STAGE="${STAGE:-edit_only}"',
         "progress_emit()",
-        "progress_emit asset_sourcing 1 4",
-        "progress_emit storyboard_preview 2 4",
-        "progress_emit assemble_preview 3 4",
-        "progress_emit final_render 4 4",
+        "progress_emit storyboard_preview 1 4 storyboard_preview fast",
+        "progress_emit final_render 1 4 final_render fast",
+        "progress_emit asset_sourcing 1 4 asset_sourcing fast",
+        "progress_emit storyboard_preview 2 4 storyboard_preview fast",
+        "progress_emit final_render 2 4 final_render fast",
+        "progress_emit assemble_preview 3 4 assemble_preview fast",
+        "progress_emit final_render 4 4 final_render fast",
         'if [ "${PREVIEW_ONLY:-0}" = "1" ]; then',
+        'elif [ "${STAGE:-edit_only}" = "build_only" ]; then',
+        'if [ "${STAGE:-edit_only}" = "build_only" ]; then',
         "video_assemble.py assemble --preview --preview-out out/preview.mp4",
         "VIDEO_PREVIEW_OK",
         "learn.py",
@@ -382,6 +387,13 @@ def test_video_build_preview_and_progress_static():
         "VIDEO_BUILD_OK",
     ):
         assert token in src, token
+    # build_only must never label its restore/preview run as asset_sourcing.
+    first_stage = src.index("progress_emit storyboard_preview 1 4")
+    build_branch = src.index('elif [ "${STAGE:-edit_only}" = "build_only" ]')
+    build_label = src.index("progress_emit final_render 1 4")
+    asset_label = src.index("progress_emit asset_sourcing 1 4")
+    assert first_stage < build_branch < build_label < asset_label, (
+        first_stage, build_branch, build_label, asset_label)
     preview_idx = src.index('if [ "${PREVIEW_ONLY:-0}" = "1" ]; then')
     preview_exit = src.index("exit 0", preview_idx)
     final_idx = src.index("progress_emit final_render 4 4")
@@ -496,6 +508,156 @@ def test_workflow_step6_contract():
     assert pin.stdout.strip() == RUNNER_PIN, pin.stdout.strip()
 
 
+def test_kaggle_bounded_queue_and_fallback():
+    """QUEUED probes must be short (45s), flagless, and clean up + fail soft."""
+    import kaggle_cli as kc
+    import kaggle_3d as k3
+    import kaggle_visuals as kv
+
+    assert kv.GPU_MODE == "enable_gpu" and k3.GPU_MODE == "enable_gpu"
+    assert kv.BATCH_PROBE_SEC == 45 and kv.QUEUE_WAIT == 45, kv.BATCH_PROBE_SEC
+    assert k3.BATCH_PROBE_SEC == 45 and k3.QUEUE_WAIT == 45, k3.BATCH_PROBE_SEC
+    for name in ("kaggle_visuals.py", "kaggle_3d.py"):
+        source = (HERE / name).read_text(encoding="utf-8")
+        assert '"machine_shape": ACCEL' not in source, name
+        assert '"--accelerator", ACCEL' not in source, name
+        assert "BATCH_PROBE_SEC" in source and "kaggle_session" in source, name
+        assert "maximum batch" in source and "kernel push error" in source, name
+
+    wf = (ROOT / ".github" / "workflows" / "video-studio.yml").read_text(
+        encoding="utf-8")
+    assert wf.count("cp _shared/kaggle_session.py /tmp/video_work/kaggle_session.py") == 2
+    assert "websocket-client" in wf
+
+    # Bounded wait: injected clock never sleeps past the 45s probe (+poll).
+    now = {"t": 1000.0}
+
+    def clock():
+        return now["t"]
+
+    def fake_sleep(sec):
+        now["t"] += float(sec)
+
+    orig_status = kc.kernel_status
+    kc.kernel_status = lambda slug, timeout=45: ("QUEUED", "QUEUED")
+    try:
+        for mod in (kv, k3):
+            now["t"] = 1000.0
+            state, _last = mod.wait_for("tester/artgen-test", clock=clock,
+                                        sleep=fake_sleep)
+            elapsed = now["t"] - 1000.0
+            assert state == "TIMEOUT_QUEUE", (mod.__name__, state)
+            assert elapsed <= mod.BATCH_PROBE_SEC + mod.POLL_SECONDS, elapsed
+            assert elapsed < 120, elapsed
+    finally:
+        kc.kernel_status = orig_status
+
+    # Flagless push rejection (even rc=0) must be detected as a failure.
+    orig_run = kc.run
+
+    class _Proc:
+        returncode = 0
+        stdout = ""
+        text = "Kernel push error: maximum batch GPU session count reached"
+
+    seen = []
+
+    def fake_run(args, timeout=30):
+        seen.append(list(args))
+        return _Proc()
+
+    kc.run = fake_run
+    try:
+        ok, detail = kv.push("tester/artgen-vis")
+        assert ok is False and "maximum batch" in detail.lower(), detail
+        assert all("--accelerator" not in a for a in seen), seen
+    finally:
+        kc.run = orig_run
+
+    # write_kernel metadata: enable_gpu only, never machine_shape.
+    tmp = tempfile.mkdtemp(prefix="step6_kaggle_meta_")
+    saved = (k3.KDIR, k3.OUTDIR, k3.KG_USER, kv.KDIR, kv.OUTDIR, kv.KG_USER)
+    try:
+        k3.KDIR = os.path.join(tmp, "k3d")
+        k3.OUTDIR = os.path.join(tmp, "k3d_out")
+        k3.KG_USER = "tester"
+        k3.write_kernel("3d_orbit", 720, 1280)
+        meta = json.loads(Path(k3.KDIR, "kernel-metadata.json").read_text(
+            encoding="utf-8"))
+        assert meta.get("enable_gpu") == "true" and "machine_shape" not in meta, meta
+        src = Path(k3.KDIR, "render.py").read_text(encoding="utf-8")
+        assert "WORK = " in src and "/kaggle/working/blender_3d" not in src, src[:400]
+        kv.KDIR = os.path.join(tmp, "kvis")
+        kv.OUTDIR = os.path.join(tmp, "kvis_out")
+        kv.KG_USER = "tester"
+        kv.write_kernel({"images": [{"i": 0, "prompt": "x", "w": 576, "h": 1024}],
+                         "blender_b64": "", "blender_deadline": 170})
+        meta = json.loads(Path(kv.KDIR, "kernel-metadata.json").read_text(
+            encoding="utf-8"))
+        assert meta.get("enable_gpu") == "true" and "machine_shape" not in meta, meta
+        src = Path(kv.KDIR, "run.py").read_text(encoding="utf-8")
+        assert "sys.exit(0)" not in src, "interactive footer must be reachable"
+    finally:
+        k3.KDIR, k3.OUTDIR, k3.KG_USER, kv.KDIR, kv.OUTDIR, kv.KG_USER = saved
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # QUEUED batch timeout: delete the queued kernel, then fail soft quickly.
+    events = []
+    saved_kv = {
+        "plan": kv.plan, "write_kernel": kv.write_kernel, "push": kv.push,
+        "wait_for": kv.wait_for, "record_route": kv.record_route,
+        "interactive": kv._interactive_generate,
+        "KG_USER": kv.KG_USER, "KG_KEY": kv.KG_KEY,
+        "setup": k3.kaggle_setup, "cleanup_stale": k3.cleanup_stale,
+        "delete_kernel": kc.delete_kernel,
+    }
+    kv.KG_USER = "tester"
+    kv.KG_KEY = "test-key"
+    kv.plan = lambda: ("9:16", [(0, "cosmic still")], None)
+    kv.write_kernel = lambda spec: "tester/artgen-vis-test"
+    kv.push = lambda slug: (True, "")
+    kv.wait_for = lambda slug: ("TIMEOUT_QUEUE", "QUEUED")
+    k3.kaggle_setup = lambda: None
+    k3.cleanup_stale = lambda slug: 0
+
+    def fake_delete(slug, timeout=60):
+        events.append(("delete", slug))
+        return True
+
+    def fake_interactive(spec, fmt, blender, width, height):
+        events.append(("interactive", len(spec["images"])))
+        return 0, False
+
+    def fake_record(route, images, blender_ok):
+        events.append(("route", route, images, bool(blender_ok)))
+
+    kc.delete_kernel = fake_delete
+    kv._interactive_generate = fake_interactive
+    kv.record_route = fake_record
+    try:
+        os.environ["KAGGLE_USERNAME"] = "tester"
+        os.environ["KAGGLE_KEY"] = "test-key"
+        rc = kv.main()
+        assert rc == 0, rc
+        assert events[0] == ("delete", "tester/artgen-vis-test"), events
+        assert events[1] == ("interactive", 1), events
+        assert events[2][0] == "route" and events[2][1] == "NONE", events
+    finally:
+        kv.plan = saved_kv["plan"]
+        kv.write_kernel = saved_kv["write_kernel"]
+        kv.push = saved_kv["push"]
+        kv.wait_for = saved_kv["wait_for"]
+        kv.record_route = saved_kv["record_route"]
+        kv._interactive_generate = saved_kv["interactive"]
+        kv.KG_USER = saved_kv["KG_USER"]
+        kv.KG_KEY = saved_kv["KG_KEY"]
+        k3.kaggle_setup = saved_kv["setup"]
+        k3.cleanup_stale = saved_kv["cleanup_stale"]
+        kc.delete_kernel = saved_kv["delete_kernel"]
+        os.environ.pop("KAGGLE_USERNAME", None)
+        os.environ.pop("KAGGLE_KEY", None)
+
+
 def main():
     tests = [
         ("step6 preview constants + dims", test_preview_constants_dims),
@@ -505,6 +667,7 @@ def main():
         ("step6 learn_select.py --domain filtering", test_learn_select_domain_filters),
         ("step6 learn_sync.py --domain video mocked", test_learn_sync_domains_mocked),
         ("step6 video_build preview/progress static", test_video_build_preview_and_progress_static),
+        ("step6 kaggle bounded queue + fallback", test_kaggle_bounded_queue_and_fallback),
         ("step6 workflow async approval contract", test_workflow_step6_contract),
     ]
     failed = 0

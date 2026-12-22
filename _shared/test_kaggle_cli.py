@@ -446,6 +446,15 @@ def test_static_contracts():
     assert "kaggle<2" not in smoke_wf and "kaggle<2" not in video_wf, "old kaggle<2 pin is back"
     assert video_wf.count("cp _shared/kaggle_cli.py /tmp/video_work/kaggle_cli.py") == 2, \
         "both video work dirs must copy kaggle_cli.py"
+    assert video_wf.count("cp _shared/kaggle_session.py /tmp/video_work/kaggle_session.py") == 2, \
+        "both video work dirs must copy kaggle_session.py"
+    assert "websocket-client" in video_wf, \
+        "video-studio.yml must install websocket-client for interactive fallback"
+    for name in ("kaggle_visuals.py", "kaggle_3d.py"):
+        vsrc = open(os.path.join(HERE, name), encoding="utf-8").read()
+        assert '"--accelerator", ACCEL' not in vsrc and '"machine_shape": ACCEL' not in vsrc, \
+            name + " must use flagless enable_gpu batch pushes"
+        assert "BATCH_PROBE_SEC" in vsrc and "kaggle_session" in vsrc, name
     import re
     m = re.search(r"timeout-minutes:\s*(\d+)", smoke_wf)
     assert m and int(m.group(1)) >= 20, "gpu-smoke job timeout must cover the 12-min queue budget"

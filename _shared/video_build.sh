@@ -46,7 +46,15 @@ mkdir -p public out
 [ -f src/index.ts ] || fail "Remotion entry src/index.ts missing"
 
 log "start topic_len=${#TOPIC} format=${FORMAT_IN} stage=${STAGE} preview_only=${PREVIEW_ONLY}"
-progress_emit asset_sourcing 1 4 asset_sourcing fast
+# Never report RUNNING:asset_sourcing for a build_only restore/preview pass;
+# the progress label must match what this stage is actually doing.
+if [ "${PREVIEW_ONLY:-0}" = "1" ]; then
+  progress_emit storyboard_preview 1 4 storyboard_preview fast
+elif [ "${STAGE:-edit_only}" = "build_only" ]; then
+  progress_emit final_render 1 4 final_render fast
+else
+  progress_emit asset_sourcing 1 4 asset_sourcing fast
+fi
 
 # ---------------------------------------------------------------------------
 # 1. Storyboard: validate, sanitize media, or synthesize a fallback from TOPIC.
@@ -602,7 +610,11 @@ if [ -n "${CP_TOKEN_FILE:-}" ] && [ -f "$CP_TOKEN_FILE" ] && [ -z "${CP_URL:-}" 
 fi
 
 if [ -n "$ROUTER_PY" ]; then
-  log "asset_sourcing start"
+  ROUTER_REUSE_FLAG=""
+  if [ "${STAGE:-edit_only}" = "build_only" ] || [ "${CHECKPOINT_RESTORED:-0}" = "1" ]; then
+    ROUTER_REUSE_FLAG="--reuse-existing"
+  fi
+  log "asset_sourcing start reuse_existing=${ROUTER_REUSE_FLAG:+1}"
   rm -f "$ROUTER_RESULT"
   if ARTGEN_DIAG_PATH="$DIAG_PATH" \
      timeout -k 15 "${ASSET_SOURCING_TIMEOUT_SEC:-2400}" \
@@ -612,6 +624,7 @@ if [ -n "$ROUTER_PY" ]; then
        --work-dir "$WORKDIR" --out-dir "$WORKDIR/public" \
        --storyboard "$WORKDIR/public/storyboard.json" \
        --result-json "$ROUTER_RESULT" --diag "$DIAG_PATH" \
+       $ROUTER_REUSE_FLAG \
        > "$ROUTER_LOG" 2>&1; then
     :
   else
@@ -733,6 +746,16 @@ NEED_KAGGLE=0
 [ "${HF_VALID_IMAGES:-0}" -lt 2 ] && [ "${MISSING_VISUALS:-0}" -gt 0 ] && NEED_KAGGLE=1
 [ "${BLENDER_WANTED:-0}" -eq 1 ] && NEED_KAGGLE=1
 
+# Restored checkpoint visuals are authoritative for build_only (or any
+# checkpoint resume): optional Blender must not turn a finished visual set into
+# a 12+ minute Kaggle queue wait.
+ROUTER_REUSED_CHECKPOINT=0
+if [ "${ROUTER_ROUTE:-}" = "checkpoint" ] && [ "${MISSING_VISUALS:-0}" -eq 0 ]; then
+  ROUTER_REUSED_CHECKPOINT=1
+  NEED_KAGGLE=0
+  log "checkpoint_assets_reused scenes=${ROUTER_ASSET_SOURCES:-none} skip=kaggle_optional_blender"
+fi
+
 if [ "$ROUTER_TRIED_KAGGLE" -eq 1 ]; then
   NEED_KAGGLE=0
   KAGGLE_ROUTE="$(head -n 1 /tmp/gpu_route_kaggle.txt 2>/dev/null || echo NONE)"
@@ -750,6 +773,8 @@ if [ "$NEED_KAGGLE" -eq 1 ] && [ -f kaggle_visuals.py ]; then
   [ -n "$KAGGLE_ROUTE" ] || KAGGLE_ROUTE="NONE"
 elif [ "$NEED_KAGGLE" -eq 1 ]; then
   log "kaggle_visuals.py missing; skipping GPU fill"
+elif [ "$ROUTER_REUSED_CHECKPOINT" -eq 1 ]; then
+  log "kaggle_visuals skip reason=checkpoint_assets_reused"
 elif [ "$ROUTER_TRIED_KAGGLE" -eq 0 ]; then
   log "kaggle_visuals skip reason=enough_images valid=${HF_VALID_IMAGES}"
 fi
@@ -844,7 +869,11 @@ with open(tmp, "w", encoding="utf-8") as fh:
 os.replace(tmp, path)
 PY
 
-progress_emit storyboard_preview 2 4 storyboard_preview fast
+if [ "${STAGE:-edit_only}" = "build_only" ]; then
+  progress_emit final_render 2 4 final_render fast
+else
+  progress_emit storyboard_preview 2 4 storyboard_preview fast
+fi
 
 # ---------------------------------------------------------------------------
 # 6. Transparent Remotion HUD cards (max three stills, one per distinct card).

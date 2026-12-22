@@ -599,6 +599,60 @@ def _asset_dir(request: Dict[str, Any]) -> str:
     return os.path.join(out_dir, "assets")
 
 
+def _existing_scene_assets(out_dir: Any, story: Dict[str, Any],
+                           hooks: Optional[Dict[str, Any]]) -> Tuple[List[str], List[int]]:
+    """Return (valid_paths, scene_indices) when every prompted scene is valid.
+
+    Used for build_only/checkpoint restores: restored visuals already validated
+    by visual_check must never be re-sourced from HF/Kaggle/stock/Drive.
+    """
+    scenes = story.get("scenes") if isinstance(story, dict) else None
+    if not isinstance(scenes, list):
+        return [], []
+    prompt_indices = [
+        index for index, scene in enumerate(scenes)
+        if isinstance(scene, dict)
+        and str(scene.get("visual_prompt") or "").strip()
+    ]
+    if not prompt_indices:
+        return [], []
+    out = Path(str(out_dir or "public"))
+    work = out.parent
+    assets_dir = out / "assets"
+    valid_paths: List[str] = []
+    valid_indices: List[int] = []
+    for index in prompt_indices:
+        scene = scenes[index]
+        candidates: List[str] = []
+        media = scene.get("media")
+        if isinstance(media, dict):
+            src = str(media.get("src") or "").strip().lstrip("/")
+            if src:
+                for base in (out, work, Path(".")):
+                    full = os.path.abspath(str(base / src))
+                    if os.path.isfile(full):
+                        candidates.append(full)
+                        break
+        for name in ("hf_scene_%d.png" % index, "hf_scene_%d.mp4" % index):
+            full = os.path.abspath(str(assets_dir / name))
+            if os.path.isfile(full):
+                candidates.append(full)
+        found = ""
+        for path in candidates:
+            kind = asset_kind_from_path(path)
+            if not kind:
+                continue
+            ok, _detail = _validate(path, kind, hooks)
+            if ok:
+                found = path
+                break
+        if not found:
+            return [], []
+        valid_paths.append(found)
+        valid_indices.append(index)
+    return valid_paths, valid_indices
+
+
 def _discover_assets(assets_dir: str, prefixes: Tuple[str, ...]) -> List[str]:
     found: List[str] = []
     try:
@@ -1296,6 +1350,7 @@ def source_asset(
     cache_write: bool = True,
     hooks: Optional[Dict[str, Any]] = None,
     cache_key: Optional[str] = None,
+    reuse_existing: bool = False,
 ) -> Dict[str, Any]:
     """Run Tier 0 -> Tier 4 and return one routing result with telemetry."""
     topic_text = str(topic or "")
@@ -1306,6 +1361,46 @@ def source_asset(
     asset_sources: Dict[str, int] = {}
     cache_hits = 0
     web_ai_hits = 0
+
+    if reuse_existing:
+        out_path = (Path(str(out_dir)) if out_dir
+                    else (Path(str(work_dir or ".")) / "public"))
+        story_path = str(storyboard_path or "")
+        if not story_path:
+            story_path = str(out_path / "storyboard.json")
+        story = _load_json(story_path, {})
+        if isinstance(story, dict):
+            valid_paths, valid_indices = _existing_scene_assets(out_path, story, hooks)
+            if valid_paths:
+                attempts.append({"tier": "checkpoint", "ok": True,
+                                 "route": "checkpoint", "count": len(valid_paths)})
+                found = {
+                    "ok": True, "route": "checkpoint",
+                    "path": valid_paths[0],
+                    "asset_kind": asset_kind_from_path(valid_paths[0]),
+                    "cached": False, "count": len(valid_paths),
+                    "outputs": valid_paths,
+                }
+                result = {
+                    "ok": True,
+                    "route": "checkpoint",
+                    "path": valid_paths[0],
+                    "asset_kind": asset_kind_from_path(valid_paths[0]),
+                    "cached": False,
+                    "cache_key": key,
+                    "cache_hits": 0,
+                    "web_ai_hits": 0,
+                    "gpu_route": "checkpoint",
+                    "asset_sources": {"checkpoint": len(valid_paths)},
+                    "attempts": attempts,
+                    "style": style_text,
+                    "aspect": aspect_norm,
+                    "outputs": valid_paths,
+                    "reused": True,
+                    "reuse_count": len(valid_paths),
+                    "reuse_scenes": valid_indices,
+                }
+                return result
 
     def finish(found: Dict[str, Any], tier_key: str) -> Dict[str, Any]:
         nonlocal cache_hits, web_ai_hits
@@ -1436,6 +1531,7 @@ def run_job(
     hooks: Optional[Dict[str, Any]] = None,
     diag_path: Optional[str] = None,
     result_json: Optional[str] = None,
+    reuse_existing: bool = False,
 ) -> Dict[str, Any]:
     """Source the primary visual for a video build and wire it for assembly."""
     work = Path(str(work_dir or "."))
@@ -1456,6 +1552,7 @@ def run_job(
         prompt=prompt_text, work_dir=str(work), out_dir=str(out),
         storyboard_path=str(story_path), preferred_sites=preferred_sites,
         timeout_sec=timeout_sec, cache_write=cache_write, hooks=hooks,
+        reuse_existing=reuse_existing,
     )
     result["storyboard_scene"] = target_index
 
@@ -1489,7 +1586,7 @@ def run_job(
                             result["installed_rel"] = "assets/" + dest_name
             except Exception as exc:  # noqa: BLE001 - wiring failure degrades softly
                 result["install_error"] = "%s:%s" % (type(exc).__name__, str(exc)[:100])
-    elif route in ("hf_zerogpu", "kaggle_t4"):
+    elif route in ("hf_zerogpu", "kaggle_t4", "checkpoint"):
         # Existing hf_scene_<i> / kaggle_3d.mp4 naming is already picked up
         # directly by video_assemble.py; no storyboard rewrite needed.
         if source_path:
@@ -1541,6 +1638,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--preferred-sites", default=None)
     parser.add_argument("--site-timeout-sec", type=float, default=None)
     parser.add_argument("--no-cache-write", action="store_true")
+    parser.add_argument("--reuse-existing", action="store_true",
+                        help="reuse valid restored/checkpoint scene visuals before sourcing")
     parser.add_argument("--result-json", default=None)
     parser.add_argument("--diag", default=os.environ.get("ARTGEN_DIAG_PATH") or None)
     parser.add_argument("--print-key", action="store_true")
@@ -1574,7 +1673,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             style=style, aspect=aspect, prompt=args.prompt,
             preferred_sites=preferred, timeout_sec=args.site_timeout_sec,
             cache_write=not args.no_cache_write, diag_path=args.diag,
-            result_json=args.result_json,
+            result_json=args.result_json, reuse_existing=args.reuse_existing,
         )
     except Exception as exc:  # noqa: BLE001 - caller keeps deterministic fallback
         print("ASSET_SOURCING_ERROR=%s:%s" % (type(exc).__name__, str(exc)[:160]),
