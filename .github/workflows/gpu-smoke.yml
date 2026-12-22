@@ -2,7 +2,8 @@ name: GPU Smoke Test
 
 # Proves the two GPU paths before a real build:
 #   - Hugging Face token + ZeroGPU image generation (gradio_client)
-#   - Kaggle real GPU: auth -> push T4 kernel -> wait -> verify CUDA device
+#   - Kaggle real GPU: auth -> flagless T4 push -> short batch probe ->
+#     interactive T4 session fallback if batch queue is stuck -> verify CUDA device
 # Prints HF_AUTH / HF_ZEROGPU / KAGGLE_AUTH / KAGGLE_PUSH / KAGGLE_STATUS /
 # KAGGLE_GPU markers; secrets are masked before anything runs.
 
@@ -20,9 +21,7 @@ permissions:
 jobs:
   gpu-smoke:
     runs-on: ubuntu-latest
-    # 60-min run budget + HF check + install headroom. A flagless enable_gpu
-    # kernel normally starts on default T4 x2 within seconds; stuck QUEUED
-    # entries get deleted + re-pushed on a fresh slug (5-min window each).
+    # 45s batch-queue probe + interactive T4 fallback (~20s) + HF check + install.
     timeout-minutes: 75
     env:
       PYTHONUNBUFFERED: '1'
