@@ -326,6 +326,22 @@ def kaggle_verify(slug):
 
 
 def main():
+    if QUERY_KERNEL.lower() in ("list", "status", "kernels"):
+        # Read-only account probe: print every owned kernel and its live state.
+        # No push, no delete, no GPU queue entry.
+        print("GPU_SMOKE status probe")
+        kaggle_setup()
+        kaggle_auth()
+        kaggle_quota()
+        rows = kc.list_my_kernels(limit=50)
+        print("KAGGLE_OWNED=%d" % len(rows))
+        for row in rows[:20]:
+            state, _detail = kc.kernel_status(row["ref"])
+            print("KAGGLE_STATUS_ROW=%s:%s"
+                  % (row["ref"].split("/")[-1][:46], state))
+        print("GPU_SMOKE=DONE")
+        return
+
     if QUERY_KERNEL:
         # Read-only probe of an existing kernel (no new queue entry).
         slug = QUERY_KERNEL if "/" in QUERY_KERNEL else KG_USER + "/" + QUERY_KERNEL
