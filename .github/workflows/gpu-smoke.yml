@@ -54,7 +54,7 @@ jobs:
         # every status line. Both workflows + _shared/kaggle_cli.py agree on
         # this pin (tests/kaggle pin check in _shared/test_kaggle_cli.py).
         run: |
-          python3 -m pip install -q --disable-pip-version-check "kaggle==2.2.5" six gradio_client huggingface_hub
+          python3 -m pip install -q --disable-pip-version-check "kaggle==2.2.5" six gradio_client huggingface_hub websocket-client
           kaggle --version | head -n 1
 
       - name: Run GPU Smoke Test

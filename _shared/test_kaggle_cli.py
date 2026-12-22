@@ -405,9 +405,8 @@ def test_gpu_smoke_query_e2e():
                         probe="CUDA=False DEV=NONE")
         assert p3.returncode != 0 and "KAGGLE_GPU=FAIL" in (p3.stdout + p3.stderr)
 
-        # Stuck QUEUED entry: delete it, push a fresh slug flagless, then COMPLETE.
+        # Push once flagless, wait while QUEUED, then COMPLETE (no churn repush).
         counter = os.path.join(tmp, "status_count.txt")
-        deleted_q = os.path.join(tmp, "deleted_q.txt")
         push_log = os.path.join(tmp, "push_log.jsonl")
         p4 = _run_smoke(
             tmp, bin_dir, {"artgen-test": "COMPLETE"},
@@ -415,27 +414,22 @@ def test_gpu_smoke_query_e2e():
                 "QUERY_KERNEL": "",
                 "KFAKE_LIST_EMPTY": "1",
                 "KFAKE_QUEUE_ONCE": "1",
-                "KFAKE_QUEUE_CALLS": "3",
+                "KFAKE_QUEUE_CALLS": "1",
                 "KFAKE_COUNTER": counter,
-                "KFAKE_DELETED": deleted_q,
                 "KFAKE_PUSH_LOG": push_log,
-                "GPU_SMOKE_STUCK_QUEUE_SEC": "2",
+                "GPU_SMOKE_BATCH_PROBE_SEC": "60",
                 "GPU_SMOKE_POLL_SEC": "1",
             })
         out4 = p4.stdout + p4.stderr
         assert p4.returncode == 0, out4
-        assert "KAGGLE_QUEUE_STUCK=2s attempt=1" in out4, out4
-        assert "KAGGLE_STUCK_CLEANED=" in out4, out4
-        assert "KAGGLE_REPUSH=1" in out4, out4
+        assert "KAGGLE_QUEUE_STUCK=" not in out4, out4
+        assert "KAGGLE_REPUSH=" not in out4, out4
         assert "KAGGLE_STATUS=COMPLETE" in out4, out4
         assert "KAGGLE_STATUS=TIMEOUT" not in out4, out4
         assert "KAGGLE_GPU=OK" in out4, out4
         assert "KAGGLE_MACHINE=enable_gpu" in out4, out4
-        assert "artgen-gpu-smoke-" in open(deleted_q).read()
         pushes = [json.loads(ln) for ln in open(push_log) if ln.strip()]
-        assert len(pushes) == 2, pushes
-        slugs = [p["meta"]["id"] for p in pushes]
-        assert slugs[0] != slugs[1] and slugs[1].endswith("-r1"), slugs
+        assert len(pushes) == 1, pushes
         for p in pushes:
             assert "--accelerator" not in p["args"], p["args"]
             assert p["meta"]["enable_gpu"] is True and "machine_shape" not in p["meta"], p["meta"]
@@ -463,8 +457,10 @@ def test_static_contracts():
         assert '"kaggle", "kernels"' not in src, name + " must go through kaggle_cli.run"
     gs = open(os.path.join(HERE, "gpu_smoke.py"), encoding="utf-8").read()
     assert "WAIT_SECONDS = 3600" in gs, "gpu-smoke wait budget must cover a real T4 run"
-    assert "MAX_REPUSH = 3" in gs and "STUCK_QUEUE_SEC = 300" in gs, \
-        "gpu-smoke must delete + re-push a stuck QUEUED entry"
+    assert "BATCH_PROBE_SEC = 45" in gs, "gpu-smoke batch queue probe window changed unexpectedly"
+    assert "def run_interactive_gpu_probe" in gs, \
+        "gpu-smoke must fall back to an interactive T4 session when the batch queue is stuck"
+    assert "websocket-client" in smoke_wf, "gpu-smoke.yml must install websocket-client for Jupyter execute"
     assert '"--accelerator", ACCEL' not in gs and '"machine_shape": ACCEL' not in gs, \
         "explicit T4 accelerator/machine_shape sends batch runs to a long queue"
     assert 'GPU_MODE = "enable_gpu"' in gs, "gpu-smoke must select default T4 via enable_gpu only"

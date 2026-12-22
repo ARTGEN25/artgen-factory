@@ -9,10 +9,15 @@ Design notes (learned the hard way):
   accelerator request sends batch kernels to a separate queue where they can
   stay KernelWorkerStatus.QUEUED for hours (AutoTuneNet#60: same probe pushed
   without the flag started in 20s on 2x Tesla T4).
-- A fresh kernel slug per attempt avoids stale machine shapes and ghost queue
-  entries. If a fresh flagless kernel is still QUEUED after 5 minutes, delete
-  it and push a new slug (bounded retries), because a dead queue entry can
-  also block later runs.
+- Kaggle's BATCH kernel queue has been hours long (two single pushes stayed
+  QUEUED >60m on 2026-12-21/22; khangtruong-ui repo saw 14-100m waits; satou
+  repo saw 5h45m). Re-pushing/deleting every few minutes only burns the 2
+  batch-GPU session slots and resets queue position.
+- Kaggle's INTERACTIVE GPU session (create_kernel_session on a QUICK_SAVE
+  notebook, machine_shape NvidiaTeslaT4) became READY in ~30s on the same
+  account (run 51002180912). So if the pushed batch kernel is still QUEUED
+  after a short probe, delete it and run the same probe code inside an
+  interactive T4 session via the Jupyter kernel protocol.
 - A queue timeout is a capacity signal, not a config failure, but it used to
   hide the real cause: the CLI (kaggle 1.8.4, installed by a `kaggle<2` pin)
   printed a broken version warning into every status line and had no `logs`
@@ -29,6 +34,7 @@ import shutil
 import sys
 import time
 import urllib.request
+import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -48,8 +54,8 @@ KDIR = "/tmp/kg_smoke"
 OUTDIR = "/tmp/kg_out"
 TS = 15  # seconds between status polls
 WAIT_SECONDS = 3600  # run budget once RUNNING (also overall ceiling)
-STUCK_QUEUE_SEC = 300  # 5 min: default-pool GPU starts in seconds; queued = dead entry
-MAX_REPUSH = 3  # bounded fresh-slug retries after deleting a dead queue entry
+STUCK_QUEUE_SEC = 300
+BATCH_PROBE_SEC = 45  # short batch-queue probe before interactive GPU fallback
 CALL_TIMEOUT = 45  # hard cap per kaggle CLI call
 QUERY_KERNEL = os.environ.get("QUERY_KERNEL", "").strip()
 
@@ -65,8 +71,8 @@ def _wait_budget():
     return _env_int("GPU_SMOKE_WAIT_SEC", WAIT_SECONDS, minimum=30)
 
 
-def _stuck_queue_sec():
-    return _env_int("GPU_SMOKE_STUCK_QUEUE_SEC", STUCK_QUEUE_SEC, minimum=1)
+def _batch_probe_sec():
+    return _env_int("GPU_SMOKE_BATCH_PROBE_SEC", BATCH_PROBE_SEC, minimum=1)
 
 
 def _poll_seconds():
@@ -474,8 +480,211 @@ def quota_detail():
             print("KAGGLE_QUOTA_DETAIL=gpu used=%s reserved=%s total=%s min=%s pay=%s has_ever_run=%s"
                   % (g.time_used, g.time_reserved, g.total_time_allowed,
                      g.minimum_time_allowed, g.is_pay_to_scale_enabled, g.has_ever_run))
-    except Exception as exc:
+    except BaseException as exc:
         print("KAGGLE_QUOTA_DETAIL=unavailable " + type(exc).__name__)
+
+
+class _Jupyter:
+    """Minimal Jupyter Server API client (kernel websocket execute). Never logs URLs/tokens."""
+
+    def __init__(self, url):
+        from urllib.parse import urlsplit
+        parts = urlsplit(url)
+        base = "%s://%s%s" % (parts.scheme, parts.netloc, parts.path)
+        self.base = base.rstrip("/")
+        self.query = parts.query
+        self.kernel_id = ""
+        self.ws = None
+        self.session = uuid.uuid4().hex
+
+    def _url(self, path, websocket=False):
+        base = self.base
+        if websocket:
+            if base.startswith("https://"):
+                base = "wss://" + base[len("https://"):]
+            elif base.startswith("http://"):
+                base = "ws://" + base[len("http://"):]
+        return base + path + (("?" + self.query) if self.query else "")
+
+    def start(self):
+        import requests
+        r = requests.post(self._url("/api/kernels"), json={}, timeout=30)
+        r.raise_for_status()
+        self.kernel_id = str(r.json()["id"])
+        import websocket
+        self.ws = websocket.create_connection(
+            self._url("/api/kernels/%s/channels" % self.kernel_id, websocket=True),
+            timeout=90)
+
+    def execute(self, code):
+        msg_id = uuid.uuid4().hex
+        header = {
+            "msg_id": msg_id, "username": "artgen", "session": self.session,
+            "msg_type": "execute_request", "version": "5.3",
+        }
+        content = {
+            "code": code, "silent": False, "store_history": False,
+            "user_expressions": {}, "allow_stdin": False,
+        }
+        self.ws.send(json.dumps({
+            "header": header, "parent_header": {}, "metadata": {},
+            "content": content, "channel": "shell",
+        }))
+        out = []
+        ok = True
+        while True:
+            msg = json.loads(self.ws.recv())
+            if msg.get("parent_header", {}).get("msg_id") != msg_id:
+                continue
+            kind = msg.get("msg_type")
+            body = msg.get("content", {})
+            if kind == "stream":
+                out.append(str(body.get("text", "")))
+            elif kind in ("execute_result", "display_data"):
+                out.append(str(body.get("data", {}).get("text/plain", "")) + "\n")
+            elif kind == "error":
+                ok = False
+                out.append("%s: %s\n" % (body.get("ename"), body.get("evalue")))
+            elif kind == "status" and body.get("execution_state") == "idle":
+                return ok, "".join(out)
+
+    def close(self):
+        try:
+            if self.ws is not None:
+                self.ws.close()
+        except Exception:
+            pass
+
+
+def _probe_from_output(output):
+    m = re.search(r"KAGGLE_PROBE:\s*([^\r\n]+)", output or "")
+    return m.group(1).strip() if m else ""
+
+
+def run_interactive_gpu_probe():
+    """Run KERNEL_CODE inside an interactive T4 session (starts ~30s even when batch queue is hours)."""
+    from kagglesdk.kernels.types.kernels_api_service import (
+        ApiCancelKernelSessionRequest,
+        ApiCreateKernelSessionRequest,
+        ApiSaveKernelRequest,
+    )
+    from kagglesdk.kernels.types.kernels_enums import KernelExecutionType
+    from kagglesdk.common.types.operations_service import GetOperationRequest
+
+    slug = _slug_with_tag("sess")
+    short = slug.split("/")[-1]
+    print("KAGGLE_SESSION_PROBE=start slug=%s" % short[:46], flush=True)
+    sid = 0
+    jupyter = None
+    ok = False
+    try:
+        with _sdk_client() as sdk:
+            k = sdk.kernels.kernels_api_client
+            save = ApiSaveKernelRequest()
+            save.slug = slug
+            save.new_title = short
+            save.text = _notebook_json()
+            save.language = "python"
+            save.kernel_type = "notebook"
+            save.is_private = True
+            save.kernel_execution_type = KernelExecutionType.QUICK_SAVE
+            sr = k.save_kernel(save)
+            if getattr(sr, "error", "") or "":
+                print("KAGGLE_SESSION_SAVE=REFUSED")
+                return False
+            print("KAGGLE_SESSION_SAVE=OK", flush=True)
+
+            req = ApiCreateKernelSessionRequest()
+            req.slug = slug
+            req.language = "python"
+            req.kernel_type = "notebook"
+            req.enable_internet = True
+            req.machine_shape = "NvidiaTeslaT4"
+            try:
+                op = k.create_kernel_session(req)
+            except Exception as exc:
+                print("KAGGLE_SESSION_CREATE=FAIL "
+                      + " ".join(kc.mask(str(exc)).split())[:160])
+                return False
+            if getattr(op, "error", None):
+                print("KAGGLE_SESSION_CREATE=REFUSED "
+                      + " ".join(kc.mask(str(op.error)).split())[:160])
+                return False
+            try:
+                sid = int((op.metadata or {})["kernelSessionId"])
+            except Exception:
+                sid = 0
+            print("KAGGLE_SESSION_CREATE=OK id=%d" % sid, flush=True)
+
+            deadline = time.time() + 180
+            jurl = ""
+            while time.time() < deadline:
+                go = GetOperationRequest()
+                go.name = str(op.name)
+                g = sdk.common.operations_client.get_operation(go)
+                if g.done:
+                    if getattr(g, "error", None):
+                        print("KAGGLE_SESSION_STATE=ERROR "
+                              + " ".join(kc.mask(str(g.error)).split())[:160])
+                        return False
+                    resp = g.response or {}
+                    jurl = str(resp.get("jupyterUrl") or "")
+                    # tokenizedJupyterUrl also works but has token in URL path.
+                    print("KAGGLE_SESSION_STATE=READY elapsed=%ds"
+                          % int(180 - max(0, deadline - time.time())), flush=True)
+                    break
+                print("KAGGLE_SESSION_STATE=WAITING elapsed=%ds"
+                      % int(180 - max(0, deadline - time.time())), flush=True)
+                time.sleep(10)
+            else:
+                print("KAGGLE_SESSION_STATE=TIMEOUT waited=180s")
+                return False
+
+            if not jurl:
+                print("KAGGLE_SESSION_EXEC=FAIL no jupyterUrl")
+                return False
+            jupyter = _Jupyter(jurl)
+            try:
+                jupyter.start()
+                exec_ok, output = jupyter.execute(KERNEL_CODE)
+            except Exception as exc:
+                print("KAGGLE_SESSION_EXEC=FAIL "
+                      + " ".join(kc.mask(str(exc)).split())[:160])
+                return False
+            finally:
+                jupyter.close()
+
+            for ln in [x for x in (output or "").splitlines() if x.strip()][-6:]:
+                print("KAGGLE_SESSION_OUT=" + " ".join(kc.mask(ln).split())[:200])
+            probe = _probe_from_output(output)
+            if not exec_ok or not probe:
+                print("KAGGLE_SESSION_EXEC=FAIL ok=%s probe=%s" % (exec_ok, bool(probe)))
+                return False
+            probe = kc.mask(probe)
+            print("KAGGLE_STATUS=COMPLETE")
+            print("KAGGLE_PROBE=" + probe[:240])
+            if not gpu_probe_ok(probe):
+                print("KAGGLE_GPU=FAIL gpu_ok.txt proved no usable GPU: " + probe[:200])
+                return False
+            print("KAGGLE_GPU=OK device=" + probe[:220])
+            print("KAGGLE_EXEC=interactive-session")
+            ok = True
+            return True
+    finally:
+        if sid:
+            try:
+                from kagglesdk.kernels.types.kernels_api_service import (
+                    ApiCancelKernelSessionRequest,
+                )
+                with _sdk_client() as sdk2:
+                    cancel = ApiCancelKernelSessionRequest()
+                    cancel.kernel_session_id = sid
+                    sdk2.kernels.kernels_api_client.cancel_kernel_session(cancel)
+                print("KAGGLE_SESSION_CANCELLED=OK", flush=True)
+            except Exception:
+                print("KAGGLE_SESSION_CANCELLED=FAIL", flush=True)
+        if kc.delete_kernel(slug):
+            print("KAGGLE_SESSION_CLEANED=" + short[:46], flush=True)
 
 
 def run_session_probe():
@@ -633,29 +842,30 @@ def main():
     kaggle_setup()
     kaggle_auth()
     kaggle_quota()
+    quota_detail()
     slug = kaggle_push()
 
-    # Flagless `enable_gpu` uses the default T4 pool (starts in seconds). If a
-    # fresh kernel is still QUEUED after the short stuck window, delete that
-    # dead entry and push a NEW slug (never reuse the stuck one), bounded.
-    stuck = _stuck_queue_sec()
+    # Give the batch kernel a short chance (it is the canonical path and used
+    # to start in seconds). If it is still QUEUED, delete it and run the same
+    # probe in an interactive T4 session: the batch queue has been hours long
+    # while interactive sessions become ready in ~30s on the same account.
+    probe_sec = _batch_probe_sec()
     budget = _wait_budget()
-    state, last = "TIMEOUT_QUEUE", ""
-    for attempt in range(1, MAX_REPUSH + 2):
-        state, last = kaggle_wait(slug, stuck, budget)
-        if state != "TIMEOUT_QUEUE" or attempt > MAX_REPUSH:
-            break
-        print("KAGGLE_QUEUE_STUCK=%ds attempt=%d" % (stuck, attempt))
+    state, last = kaggle_wait(slug, probe_sec, budget)
+    if state == "TIMEOUT_QUEUE":
+        print("KAGGLE_BATCH=QUEUED waited=%ds" % probe_sec)
+        print("KAGGLE_RAW_STATUS=" + last)
         if kc.delete_kernel(slug, timeout=CALL_TIMEOUT):
-            print("KAGGLE_STUCK_CLEANED=" + slug.split("/")[-1][:46])
-        time.sleep(3)
-        slug = kaggle_push(repush_attempt=attempt)
+            print("KAGGLE_BATCH_CLEANED=" + slug.split("/")[-1][:46])
+        print("KAGGLE_EXEC=interactive-session")
+        if not run_interactive_gpu_probe():
+            raise SystemExit(1)
+        print("GPU_SMOKE=DONE")
+        return
 
-    waited = (attempt * stuck) if state == "TIMEOUT_QUEUE" else budget
-    state = _finish_wait(state, last, waited)
+    state = _finish_wait(state, last, probe_sec)
     if state != "COMPLETE":
         kaggle_diag(slug)
-        # Leave nothing QUEUED behind: that is what stalled later runs.
         if kc.delete_kernel(slug):
             print("KAGGLE_SMOKE_CLEANED=" + slug.split("/")[-1][:46])
         raise SystemExit(1)
