@@ -453,11 +453,148 @@ def run_matrix():
     return False
 
 
+def _sdk_client():
+    """Authenticated kagglesdk client (read-only diagnostics; no secret printed)."""
+    from kaggle.api.kaggle_api_extended import KaggleApi
+    return KaggleApi.build_kaggle_client_with_params(
+        args=[], username=KG_USER, password=KG_KEY, api_token="")
+
+
+def quota_detail():
+    """Print reserved/quota flags hidden by `kaggle quota` (ghost-session check)."""
+    try:
+        from kagglesdk.kernels.types.kernels_api_service import (
+            ApiGetAcceleratorQuotaStatisticsRequest,
+        )
+        with _sdk_client() as sdk:
+            r = sdk.kernels.kernels_api_client.get_accelerator_quota_statistics(
+                ApiGetAcceleratorQuotaStatisticsRequest())
+        g = r.gpu_quota
+        if g is not None:
+            print("KAGGLE_QUOTA_DETAIL=gpu used=%s reserved=%s total=%s min=%s pay=%s has_ever_run=%s"
+                  % (g.time_used, g.time_reserved, g.total_time_allowed,
+                     g.minimum_time_allowed, g.is_pay_to_scale_enabled, g.has_ever_run))
+    except Exception as exc:
+        print("KAGGLE_QUOTA_DETAIL=unavailable " + type(exc).__name__)
+
+
+def run_session_probe():
+    """Test whether an INTERACTIVE GPU session starts faster than a batch push."""
+    from kagglesdk.kernels.types.kernels_api_service import (
+        ApiCancelKernelSessionRequest,
+        ApiCreateKernelSessionRequest,
+        ApiSaveKernelRequest,
+    )
+    from kagglesdk.kernels.types.kernels_enums import KernelExecutionType
+    from kagglesdk.common.types.operations_service import GetOperationRequest
+
+    slug = _slug_with_tag("sess")
+    short = slug.split("/")[-1]
+    print("KAGGLE_SESSION_PROBE=start slug=%s" % short[:46], flush=True)
+    sid = 0
+    try:
+        with _sdk_client() as sdk:
+            k = sdk.kernels.kernels_api_client
+            save = ApiSaveKernelRequest()
+            save.slug = slug
+            save.new_title = short
+            save.text = _notebook_json()
+            save.language = "python"
+            save.kernel_type = "notebook"
+            save.is_private = True
+            save.kernel_execution_type = KernelExecutionType.QUICK_SAVE
+            try:
+                sr = k.save_kernel(save)
+                err = getattr(sr, "error", "") or ""
+                if err:
+                    print("KAGGLE_SESSION_SAVE=REFUSED " + " ".join(kc.mask(str(err)).split())[:160])
+                    raise SystemExit(1)
+                print("KAGGLE_SESSION_SAVE=OK", flush=True)
+            except SystemExit:
+                raise
+            except Exception as exc:
+                msg = " ".join(kc.mask(str(exc)).split())[:160]
+                print("KAGGLE_SESSION_SAVE=FAIL " + msg)
+                raise SystemExit(1)
+
+            req = ApiCreateKernelSessionRequest()
+            req.slug = slug
+            req.language = "python"
+            req.kernel_type = "notebook"
+            req.enable_internet = True
+            req.machine_shape = "NvidiaTeslaT4"
+            try:
+                op = k.create_kernel_session(req)
+            except Exception as exc:
+                msg = " ".join(kc.mask(str(exc)).split())[:160]
+                print("KAGGLE_SESSION_CREATE=FAIL " + msg)
+                raise SystemExit(1)
+            op_err = getattr(op, "error", None)
+            if op_err:
+                print("KAGGLE_SESSION_CREATE=REFUSED "
+                      + " ".join(kc.mask(str(op_err)).split())[:160])
+                raise SystemExit(1)
+            try:
+                sid = int((op.metadata or {})["kernelSessionId"])
+            except Exception:
+                sid = 0
+            print("KAGGLE_SESSION_CREATE=OK id=%d" % sid, flush=True)
+
+            deadline = time.time() + 150
+            ready = False
+            while time.time() < deadline:
+                go = GetOperationRequest()
+                go.name = str(op.name)
+                g = sdk.common.operations_client.get_operation(go)
+                if g.done:
+                    ge = getattr(g, "error", None)
+                    if ge:
+                        print("KAGGLE_SESSION_STATE=ERROR "
+                              + " ".join(kc.mask(str(ge)).split())[:160])
+                    else:
+                        ready = True
+                        resp = g.response or {}
+                        shape = resp.get("machineShape") or resp.get("machine_shape") or "?"
+                        print("KAGGLE_SESSION_STATE=READY shape=%s" % str(shape)[:40])
+                    break
+                print("KAGGLE_SESSION_STATE=WAITING elapsed=%ds"
+                      % int(150 - max(0, deadline - time.time())), flush=True)
+                time.sleep(15)
+            else:
+                print("KAGGLE_SESSION_STATE=TIMEOUT waited=150s")
+
+            if sid:
+                try:
+                    cancel = ApiCancelKernelSessionRequest()
+                    cancel.kernel_session_id = sid
+                    k.cancel_kernel_session(cancel)
+                    print("KAGGLE_SESSION_CANCELLED=OK", flush=True)
+                except Exception as exc:
+                    print("KAGGLE_SESSION_CANCELLED=FAIL "
+                          + " ".join(kc.mask(str(exc)).split())[:120])
+    finally:
+        if kc.delete_kernel(slug):
+            print("KAGGLE_SESSION_CLEANED=" + short[:46], flush=True)
+    return ready
+
+
 def main():
     if QUERY_KERNEL.lower() == "matrix":
         if run_matrix():
             return
         raise SystemExit(1)
+
+    if QUERY_KERNEL.lower() in ("session", "interactive"):
+        print("GPU_SMOKE interactive-session probe")
+        kaggle_setup()
+        kaggle_auth()
+        kaggle_quota()
+        quota_detail()
+        ok = run_session_probe()
+        print("GPU_SMOKE=" + ("DONE" if ok else "FAIL"))
+        if not ok:
+            raise SystemExit(1)
+        return
 
     if QUERY_KERNEL.lower() in ("list", "status", "kernels"):
         # Read-only account probe: print every owned kernel and its live state.
