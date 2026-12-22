@@ -43,16 +43,30 @@ SLUG = ("artgen-gpu-smoke-" + RUN_TAG)[:50]
 KDIR = "/tmp/kg_smoke"
 OUTDIR = "/tmp/kg_out"
 TS = 15  # seconds between status polls
-WAIT_SECONDS = 3600  # 60 minutes: free T4 queue stayed QUEUED >30m on 2026-12-21
+WAIT_SECONDS = 3600  # 60 minutes total, split across queue re-push attempts
+STUCK_QUEUE_SEC = 600  # delete + re-push if Kaggle leaves the queue entry stuck
+MAX_REPUSH = 4  # bounded: a stuck QUEUED entry can be cleared by delete + push
 CALL_TIMEOUT = 45  # hard cap per kaggle CLI call
 QUERY_KERNEL = os.environ.get("QUERY_KERNEL", "").strip()
 
 
-def _wait_budget():
-    raw = os.environ.get("GPU_SMOKE_WAIT_SEC", "").strip()
-    if raw.isdigit() and int(raw) >= 30:
+def _env_int(name, default, minimum=1):
+    raw = os.environ.get(name, "").strip()
+    if raw.isdigit() and int(raw) >= minimum:
         return int(raw)
-    return WAIT_SECONDS
+    return default
+
+
+def _wait_budget():
+    return _env_int("GPU_SMOKE_WAIT_SEC", WAIT_SECONDS, minimum=30)
+
+
+def _stuck_queue_sec():
+    return _env_int("GPU_SMOKE_STUCK_QUEUE_SEC", STUCK_QUEUE_SEC, minimum=1)
+
+
+def _poll_seconds():
+    return _env_int("GPU_SMOKE_POLL_SEC", TS, minimum=1)
 
 # Code that runs inside the Kaggle GPU kernel. Kept as a constant so it can be
 # compile-checked without pushing.
@@ -151,7 +165,7 @@ def kaggle_quota():
         print("KAGGLE_QUOTA=" + row)
 
 
-def kaggle_push():
+def kaggle_push(repush_attempt=0):
     os.makedirs(KDIR, exist_ok=True)
     os.makedirs(OUTDIR, exist_ok=True)
     slug = (KG_USER + "/" + SLUG)[:60]
@@ -188,25 +202,33 @@ def kaggle_push():
         detail = " ".join(kc.mask(kc.strip_noise(p.text)).split())[:180]
         print("KAGGLE_PUSH=FAIL " + detail)
         raise SystemExit(1)
+    if repush_attempt:
+        print("KAGGLE_REPUSH=%d" % repush_attempt)
     print("KAGGLE_PUSH=OK")
     print("KAGGLE_KERNEL=" + slug)
     print("KAGGLE_MACHINE=" + ACCEL)
     return slug
 
 
-def kaggle_wait(slug):
-    budget = _wait_budget()
+def kaggle_wait(slug, queue_wait, run_wait):
+    """Poll until terminal state or the per-attempt budget expires.
 
+    Returns (state, last_detail) where state may be COMPLETE, ERROR, CANCEL,
+    TIMEOUT_QUEUE, TIMEOUT_RUN or UNKNOWN.
+    """
     def beat(elapsed, detail):
         print("KAGGLE_WAIT=%ds %s" % (elapsed, detail[:300]), flush=True)
 
-    state, last = kc.wait_for(
-        slug, queue_wait=budget, run_wait=budget, poll=TS, timeout=CALL_TIMEOUT,
-        on_beat=beat,
+    return kc.wait_for(
+        slug, queue_wait=queue_wait, run_wait=run_wait,
+        poll=_poll_seconds(), timeout=CALL_TIMEOUT, on_beat=beat,
     )
+
+
+def _finish_wait(state, last, waited):
     if state.startswith("TIMEOUT"):
         print("KAGGLE_STATUS=TIMEOUT")
-        print("KAGGLE_WAIT_CAUSE=" + state + " waited=%ds" % budget)
+        print("KAGGLE_WAIT_CAUSE=" + state + " waited=%ds" % waited)
         print("KAGGLE_RAW_STATUS=" + last)
         return "TIMEOUT"
     print("KAGGLE_STATUS=" + state)
@@ -296,7 +318,9 @@ def main():
         print("GPU_SMOKE query kernel=%s" % slug)
         kaggle_setup()
         kaggle_auth()
-        state = kaggle_wait(slug)
+        budget = _wait_budget()
+        state, last = kaggle_wait(slug, budget, budget)
+        state = _finish_wait(state, last, budget)
         if state != "COMPLETE":
             kaggle_diag(slug)
             raise SystemExit(1)
@@ -310,7 +334,26 @@ def main():
     kaggle_auth()
     kaggle_quota()
     slug = kaggle_push()
-    state = kaggle_wait(slug)
+
+    # Kaggle sometimes leaves a fresh GPU queue entry stuck in QUEUED (even
+    # with GPU quota free). Deleting that entry and re-pushing the same folder
+    # clears it immediately. Try bounded delete + re-push instead of sitting
+    # on a dead queue entry for the full budget.
+    stuck = _stuck_queue_sec()
+    budget = _wait_budget()
+    state, last = "TIMEOUT_QUEUE", ""
+    for attempt in range(1, MAX_REPUSH + 2):
+        state, last = kaggle_wait(slug, stuck, budget)
+        if state != "TIMEOUT_QUEUE" or attempt > MAX_REPUSH:
+            break
+        print("KAGGLE_QUEUE_STUCK=%ds attempt=%d" % (stuck, attempt))
+        if kc.delete_kernel(slug, timeout=CALL_TIMEOUT):
+            print("KAGGLE_STUCK_CLEANED=" + slug.split("/")[-1][:46])
+        time.sleep(5)
+        slug = kaggle_push(repush_attempt=attempt)
+
+    waited = (attempt * stuck) if state == "TIMEOUT_QUEUE" else budget
+    state = _finish_wait(state, last, waited)
     if state != "COMPLETE":
         kaggle_diag(slug)
         # Leave nothing QUEUED behind: that is what stalled later runs.

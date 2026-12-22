@@ -77,6 +77,9 @@ if args and args[0] == "quota":
     sys.exit(0)
 
 if args[:2] == ["kernels", "list"]:
+    if os.environ.get("KFAKE_LIST_EMPTY", "") == "1":
+        emit("ref,title,author,lastRunTime,totalVotes")
+        sys.exit(0)
     emit("ref,title,author,lastRunTime,totalVotes\n"
          "%s/artgen-gpu-smoke-1,GPU Smoke,%s,2026-12-21 14:00:00,0\n"
          "%s/artgen-3d-old,3D,%s,2026-12-21 13:00:00,0\n"
@@ -87,8 +90,21 @@ if args[:2] == ["kernels", "list"]:
 if args[:2] == ["kernels", "status"]:
     slug = args[2]
     short = slug.split("/")[-1]
-    emit('%s has status "KernelWorkerStatus.%s"' % (slug, status_for(short)))
-    if status_for(short) == "ERROR":
+    if os.environ.get("KFAKE_QUEUE_ONCE", "") == "1":
+        counter = os.environ.get("KFAKE_COUNTER", "")
+        count = 0
+        if counter:
+            try:
+                count = int(open(counter).read().strip() or "0")
+            except Exception:
+                count = 0
+            with open(counter, "w") as fh:
+                fh.write(str(count + 1))
+        state = "QUEUED" if (count + 1) <= int(os.environ.get("KFAKE_QUEUE_CALLS", "3")) else "COMPLETE"
+    else:
+        state = status_for(short)
+    emit('%s has status "KernelWorkerStatus.%s"' % (slug, state))
+    if state == "ERROR":
         emit('Failure message: "kernel died: CUDA init failed"')
     sys.exit(0)
 
@@ -312,7 +328,8 @@ def test_helpers_v1_v2():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def _run_smoke(tmp, bin_dir, status_map, probe="CUDA=True DEV=Tesla T4", no_probe=False):
+def _run_smoke(tmp, bin_dir, status_map, probe="CUDA=True DEV=Tesla T4", no_probe=False,
+               extra=None):
     home = os.path.join(tmp, "home")
     os.makedirs(home, exist_ok=True)
     out_dir = "/tmp/kg_out"
@@ -332,6 +349,8 @@ def _run_smoke(tmp, bin_dir, status_map, probe="CUDA=True DEV=Tesla T4", no_prob
     })
     if no_probe:
         env["KFAKE_NO_PROBE"] = "1"
+    if extra:
+        env.update({str(k): str(v) for k, v in extra.items()})
     try:
         return subprocess.run([sys.executable, os.path.join(HERE, "gpu_smoke.py")],
                               capture_output=True, text=True, timeout=120, env=env)
@@ -367,6 +386,31 @@ def test_gpu_smoke_query_e2e():
         p3 = _run_smoke(tmp, bin_dir, {"artgen-test": "COMPLETE"},
                         probe="CUDA=False DEV=NONE")
         assert p3.returncode != 0 and "KAGGLE_GPU=FAIL" in (p3.stdout + p3.stderr)
+
+        # Stuck QUEUED entry: delete + re-push must clear it and then COMPLETE.
+        counter = os.path.join(tmp, "status_count.txt")
+        deleted_q = os.path.join(tmp, "deleted_q.txt")
+        p4 = _run_smoke(
+            tmp, bin_dir, {"artgen-test": "COMPLETE"},
+            extra={
+                "QUERY_KERNEL": "",
+                "KFAKE_LIST_EMPTY": "1",
+                "KFAKE_QUEUE_ONCE": "1",
+                "KFAKE_QUEUE_CALLS": "5",
+                "KFAKE_COUNTER": counter,
+                "KFAKE_DELETED": deleted_q,
+                "GPU_SMOKE_STUCK_QUEUE_SEC": "2",
+                "GPU_SMOKE_POLL_SEC": "1",
+            })
+        out4 = p4.stdout + p4.stderr
+        assert p4.returncode == 0, out4
+        assert "KAGGLE_QUEUE_STUCK=2s attempt=1" in out4, out4
+        assert "KAGGLE_STUCK_CLEANED=" in out4, out4
+        assert "KAGGLE_REPUSH=1" in out4, out4
+        assert "KAGGLE_STATUS=COMPLETE" in out4, out4
+        assert "KAGGLE_STATUS=TIMEOUT" not in out4, out4
+        assert "KAGGLE_GPU=OK" in out4, out4
+        assert "artgen-gpu-smoke-" in open(deleted_q).read()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -391,6 +435,8 @@ def test_static_contracts():
         assert '"kaggle", "kernels"' not in src, name + " must go through kaggle_cli.run"
     gs = open(os.path.join(HERE, "gpu_smoke.py"), encoding="utf-8").read()
     assert "WAIT_SECONDS = 3600" in gs, "gpu-smoke wait budget must cover a real T4 queue"
+    assert "MAX_REPUSH = 4" in gs and "STUCK_QUEUE_SEC = 600" in gs, \
+        "gpu-smoke must delete + re-push a stuck QUEUED entry"
 
 
 def main():
