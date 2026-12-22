@@ -4,17 +4,20 @@ Prints one marker per capability so the workflow log is machine-readable:
   HF_AUTH, HF_ZEROGPU, KAGGLE_AUTH, KAGGLE_PUSH, KAGGLE_STATUS, KAGGLE_GPU
 
 Design notes (learned the hard way):
-- Kaggle must be told the accelerator explicitly. `enable_gpu: true` alone can
-  keep a previously CPU-pinned kernel on CPU, so we set `machine_shape` in the
-  metadata and pass `--accelerator NvidiaTeslaT4` on push.
-- A fresh kernel slug per run avoids stale machine shapes entirely.
+- `enable_gpu: true` alone gives the default GPU T4 x2 pool. Do NOT pass
+  `--accelerator NvidiaTeslaT4` and do NOT set `machine_shape`: an explicit T4
+  accelerator request sends batch kernels to a separate queue where they can
+  stay KernelWorkerStatus.QUEUED for hours (AutoTuneNet#60: same probe pushed
+  without the flag started in 20s on 2x Tesla T4).
+- A fresh kernel slug per attempt avoids stale machine shapes and ghost queue
+  entries. If a fresh flagless kernel is still QUEUED after 5 minutes, delete
+  it and push a new slug (bounded retries), because a dead queue entry can
+  also block later runs.
 - A queue timeout is a capacity signal, not a config failure, but it used to
   hide the real cause: the CLI (kaggle 1.8.4, installed by a `kaggle<2` pin)
   printed a broken version warning into every status line and had no `logs`
   or `quota` subcommand. The workflow now pins kaggle 2.2.5 and all parsing
   goes through `kaggle_cli.py`, which strips that noise on any CLI version.
-- The smoke waits 60 minutes by default (GPU_SMOKE_WAIT_SEC overrides): a
-  free T4 queue exceeded 30 minutes live on 2026-12-21 with GPU quota intact.
 - `gpu_ok.txt` existing is not proof of a GPU. We require CUDA=True and a real
   device name; CUDA=False is a hard failure.
 """
@@ -36,16 +39,16 @@ HF_TOKEN = os.environ.get("HF_TOKEN", "")
 KG_USER = os.environ.get("KAGGLE_USERNAME", "")
 KG_KEY = os.environ.get("KAGGLE_KEY", "")
 
-ACCEL = "NvidiaTeslaT4"  # T4 x2 on Kaggle
+GPU_MODE = "enable_gpu"  # default T4 x2 pool: no --accelerator / machine_shape
 RUN_TAG = re.sub(r"[^0-9A-Za-z-]", "", os.environ.get("RUN_ID", "")) or str(int(time.time()))
 SLUG = ("artgen-gpu-smoke-" + RUN_TAG)[:50]
 
 KDIR = "/tmp/kg_smoke"
 OUTDIR = "/tmp/kg_out"
 TS = 15  # seconds between status polls
-WAIT_SECONDS = 3600  # 60 minutes total, split across queue re-push attempts
-STUCK_QUEUE_SEC = 600  # delete + re-push if Kaggle leaves the queue entry stuck
-MAX_REPUSH = 4  # bounded: a stuck QUEUED entry can be cleared by delete + push
+WAIT_SECONDS = 3600  # run budget once RUNNING (also overall ceiling)
+STUCK_QUEUE_SEC = 300  # 5 min: default-pool GPU starts in seconds; queued = dead entry
+MAX_REPUSH = 3  # bounded fresh-slug retries after deleting a dead queue entry
 CALL_TIMEOUT = 45  # hard cap per kaggle CLI call
 QUERY_KERNEL = os.environ.get("QUERY_KERNEL", "").strip()
 
@@ -165,13 +168,23 @@ def kaggle_quota():
         print("KAGGLE_QUOTA=" + row)
 
 
+def _slug_for(repush_attempt=0):
+    """Unique kernel slug; retries use a new slug (not the dead queue entry)."""
+    suffix = ("-r%d" % repush_attempt) if repush_attempt else ""
+    max_short = max(1, 60 - len(KG_USER) - 1)
+    base = SLUG[:max(1, max_short - len(suffix))]
+    short = base + suffix
+    return KG_USER + "/" + short[:max_short]
+
+
 def kaggle_push(repush_attempt=0):
     os.makedirs(KDIR, exist_ok=True)
     os.makedirs(OUTDIR, exist_ok=True)
-    slug = (KG_USER + "/" + SLUG)[:60]
+    slug = _slug_for(repush_attempt)
+    short = slug.split("/")[-1]
     meta = {
         "id": slug,
-        "title": SLUG,
+        "title": short,
         "code_file": "smoke.py",
         "language": "python",
         "kernel_type": "script",
@@ -179,7 +192,8 @@ def kaggle_push(repush_attempt=0):
         "enable_gpu": True,
         "enable_tpu": False,
         "enable_internet": True,
-        "machine_shape": ACCEL,
+        # No machine_shape: explicit T4 requests are routed to a separate,
+        # hours-long batch queue. `enable_gpu` alone gets default T4 x2.
         "dataset_sources": [],
         "competition_sources": [],
         "kernel_sources": [],
@@ -192,21 +206,21 @@ def kaggle_push(repush_attempt=0):
 
     cleanup_stale(slug)
 
-    p = kc.run(["kernels", "push", "-p", KDIR, "--accelerator", ACCEL], timeout=120)
-    if p.returncode != 0:
-        text = kc.strip_noise(p.text).lower()
-        if "no such option" in text or "unrecognized" in text:
-            # Very old CLI: metadata machine_shape is still set above.
-            p = kc.run(["kernels", "push", "-p", KDIR], timeout=120)
-    if p.returncode != 0:
-        detail = " ".join(kc.mask(kc.strip_noise(p.text)).split())[:180]
+    # Flagless push: `enable_gpu` in metadata selects default T4 x2.
+    p = kc.run(["kernels", "push", "-p", KDIR], timeout=120)
+    text = kc.strip_noise(p.text)
+    low = text.lower()
+    rejected = ("maximum batch" in low or "kernel push error" in low)
+    if p.returncode != 0 or rejected:
+        detail = " ".join(kc.mask(text).split())[:180]
         print("KAGGLE_PUSH=FAIL " + detail)
         raise SystemExit(1)
     if repush_attempt:
         print("KAGGLE_REPUSH=%d" % repush_attempt)
+        print("KAGGLE_REPUSH_SLUG=" + short[:46])
     print("KAGGLE_PUSH=OK")
-    print("KAGGLE_KERNEL=" + slug)
-    print("KAGGLE_MACHINE=" + ACCEL)
+    print("KAGGLE_KERNEL=" + short[:46])
+    print("KAGGLE_MACHINE=" + GPU_MODE)
     return slug
 
 
@@ -328,17 +342,16 @@ def main():
         print("GPU_SMOKE=DONE")
         return
 
-    print("GPU_SMOKE start kernel=%s accel=%s" % (SLUG, ACCEL))
+    print("GPU_SMOKE start kernel=%s mode=%s" % (SLUG, GPU_MODE))
     hf_check()
     kaggle_setup()
     kaggle_auth()
     kaggle_quota()
     slug = kaggle_push()
 
-    # Kaggle sometimes leaves a fresh GPU queue entry stuck in QUEUED (even
-    # with GPU quota free). Deleting that entry and re-pushing the same folder
-    # clears it immediately. Try bounded delete + re-push instead of sitting
-    # on a dead queue entry for the full budget.
+    # Flagless `enable_gpu` uses the default T4 pool (starts in seconds). If a
+    # fresh kernel is still QUEUED after the short stuck window, delete that
+    # dead entry and push a NEW slug (never reuse the stuck one), bounded.
     stuck = _stuck_queue_sec()
     budget = _wait_budget()
     state, last = "TIMEOUT_QUEUE", ""
@@ -349,7 +362,7 @@ def main():
         print("KAGGLE_QUEUE_STUCK=%ds attempt=%d" % (stuck, attempt))
         if kc.delete_kernel(slug, timeout=CALL_TIMEOUT):
             print("KAGGLE_STUCK_CLEANED=" + slug.split("/")[-1][:46])
-        time.sleep(5)
+        time.sleep(3)
         slug = kaggle_push(repush_attempt=attempt)
 
     waited = (attempt * stuck) if state == "TIMEOUT_QUEUE" else budget

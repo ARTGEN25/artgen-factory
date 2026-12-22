@@ -20,8 +20,9 @@ permissions:
 jobs:
   gpu-smoke:
     runs-on: ubuntu-latest
-    # 60-min Kaggle queue budget + HF check + install headroom. Free T4 queue
-    # stayed QUEUED >30 min live on 2026-12-21 with GPU quota intact.
+    # 60-min run budget + HF check + install headroom. A flagless enable_gpu
+    # kernel normally starts on default T4 x2 within seconds; stuck QUEUED
+    # entries get deleted + re-pushed on a fresh slug (5-min window each).
     timeout-minutes: 75
     env:
       PYTHONUNBUFFERED: '1'

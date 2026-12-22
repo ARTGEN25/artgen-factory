@@ -124,6 +124,24 @@ if args[:2] == ["kernels", "delete"]:
     sys.exit(0)
 
 if args[:2] == ["kernels", "push"]:
+    if "--accelerator" in args:
+        emit("Kernel push error: explicit accelerator not allowed in smoke")
+        sys.exit(1)
+    folder = "."
+    if "-p" in args:
+        folder = args[args.index("-p") + 1]
+    meta_path = os.path.join(folder, "kernel-metadata.json")
+    if not os.path.isfile(meta_path):
+        emit("Kernel push error: missing metadata")
+        sys.exit(1)
+    meta = json.load(open(meta_path))
+    if not meta.get("enable_gpu") or "machine_shape" in meta:
+        emit("Kernel push error: metadata must use enable_gpu without machine_shape")
+        sys.exit(1)
+    log = os.environ.get("KFAKE_PUSH_LOG", "")
+    if log:
+        with open(log, "a") as fh:
+            fh.write(json.dumps({"args": args, "meta": meta}) + "\n")
     emit("Kernel push: OK")
     sys.exit(0)
 
@@ -387,18 +405,20 @@ def test_gpu_smoke_query_e2e():
                         probe="CUDA=False DEV=NONE")
         assert p3.returncode != 0 and "KAGGLE_GPU=FAIL" in (p3.stdout + p3.stderr)
 
-        # Stuck QUEUED entry: delete + re-push must clear it and then COMPLETE.
+        # Stuck QUEUED entry: delete it, push a fresh slug flagless, then COMPLETE.
         counter = os.path.join(tmp, "status_count.txt")
         deleted_q = os.path.join(tmp, "deleted_q.txt")
+        push_log = os.path.join(tmp, "push_log.jsonl")
         p4 = _run_smoke(
             tmp, bin_dir, {"artgen-test": "COMPLETE"},
             extra={
                 "QUERY_KERNEL": "",
                 "KFAKE_LIST_EMPTY": "1",
                 "KFAKE_QUEUE_ONCE": "1",
-                "KFAKE_QUEUE_CALLS": "5",
+                "KFAKE_QUEUE_CALLS": "3",
                 "KFAKE_COUNTER": counter,
                 "KFAKE_DELETED": deleted_q,
+                "KFAKE_PUSH_LOG": push_log,
                 "GPU_SMOKE_STUCK_QUEUE_SEC": "2",
                 "GPU_SMOKE_POLL_SEC": "1",
             })
@@ -410,7 +430,15 @@ def test_gpu_smoke_query_e2e():
         assert "KAGGLE_STATUS=COMPLETE" in out4, out4
         assert "KAGGLE_STATUS=TIMEOUT" not in out4, out4
         assert "KAGGLE_GPU=OK" in out4, out4
+        assert "KAGGLE_MACHINE=enable_gpu" in out4, out4
         assert "artgen-gpu-smoke-" in open(deleted_q).read()
+        pushes = [json.loads(ln) for ln in open(push_log) if ln.strip()]
+        assert len(pushes) == 2, pushes
+        slugs = [p["meta"]["id"] for p in pushes]
+        assert slugs[0] != slugs[1] and slugs[1].endswith("-r1"), slugs
+        for p in pushes:
+            assert "--accelerator" not in p["args"], p["args"]
+            assert p["meta"]["enable_gpu"] is True and "machine_shape" not in p["meta"], p["meta"]
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -434,9 +462,12 @@ def test_static_contracts():
         assert '"kernels", "logs"' not in src, name + " must not call kernels logs directly"
         assert '"kaggle", "kernels"' not in src, name + " must go through kaggle_cli.run"
     gs = open(os.path.join(HERE, "gpu_smoke.py"), encoding="utf-8").read()
-    assert "WAIT_SECONDS = 3600" in gs, "gpu-smoke wait budget must cover a real T4 queue"
-    assert "MAX_REPUSH = 4" in gs and "STUCK_QUEUE_SEC = 600" in gs, \
+    assert "WAIT_SECONDS = 3600" in gs, "gpu-smoke wait budget must cover a real T4 run"
+    assert "MAX_REPUSH = 3" in gs and "STUCK_QUEUE_SEC = 300" in gs, \
         "gpu-smoke must delete + re-push a stuck QUEUED entry"
+    assert '"--accelerator", ACCEL' not in gs and '"machine_shape": ACCEL' not in gs, \
+        "explicit T4 accelerator/machine_shape sends batch runs to a long queue"
+    assert 'GPU_MODE = "enable_gpu"' in gs, "gpu-smoke must select default T4 via enable_gpu only"
 
 
 def main():
