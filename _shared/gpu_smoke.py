@@ -25,6 +25,7 @@ Design notes (learned the hard way):
 import json
 import os
 import re
+import shutil
 import sys
 import time
 import urllib.request
@@ -168,30 +169,61 @@ def kaggle_quota():
         print("KAGGLE_QUOTA=" + row)
 
 
+def _short_limit():
+    return max(1, 60 - len(KG_USER) - 1)
+
+
 def _slug_for(repush_attempt=0):
     """Unique kernel slug; retries use a new slug (not the dead queue entry)."""
     suffix = ("-r%d" % repush_attempt) if repush_attempt else ""
-    max_short = max(1, 60 - len(KG_USER) - 1)
+    max_short = _short_limit()
     base = SLUG[:max(1, max_short - len(suffix))]
     short = base + suffix
     return KG_USER + "/" + short[:max_short]
 
 
-def kaggle_push(repush_attempt=0):
+def _slug_with_tag(tag):
+    suffix = "-" + re.sub(r"[^0-9A-Za-z-]", "", tag)[:10]
+    max_short = _short_limit()
+    base = SLUG[:max(1, max_short - len(suffix))]
+    return KG_USER + "/" + (base + suffix)[:max_short]
+
+
+def _notebook_json():
+    lines = KERNEL_CODE.splitlines(True)
+    return json.dumps({
+        "cells": [{
+            "cell_type": "code",
+            "execution_count": None,
+            "metadata": {},
+            "outputs": [],
+            "source": lines,
+        }],
+        "metadata": {
+            "kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
+            "language_info": {"name": "python"},
+        },
+        "nbformat": 4,
+        "nbformat_minor": 5,
+    }, indent=1)
+
+
+def _push_kernel(slug, repush_attempt=0, kernel_type="script", internet=True,
+                 gpu=True):
     os.makedirs(KDIR, exist_ok=True)
     os.makedirs(OUTDIR, exist_ok=True)
-    slug = _slug_for(repush_attempt)
     short = slug.split("/")[-1]
+    code_file = "smoke.ipynb" if kernel_type == "notebook" else "smoke.py"
     meta = {
         "id": slug,
         "title": short,
-        "code_file": "smoke.py",
+        "code_file": code_file,
         "language": "python",
-        "kernel_type": "script",
+        "kernel_type": kernel_type,
         "is_private": True,
-        "enable_gpu": True,
+        "enable_gpu": bool(gpu),
         "enable_tpu": False,
-        "enable_internet": True,
+        "enable_internet": bool(internet),
         # No machine_shape: explicit T4 requests are routed to a separate,
         # hours-long batch queue. `enable_gpu` alone gets default T4 x2.
         "dataset_sources": [],
@@ -200,9 +232,8 @@ def kaggle_push(repush_attempt=0):
     }
     with open(os.path.join(KDIR, "kernel-metadata.json"), "w", encoding="utf-8") as fh:
         json.dump(meta, fh, indent=2)
-
-    with open(os.path.join(KDIR, "smoke.py"), "w", encoding="utf-8") as fh:
-        fh.write(KERNEL_CODE)
+    with open(os.path.join(KDIR, code_file), "w", encoding="utf-8") as fh:
+        fh.write(_notebook_json() if kernel_type == "notebook" else KERNEL_CODE)
 
     cleanup_stale(slug)
 
@@ -214,13 +245,21 @@ def kaggle_push(repush_attempt=0):
     if p.returncode != 0 or rejected:
         detail = " ".join(kc.mask(text).split())[:180]
         print("KAGGLE_PUSH=FAIL " + detail)
-        raise SystemExit(1)
+        return None
     if repush_attempt:
         print("KAGGLE_REPUSH=%d" % repush_attempt)
         print("KAGGLE_REPUSH_SLUG=" + short[:46])
     print("KAGGLE_PUSH=OK")
     print("KAGGLE_KERNEL=" + short[:46])
-    print("KAGGLE_MACHINE=" + GPU_MODE)
+    print("KAGGLE_MACHINE=" + (GPU_MODE if gpu else "cpu"))
+    print("KAGGLE_KERNEL_TYPE=" + kernel_type)
+    return slug
+
+
+def kaggle_push(repush_attempt=0):
+    slug = _push_kernel(_slug_for(repush_attempt), repush_attempt=repush_attempt)
+    if slug is None:
+        raise SystemExit(1)
     return slug
 
 
@@ -325,7 +364,101 @@ def kaggle_verify(slug):
     print("KAGGLE_GPU=OK device=" + flat[:220])
 
 
+def _reset_outdir():
+    shutil.rmtree(OUTDIR, ignore_errors=True)
+    os.makedirs(OUTDIR, exist_ok=True)
+
+
+def _trick_wait(slug):
+    state, last = kaggle_wait(slug, 120, 240)
+    print("KAGGLE_TRICK_WAIT=%s:%s"
+          % (slug.split("/")[-1][:40], state), flush=True)
+    return state, last
+
+
+def _try_gpu_trick(name, slug, kernel_type="script", internet=True):
+    print("KAGGLE_TRICK_START=" + name, flush=True)
+    _reset_outdir()
+    pushed = _push_kernel(slug, kernel_type=kernel_type, internet=internet, gpu=True)
+    if not pushed:
+        print("KAGGLE_TRICK=%s:PUSH_FAIL" % name, flush=True)
+        return False
+    state, _last = _trick_wait(pushed)
+    print("KAGGLE_TRICK=%s:%s" % (name, state), flush=True)
+    if state == "COMPLETE":
+        _reset_outdir()
+        ok = True
+        try:
+            kaggle_verify(pushed)
+        except SystemExit:
+            ok = False
+        if ok:
+            print("KAGGLE_TRICK_WINNER=" + name, flush=True)
+            if kc.delete_kernel(pushed, timeout=CALL_TIMEOUT):
+                print("KAGGLE_TRICK_CLEANED=" + pushed.split("/")[-1][:46])
+            return True
+    else:
+        kaggle_diag(pushed)
+    if kc.delete_kernel(pushed, timeout=CALL_TIMEOUT):
+        print("KAGGLE_TRICK_CLEANED=" + pushed.split("/")[-1][:46])
+    return False
+
+
+def run_matrix():
+    """Test alternate scheduling tricks in one run (diagnostic; no HF check)."""
+    print("GPU_SMOKE trick matrix")
+    kaggle_setup()
+    kaggle_auth()
+    kaggle_quota()
+
+    # 1. CPU probe: proves auth/push/scheduler works for non-GPU kernels.
+    cpu_slug = _slug_with_tag("cpu")
+    print("KAGGLE_TRICK_START=cpu", flush=True)
+    pushed = _push_kernel(cpu_slug, kernel_type="script", internet=False, gpu=False)
+    if pushed:
+        state, _last = _trick_wait(pushed)
+        print("KAGGLE_TRICK=cpu:%s" % state, flush=True)
+        if kc.delete_kernel(pushed, timeout=CALL_TIMEOUT):
+            print("KAGGLE_TRICK_CLEANED=" + pushed.split("/")[-1][:46])
+    else:
+        print("KAGGLE_TRICK=cpu:PUSH_FAIL", flush=True)
+
+    # 2. Notebook kernel type (fresh slug, flagless GPU).
+    if _try_gpu_trick("notebook", _slug_with_tag("nb"), kernel_type="notebook"):
+        print("GPU_SMOKE=DONE")
+        return True
+
+    # 3. Script kernel with internet disabled (phone/verification-independent).
+    if _try_gpu_trick("nointernet", _slug_with_tag("noinet"), internet=False):
+        print("GPU_SMOKE=DONE")
+        return True
+
+    # 4. Update an existing COMPLETE smoke kernel instead of creating a new one.
+    existing = None
+    for row in kc.list_my_kernels(limit=50):
+        ref = row["ref"]
+        if "artgen-gpu-smoke-" not in ref:
+            continue
+        st, _detail = kc.kernel_status(ref)
+        print("KAGGLE_TRICK_EXISTING=%s:%s"
+              % (ref.split("/")[-1][:40], st), flush=True)
+        if st == "COMPLETE":
+            existing = ref
+            break
+    if existing and _try_gpu_trick("existing", existing):
+        print("GPU_SMOKE=DONE")
+        return True
+
+    print("KAGGLE_TRICK_RESULT=NONE", flush=True)
+    return False
+
+
 def main():
+    if QUERY_KERNEL.lower() == "matrix":
+        if run_matrix():
+            return
+        raise SystemExit(1)
+
     if QUERY_KERNEL.lower() in ("list", "status", "kernels"):
         # Read-only account probe: print every owned kernel and its live state.
         # No push, no delete, no GPU queue entry.
