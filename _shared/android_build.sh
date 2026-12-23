@@ -65,6 +65,60 @@ fail() {
   exit 1
 }
 
+# Strict source project resolution for web_to_apk. Precedence:
+#   1) explicit SOURCE_PROJECT workflow input
+#   2) structured SOURCE_PROJECT: / EXISTING WEB PROJECT: line in PROMPT
+#   3) PROJECT_NAME with a trailing -apk suffix removed
+# Prose tokens are never guessed.
+source_project() {
+  local src="$SOURCE_PROJECT"
+  if [ -z "$src" ]; then
+    src="$(printf '%s\n' "$PROMPT" | tr -d '\r' | \
+      grep -oiE '(^|[^a-z0-9_])(SOURCE_PROJECT|EXISTING WEB PROJECT)[[:space:]]*:[[:space:]]*[A-Za-z0-9_-]+' | \
+      head -1 | sed -E 's/.*:[[:space:]]*//' || true)"
+  fi
+  if [ -z "$src" ]; then
+    case "$PROJECT_NAME" in
+      *-apk) src="${PROJECT_NAME%-apk}" ;;
+      *) src="" ;;
+    esac
+  fi
+  printf '%s' "$src" | tr 'A-Z' 'a-z'
+}
+
+# Resolve + validate the web_to_apk source contract; prints the slug on success.
+resolve_web_source() {
+  local src target
+  src="$(source_project)"
+  if ! printf '%s' "$src" | grep -Eq '^[a-z0-9][a-z0-9-]{1,62}$'; then
+    printf "web_to_apk needs a valid source project slug (got '%s')" "$src"
+    return 1
+  fi
+  target="$(printf '%s' "$PROJECT_NAME" | tr 'A-Z' 'a-z')"
+  if [ "$src" = "$target" ]; then
+    printf "web_to_apk NAME (%s) must differ from SOURCE (%s); use %s-apk" \
+      "$PROJECT_NAME" "$src" "$src"
+    return 1
+  fi
+  printf '%s' "$src"
+}
+
+# Download the source archive; any failure is an ERR_DRIVE (never ERR_BUILD).
+fetch_web_archive() {
+  local src="$1" tar="$2"
+  if ! bash "$REPO_ROOT/_shared/callback.sh" download_chunked web_builds "${src}.tar.gz" "$tar" \
+      2>&1 | tee -a "$BUILD_LOG"; then
+    FAIL_CODE="ERR_DRIVE"
+    fail "could not download web_builds/${src}.tar.gz"
+  fi
+}
+
+# Test hook: let deterministic tests source the resolver helpers without
+# touching the Android SDK, template or filesystem.
+if [ "${ANDROID_BUILD_LIB_ONLY:-}" = "1" ]; then
+  return 0 2>/dev/null || exit 0
+fi
+
 case "$TASK_TYPE" in
   android_apk|web_to_apk) ;;
   *) echo "android_build: TASK_TYPE must be android_apk or web_to_apk" >&2; exit 2 ;;
@@ -376,20 +430,11 @@ chmod +x "$WORK_DIR/gradlew"
 set_identity || fail "could not apply app identity"
 
 # ---------------------------------------------------------------- web_to_apk
-source_project() {
-  if [ -n "$SOURCE_PROJECT" ]; then printf '%s' "$SOURCE_PROJECT"; return 0; fi
-  # The prompt is normally just the project slug; take the first slug-looking token.
-  local token
-  token="$(printf '%s' "$PROMPT" | tr ' ' '\n' | grep -E '^[A-Za-z0-9_-]{2,64}$' | head -1 || true)"
-  if [ -n "$token" ]; then printf '%s' "$token"; return 0; fi
-  printf '%s' "$PROJECT_NAME" | sed 's/-apk$//'
-}
-
 web_to_apk() {
   local src tar src_dir dist
-  src="$(source_project)"
-  printf '%s' "$src" | grep -Eq '^[A-Za-z0-9_-]{1,64}$' \
-    || fail "web_to_apk needs a source project slug (got '$src')"
+  if ! src="$(resolve_web_source 2>&1)"; then
+    fail "$src"
+  fi
   log "source project: $src"
 
   tar="/tmp/${src}.tar.gz"
@@ -397,8 +442,7 @@ web_to_apk() {
   rm -rf /tmp/android_web
   mkdir -p "$src_dir"
 
-  bash "$REPO_ROOT/_shared/callback.sh" download_chunked web_builds "${src}.tar.gz" "$tar" \
-    2>&1 | tee -a "$BUILD_LOG" || fail "could not download web_builds/${src}.tar.gz"
+  fetch_web_archive "$src" "$tar"
 
   python3 - "$tar" "$src_dir" <<'PY' || fail "archive unpack failed or unsafe"
 import os, sys, tarfile

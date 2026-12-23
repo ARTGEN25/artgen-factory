@@ -30,6 +30,11 @@ on:
           - bot
           - android_apk
           - web_to_apk
+      source_project:
+        description: 'Existing web project slug (required for web_to_apk; must differ from project_name)'
+        required: false
+        default: ''
+        type: string
       prompt:
         description: 'Product brief'
         required: true
@@ -236,6 +241,7 @@ jobs:
         env:
           PROJECT_NAME: ${{ inputs.project_name }}
           TASK_TYPE: ${{ inputs.task_type }}
+          SOURCE_PROJECT: ${{ inputs.source_project }}
           PROMPT: ${{ inputs.prompt }}
           MODEL: ${{ env.MODEL }}
           APPS_SCRIPT_URL: ${{ secrets.APPS_SCRIPT_URL }}
@@ -260,9 +266,25 @@ jobs:
           APPS_SCRIPT_URL: ${{ secrets.APPS_SCRIPT_URL }}
           APPS_SCRIPT_TOKEN: ${{ secrets.APPS_SCRIPT_TOKEN }}
           PROJECT_NAME: ${{ inputs.project_name }}
+          TASK_TYPE: ${{ inputs.task_type }}
+          SOURCE_PROJECT: ${{ inputs.source_project }}
           TASK_ID: ${{ inputs.task_id }}
         run: |
           set -uo pipefail
+          # A web_to_apk build must never publish an archive over its own source
+          # project (the source web_builds archive is protected input).
+          if [ "$TASK_TYPE" = "android_apk" ] || [ "$TASK_TYPE" = "web_to_apk" ]; then
+            EFFECTIVE_SOURCE="$SOURCE_PROJECT"
+            if [ -z "$EFFECTIVE_SOURCE" ] && [ "$TASK_TYPE" = "web_to_apk" ]; then
+              case "$PROJECT_NAME" in
+                *-apk) EFFECTIVE_SOURCE="${PROJECT_NAME%-apk}" ;;
+              esac
+            fi
+            if [ -n "$EFFECTIVE_SOURCE" ] && [ "$PROJECT_NAME" = "$EFFECTIVE_SOURCE" ]; then
+              echo "REFUSING web_builds/${PROJECT_NAME}.tar.gz upload: project_name equals source_project (${EFFECTIVE_SOURCE})" >&2
+              exit 1
+            fi
+          fi
           ARCHIVE="/tmp/${PROJECT_NAME}.tar.gz"
           if [ ! -f "$ARCHIVE" ]; then
             echo "No archive to upload"
